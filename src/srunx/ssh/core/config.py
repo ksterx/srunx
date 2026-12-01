@@ -1,7 +1,8 @@
+import getpass
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -123,45 +124,103 @@ class ServerProfile(BaseModel):
         return self
 
 
+class ProxySettings(NamedTuple):
+    """How to reach a host: at most one of ``proxy_jump`` / ``proxy_command``.
+
+    ``host_key_alias`` / ``user_known_hosts_file`` come from the same
+    ``~/.ssh/config`` block and are only set together with
+    ``proxy_command``: ``gcloud compute ssh --tunnel-through-iap`` records
+    host keys under ``compute.<id>`` in ``~/.ssh/google_compute_known_hosts``,
+    and srunx's paramiko connection would otherwise look the key up under the
+    instance name in ``~/.ssh/known_hosts`` and reject it.
+    """
+
+    proxy_jump: str | None = None
+    proxy_command: str | None = None
+    host_key_alias: str | None = None
+    user_known_hosts_file: str | None = None
+
+    def as_kwargs(self) -> dict[str, str | None]:
+        return self._asdict()
+
+
+def select_proxy(
+    explicit_proxy_jump: str | None, ssh_host: Any | None
+) -> ProxySettings:
+    """Pick the proxy settings for a connection.
+
+    Precedence: a ``proxy_jump`` set on the srunx cluster itself, then the
+    matching ``~/.ssh/config`` block's ``ProxyCommand``, then its
+    ``ProxyJump``. ``none`` (OpenSSH's "no proxy") counts as unset for both.
+
+    Raises:
+        ValueError: The ``~/.ssh/config`` block sets both ``ProxyJump`` and
+            ``ProxyCommand``. OpenSSH uses whichever line comes first; srunx's
+            parser does not keep that order, so it refuses to guess.
+    """
+    from .proxy_command import is_disabled
+
+    if explicit_proxy_jump:
+        return ProxySettings(proxy_jump=explicit_proxy_jump)
+    if ssh_host is None:
+        return ProxySettings()
+    proxy_command = (
+        None if is_disabled(ssh_host.proxy_command) else ssh_host.proxy_command
+    )
+    proxy_jump = None if is_disabled(ssh_host.proxy_jump) else ssh_host.proxy_jump
+    if proxy_command and proxy_jump:
+        raise ValueError(
+            f"~/.ssh/config sets both ProxyJump and ProxyCommand for "
+            f"'{ssh_host.hostname}'; keep only one of them"
+        )
+    if proxy_command:
+        return ProxySettings(
+            proxy_command=proxy_command,
+            host_key_alias=ssh_host.host_key_alias,
+            user_known_hosts_file=ssh_host.user_known_hosts_file,
+        )
+    return ProxySettings(proxy_jump=proxy_jump)
+
+
 def connection_params(profile: ServerProfile) -> dict[str, Any]:
     """Resolve concrete SSH connection parameters for *profile*.
 
     ``ssh_host`` aliases are looked up in ``~/.ssh/config``; direct
-    profiles still pick up IdentityFile / Port / ProxyJump from a matching
-    ``Host`` block.
+    profiles still pick up IdentityFile / Port / ProxyJump / ProxyCommand
+    from a matching ``Host`` block.
     """
     from .ssh_config import get_ssh_config_host
 
     if profile.ssh_host:
-        resolved = get_ssh_config_host(profile.ssh_host, None)
+        resolved = get_ssh_config_host(profile.ssh_host, None, alias=True)
         if resolved is None:
             raise ValueError(
                 f"SSH host '{profile.ssh_host}' not found in ~/.ssh/config"
             )
         return {
             "hostname": resolved.hostname or profile.ssh_host,
-            "username": resolved.user or "",
+            "username": resolved.user or getpass.getuser(),
             "key_filename": resolved.identity_file,
             "port": resolved.port or 22,
-            "proxy_jump": resolved.proxy_jump,
+            **select_proxy(None, resolved).as_kwargs(),
         }
     hostname = profile.hostname
     key_filename = profile.key_filename or None
     port = profile.port
-    proxy_jump = profile.proxy_jump
+    proxy = ProxySettings(proxy_jump=profile.proxy_jump)
     resolved = get_ssh_config_host(profile.hostname, None)
     if resolved is not None and resolved.hostname:
         hostname = resolved.hostname
         key_filename = key_filename or resolved.identity_file
         if resolved.port and port == 22:
             port = resolved.port
-        proxy_jump = proxy_jump or resolved.proxy_jump
+        proxy = select_proxy(profile.proxy_jump, resolved)
     return {
         "hostname": hostname,
         "username": profile.username,
         "key_filename": key_filename,
         "port": port,
-        "proxy_jump": proxy_jump,
+        **proxy.as_kwargs(),
     }
 
 

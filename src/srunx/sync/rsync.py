@@ -159,6 +159,9 @@ class RsyncClient:
         proxy_jump: str | None = None,
         ssh_config_path: str | None = None,
         exclude_patterns: Sequence[str] | None = None,
+        proxy_command: str | None = None,
+        host_key_alias: str | None = None,
+        user_known_hosts_file: str | None = None,
     ) -> None:
         rsync_path = shutil.which("rsync")
         if rsync_path is None:
@@ -172,6 +175,10 @@ class RsyncClient:
         self.port = port
         self.key_filename = key_filename
         self.proxy_jump = proxy_jump
+        # Raw OpenSSH ``ProxyCommand`` (``%h``/``%p`` left for ssh to expand).
+        self.proxy_command = proxy_command
+        self.host_key_alias = host_key_alias
+        self.user_known_hosts_file = user_known_hosts_file
         self.ssh_config_path = ssh_config_path
 
         # Detect rsync capabilities
@@ -376,8 +383,17 @@ class RsyncClient:
             parts.extend(["-p", str(self.port)])
         if self.key_filename:
             parts.extend(["-i", os.path.expanduser(self.key_filename)])
-        if self.proxy_jump:
+        if self.proxy_command:
+            # Command-line ``-o`` wins over ~/.ssh/config, so the command
+            # srunx resolved is the one used even when the destination is a
+            # bare HostName that no Host block matches.
+            parts.extend(["-o", f"ProxyCommand={self.proxy_command}"])
+        elif self.proxy_jump:
             parts.extend(["-J", self.proxy_jump])
+        if self.host_key_alias:
+            parts.extend(["-o", f"HostKeyAlias={self.host_key_alias}"])
+        if self.user_known_hosts_file:
+            parts.extend(["-o", f"UserKnownHostsFile={self.user_known_hosts_file}"])
         if self.ssh_config_path:
             parts.extend(["-F", self.ssh_config_path])
 

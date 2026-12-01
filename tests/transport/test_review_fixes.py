@@ -380,6 +380,7 @@ class TestStatusSnapshotDoesNotRefresh:
         from unittest.mock import patch as _patch
 
         from srunx.slurm.clients.ssh import SlurmSSHClient
+        from srunx.ssh.core.config import ProxySettings
 
         # Build an adapter bypassing __init__ so we don't need real SSH.
         adapter = object.__new__(SlurmSSHClient)
@@ -391,7 +392,7 @@ class TestStatusSnapshotDoesNotRefresh:
         adapter._username = "tester"
         adapter._key_filename = None
         adapter._port = 22
-        adapter._proxy_jump = None
+        adapter._proxy = ProxySettings()
         adapter._explicit_mounts = ()
         adapter.submission_source = "cli"
 

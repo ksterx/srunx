@@ -261,6 +261,72 @@ rsync = RsyncClient(
 )
 ```
 
+## ProxyCommand (Google Cloud IAP and other tunnels)
+
+srunx honors a `ProxyCommand` from the `~/.ssh/config` block of the cluster's
+host, for scheduler commands, `srunx cluster test`, secrets, snapshots and
+rsync. Use it for hosts that are only reachable through a helper program, such
+as Google Cloud IAP TCP forwarding. With IAP you do not need the
+`compute.projects.setCommonInstanceMetadata` permission that
+`gcloud compute config-ssh` asks for.
+
+```sshconfig
+# HostName is the instance name, passed to IAP as %h.
+# User is optional; without it your local user name is used.
+Host my-vm
+    HostName my-vm
+    User researcher
+    IdentityFile ~/.ssh/google_compute_engine
+    ProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin --project=my-project --zone=us-central1-a --verbosity=warning
+    # Where `gcloud compute ssh --tunnel-through-iap` stores the host key:
+    HostKeyAlias compute.1234567890123456789
+    UserKnownHostsFile ~/.ssh/google_compute_known_hosts
+```
+
+```bash
+srunx cluster add my-vm --host my-vm
+srunx cluster test my-vm
+```
+
+`gcloud compute ssh my-vm --tunnel-through-iap --dry-run` prints the
+`ProxyCommand`, `HostKeyAlias` and `UserKnownHostsFile` values gcloud itself
+uses. The public key has to be authorized on the instance some other way, for
+example with OS Login
+(`gcloud compute os-login ssh-keys add --key-file ~/.ssh/google_compute_engine.pub`).
+
+How srunx runs the command:
+
+- Like OpenSSH, it runs `$SHELL -c "exec <command>"`, so quoting, `~` and
+  `$VAR` work. srunx expands `%h` (HostName), `%p` (port), `%r` (user), `%n`
+  and `%%`. Any other token is an error. `%n` is the resolved HostName, not
+  the alias you typed.
+- The proxy's stderr is collected and shown when the connection fails, for
+  example when IAP denies access.
+- The proxy and everything it started are stopped when the connection closes.
+- `HostKeyAlias` and `UserKnownHostsFile` are used only together with
+  `ProxyCommand`. Without them, the host key is looked up under the HostName in
+  `~/.ssh/known_hosts`, as for any other host. `SRUNX_SSH_HOST_KEY_POLICY`
+  applies as usual.
+- Precedence: a `proxy_jump` set on the srunx cluster
+  (`srunx cluster add --hostname ... --proxy-jump`) wins over the
+  `~/.ssh/config` block. Within one block, `ProxyCommand none` and
+  `ProxyJump none` mean "no proxy", and setting both `ProxyJump` and
+  `ProxyCommand` is an error. OpenSSH would use whichever line comes first,
+  and srunx does not track that order.
+- Matching `Host` blocks are combined as in OpenSSH: every block whose
+  pattern matches is read in file order, and the first value wins.
+  `ProxyCommand` and `ProxyJump` count as one setting, decided by the first
+  block that sets either. srunx uses one `IdentityFile`: a host's own block
+  (or any pattern other than `Host *`) wins over a `Host *` default.
+  For a `--host` alias (and a ProxyJump host), a name matched only by a
+  catch-all `Host *` block without `User` counts as not configured, so a
+  mistyped alias is still reported. A `--hostname` cluster still gets the
+  `Host *` defaults.
+- Comments must be on their own line; srunx does not strip a trailing
+  `# ...` from a value.
+- `Match` and `Include` directives are not read. If your `ProxyCommand` comes
+  from one of those, copy it into the `Host` block.
+
 ## macOS Notes
 
 macOS ships with `openrsync` (rsync 2.6.9 compatible), which does not

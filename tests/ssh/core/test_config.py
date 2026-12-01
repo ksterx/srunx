@@ -283,3 +283,108 @@ class TestServerProfileSnapshotRoot:
             {"hostname": "h", "username": "u", "key_filename": "/k"}
         )
         assert profile.snapshot_root is None
+
+
+# ---------------------------------------------------------------------------
+# connection_params / select_proxy: ProxyCommand resolution (#260)
+# ---------------------------------------------------------------------------
+
+
+class TestProxyResolution:
+    IAP = "gcloud compute start-iap-tunnel %h %p --listen-on-stdin --project=p --zone=z"
+
+    def _patch_ssh_config(self, monkeypatch, hosts):
+        from srunx.ssh.core import ssh_config
+
+        monkeypatch.setattr(
+            ssh_config,
+            "get_ssh_config_host",
+            lambda name, _path=None, **_kw: hosts.get(name),
+        )
+
+    def _host(self, **kw):
+        from srunx.ssh.core.ssh_config import SSHHost
+
+        base = {"hostname": "instance-1", "user": "me", "identity_file": "/k"}
+        return SSHHost(**{**base, **kw})
+
+    def test_ssh_host_alias_returns_proxy_command(self, monkeypatch):
+        from srunx.ssh.core.config import connection_params
+
+        self._patch_ssh_config(monkeypatch, {"iap": self._host(proxy_command=self.IAP)})
+        params = connection_params(
+            ServerProfile(hostname="", username="", key_filename="", ssh_host="iap")
+        )
+        assert params["hostname"] == "instance-1"
+        assert params["proxy_command"] == self.IAP
+        assert params["proxy_jump"] is None
+
+    def test_direct_hostname_matching_host_block(self, monkeypatch):
+        from srunx.ssh.core.config import connection_params
+
+        self._patch_ssh_config(monkeypatch, {"iap": self._host(proxy_command=self.IAP)})
+        params = connection_params(
+            ServerProfile(hostname="iap", username="me", key_filename="/k")
+        )
+        assert params["proxy_command"] == self.IAP
+
+    def test_explicit_proxy_jump_wins(self, monkeypatch):
+        from srunx.ssh.core.config import connection_params
+
+        self._patch_ssh_config(monkeypatch, {"iap": self._host(proxy_command=self.IAP)})
+        params = connection_params(
+            ServerProfile(
+                hostname="iap", username="me", key_filename="/k", proxy_jump="bastion"
+            )
+        )
+        assert params["proxy_jump"] == "bastion"
+        assert params["proxy_command"] is None
+
+    @pytest.mark.parametrize("value", ["none", "NONE", "  none "])
+    def test_proxy_command_none_disables(self, value):
+        from srunx.ssh.core.config import ProxySettings, select_proxy
+
+        assert select_proxy(None, self._host(proxy_command=value)) == ProxySettings()
+
+    def test_proxy_command_none_falls_back_to_proxy_jump(self):
+        from srunx.ssh.core.config import ProxySettings, select_proxy
+
+        host = self._host(proxy_command="none", proxy_jump="bastion")
+        assert select_proxy(None, host) == ProxySettings(proxy_jump="bastion")
+
+    def test_proxy_jump_none_with_proxy_command(self):
+        from srunx.ssh.core.config import select_proxy
+
+        host = self._host(proxy_command=self.IAP, proxy_jump="none")
+        assert select_proxy(None, host).proxy_command == self.IAP
+
+    def test_host_key_overrides_follow_proxy_command(self):
+        from srunx.ssh.core.config import select_proxy
+
+        host = self._host(
+            proxy_command=self.IAP,
+            host_key_alias="compute.123",
+            user_known_hosts_file="~/.ssh/google_compute_known_hosts",
+        )
+        got = select_proxy(None, host)
+        assert got.host_key_alias == "compute.123"
+        assert got.user_known_hosts_file == "~/.ssh/google_compute_known_hosts"
+
+    def test_host_key_overrides_ignored_without_proxy_command(self):
+        from srunx.ssh.core.config import ProxySettings, select_proxy
+
+        host = self._host(host_key_alias="compute.123")
+        assert select_proxy(None, host) == ProxySettings()
+
+    def test_both_in_ssh_config_is_an_error(self):
+        from srunx.ssh.core.config import select_proxy
+
+        host = self._host(proxy_command=self.IAP, proxy_jump="bastion")
+        with pytest.raises(ValueError, match="both ProxyJump and ProxyCommand"):
+            select_proxy(None, host)
+
+    def test_no_proxy(self):
+        from srunx.ssh.core.config import ProxySettings, select_proxy
+
+        assert select_proxy(None, self._host()) == ProxySettings()
+        assert select_proxy(None, None) == ProxySettings()

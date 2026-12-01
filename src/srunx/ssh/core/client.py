@@ -75,6 +75,9 @@ class SSHSlurmClient:
         ssh_config_path: str | None = None,
         profile_name: str | None = None,
         verbose: bool = False,
+        proxy_command: str | None = None,
+        host_key_alias: str | None = None,
+        user_known_hosts_file: str | None = None,
     ):
         self.hostname = hostname
         self.username = username
@@ -82,6 +85,9 @@ class SSHSlurmClient:
         self.key_filename = key_filename
         self.port = port
         self.proxy_jump = proxy_jump
+        self.proxy_command = proxy_command
+        self.host_key_alias = host_key_alias
+        self.user_known_hosts_file = user_known_hosts_file
         self.ssh_config_path = ssh_config_path
         self.profile_name = profile_name
         self.logger = _logger
@@ -96,6 +102,9 @@ class SSHSlurmClient:
             proxy_jump=proxy_jump,
             ssh_config_path=ssh_config_path,
             verbose=verbose,
+            proxy_command=proxy_command,
+            host_key_alias=host_key_alias,
+            user_known_hosts_file=user_known_hosts_file,
         )
         self.files = RemoteFileManager(self.connection)
         self.slurm = SlurmRemoteClient(
@@ -113,6 +122,9 @@ class SSHSlurmClient:
                     port=self.port,
                     key_filename=self.key_filename,
                     proxy_jump=self.proxy_jump,
+                    proxy_command=self.proxy_command,
+                    host_key_alias=self.host_key_alias,
+                    user_known_hosts_file=self.user_known_hosts_file,
                     ssh_config_path=self.ssh_config_path,
                 )
             except RuntimeError:

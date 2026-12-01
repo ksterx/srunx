@@ -16,8 +16,14 @@ from typing import Any
 
 import paramiko
 
+from srunx.common.logging import get_logger
 
-def configure_host_key_verification(client: paramiko.SSHClient) -> None:
+_logger = get_logger(__name__)
+
+
+def configure_host_key_verification(
+    client: paramiko.SSHClient, known_hosts_files: list[str] | None = None
+) -> None:
     """Load known host keys and set the missing-host-key policy on ``client``.
 
     Loads both the system host-keys file and the user's ``~/.ssh/known_hosts``
@@ -32,22 +38,76 @@ def configure_host_key_verification(client: paramiko.SSHClient) -> None:
     - ``warn``: legacy behaviour — accept unknown keys with only a warning.
 
     Override via ``SRUNX_SSH_HOST_KEY_POLICY``.
+
+    *known_hosts_files* (an ``~/.ssh/config`` ``UserKnownHostsFile``)
+    replaces ``~/.ssh/known_hosts`` instead of adding to it, as in OpenSSH.
+    paramiko consults the keys loaded by ``load_system_host_keys`` first, so
+    a stale entry left in the default file would otherwise win over the
+    correct key in the configured one. Missing or unreadable files are
+    skipped. With ``accept-new``, a new key is appended to the first listed
+    file (created if missing), where OpenSSH writes it.
     """
-    client.load_system_host_keys()
-    user_known_hosts = os.path.expanduser("~/.ssh/known_hosts")
-    if os.path.exists(user_known_hosts):
-        try:
-            client.load_host_keys(user_known_hosts)
-        except OSError:
-            pass
+    if known_hosts_files is None:
+        client.load_system_host_keys()
+        user_known_hosts = os.path.expanduser("~/.ssh/known_hosts")
+        if os.path.exists(user_known_hosts):
+            try:
+                client.load_host_keys(user_known_hosts)
+            except OSError:
+                pass
+    else:
+        # ``HostKeys.load`` rather than ``client.load_host_keys``: the latter
+        # also makes that file paramiko's save target, which would rewrite it
+        # with every key loaded from the other files.
+        for path in known_hosts_files:
+            expanded = os.path.expanduser(path)
+            if os.path.isfile(expanded):
+                try:
+                    client.get_host_keys().load(expanded)
+                except OSError:
+                    pass
 
     policy = os.environ.get("SRUNX_SSH_HOST_KEY_POLICY", "reject").strip().lower()
     if policy == "accept-new":
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        if known_hosts_files:
+            client.set_missing_host_key_policy(
+                _AppendNewHostKey(os.path.expanduser(known_hosts_files[0]))
+            )
+        else:
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     elif policy == "warn":
         client.set_missing_host_key_policy(paramiko.WarningPolicy())
     else:
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+
+class _AppendNewHostKey(paramiko.MissingHostKeyPolicy):
+    """Trust-on-first-use that appends the new key to one known_hosts file."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def missing_host_key(
+        self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey
+    ) -> None:
+        client.get_host_keys().add(hostname, key.get_name(), key)
+        line = f"{hostname} {key.get_name()} {key.get_base64()}\n"
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "r+b") as f:
+                # Keep the new entry on its own line when the file does not
+                # end with a newline (otherwise it joins the last record).
+                if f.seek(0, os.SEEK_END) > 0:
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        line = "\n" + line
+                f.write(line.encode())
+        except OSError as exc:
+            # The key is still trusted for this connection, as with OpenSSH
+            # when known_hosts cannot be written.
+            _logger.warning(
+                "Could not record host key for {} in {}: {}", hostname, self.path, exc
+            )
 
 
 # scontrol prints whitespace-separated ``Key=Value`` tokens; ``JobState=`` is

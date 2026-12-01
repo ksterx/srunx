@@ -40,6 +40,9 @@ class RemoteFileManager:
                     port=self._conn.port,
                     key_filename=self._conn.key_filename,
                     proxy_jump=self._conn.proxy_jump,
+                    proxy_command=self._conn.proxy_command,
+                    host_key_alias=self._conn.host_key_alias,
+                    user_known_hosts_file=self._conn.user_known_hosts_file,
                     ssh_config_path=self._conn.ssh_config_path,
                 )
             except RuntimeError:

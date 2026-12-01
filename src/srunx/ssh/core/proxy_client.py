@@ -1,3 +1,4 @@
+import getpass
 from typing import Any
 
 import paramiko
@@ -29,7 +30,8 @@ class ProxySSHClient:
 
             proxy_connect_kwargs = {
                 "hostname": proxy_host_config.hostname,
-                "username": proxy_host_config.user,
+                # A Host block without User means the local user (OpenSSH).
+                "username": proxy_host_config.user or getpass.getuser(),
                 "port": proxy_host_config.port,
             }
 
@@ -71,7 +73,9 @@ class ProxySSHClient:
         """Connect to target host through proxy"""
 
         # Get proxy host configuration
-        proxy_host_config = get_ssh_config_host(proxy_host_name, ssh_config_path)
+        proxy_host_config = get_ssh_config_host(
+            proxy_host_name, ssh_config_path, alias=True
+        )
         if not proxy_host_config:
             raise ValueError(f"Proxy host '{proxy_host_name}' not found in SSH config")
 

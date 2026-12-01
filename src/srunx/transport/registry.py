@@ -21,6 +21,7 @@ paramiko import cost (R-3).
 
 from __future__ import annotations
 
+import getpass
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -232,19 +233,28 @@ def _format_ssh_banner_body(*, profile_name: str, source_display: str) -> str:
     username = profile.username
     hostname = profile.hostname
     port = profile.port
+    via = profile.proxy_jump
     if (not username or not hostname) and profile.ssh_host:
         try:
             from srunx.ssh.core.ssh_config import get_ssh_config_host
 
-            resolved = get_ssh_config_host(profile.ssh_host)
+            resolved = get_ssh_config_host(profile.ssh_host, alias=True)
         except Exception as exc:  # noqa: BLE001 — banner must never raise
             logger.debug(
                 "ssh_config lookup for alias {!r} failed: {}", profile.ssh_host, exc
             )
             resolved = None
         if resolved is not None:
-            username = username or resolved.user
+            # A Host block without User means the local user (OpenSSH).
+            username = username or resolved.user or getpass.getuser()
             hostname = hostname or resolved.hostname
+            if not via:
+                via = (
+                    "ProxyCommand"
+                    if resolved.proxy_command
+                    and resolved.proxy_command.strip().lower() != "none"
+                    else resolved.proxy_jump
+                )
             # ServerProfile.port defaults to 22; only override when the
             # profile hasn't been explicitly customised and the ssh_config
             # Host block specifies a non-default port.
@@ -264,8 +274,8 @@ def _format_ssh_banner_body(*, profile_name: str, source_display: str) -> str:
             f"[dim italic]({source_display})[/dim italic]"
         )
 
-    if profile.proxy_jump:
-        target += f" via {profile.proxy_jump}"
+    if via and via.strip().lower() != "none":
+        target += f" via {via}"
     return (
         f"[bold]Connected to[/bold] [cyan]{target}[/cyan]  "
         f"[dim italic](cluster: {profile_name} · {source_display})[/dim italic]"
