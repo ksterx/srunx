@@ -22,6 +22,11 @@ class SSHHost(BaseModel):
     user_known_hosts_file: str | None = Field(
         None, description="UserKnownHostsFile (raw, may list several files)"
     )
+    set_fields: frozenset[str] = Field(
+        default_factory=frozenset,
+        description="Fields the Host block wrote explicitly (port defaults to "
+        "22 either way, so presence is tracked separately)",
+    )
     forward_agent: bool | None = Field(
         None, description="The forward agent of the SSH host"
     )
@@ -32,6 +37,19 @@ class SSHHost(BaseModel):
         if v:
             return os.path.expanduser(v)
         return None
+
+
+# ssh_config keyword (lower-case) -> SSHHost field it sets.
+_OPTION_FIELDS: dict[str, str] = {
+    "user": "user",
+    "port": "port",
+    "identityfile": "identity_file",
+    "proxycommand": "proxy_command",
+    "proxyjump": "proxy_jump",
+    "forwardagent": "forward_agent",
+    "hostkeyalias": "host_key_alias",
+    "userknownhostsfile": "user_known_hosts_file",
+}
 
 
 class SSHConfigParser:
@@ -120,6 +138,9 @@ class SSHConfigParser:
             forward_agent=forward_agent,
             host_key_alias=config.get("hostkeyalias"),
             user_known_hosts_file=config.get("userknownhostsfile"),
+            set_fields=frozenset(
+                field for key, field in _OPTION_FIELDS.items() if key in config
+            ),
         )
 
     def get_host(self, host_pattern: str) -> SSHHost | None:
@@ -137,19 +158,15 @@ class SSHConfigParser:
             wildcard = self._match_wildcard(host_pattern)
             if wildcard is None:
                 return exact
+            inherited = {
+                field
+                for field in _OPTION_FIELDS.values()
+                if field not in exact.set_fields and field in wildcard.set_fields
+            }
             return exact.model_copy(
                 update={
-                    field: getattr(wildcard, field)
-                    for field in (
-                        "user",
-                        "identity_file",
-                        "proxy_command",
-                        "proxy_jump",
-                        "forward_agent",
-                        "host_key_alias",
-                        "user_known_hosts_file",
-                    )
-                    if not getattr(exact, field)
+                    **{field: getattr(wildcard, field) for field in inherited},
+                    "set_fields": exact.set_fields | inherited,
                 }
             )
 
@@ -177,6 +194,7 @@ class SSHConfigParser:
                     forward_agent=host.forward_agent,
                     host_key_alias=host.host_key_alias,
                     user_known_hosts_file=host.user_known_hosts_file,
+                    set_fields=host.set_fields,
                 )
 
         return None

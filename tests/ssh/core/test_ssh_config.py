@@ -142,3 +142,24 @@ class TestUserlessAndHostKeyOptions:
         assert host.user == "bob"
         assert host.identity_file == os.path.expanduser("~/.ssh/id_hpc")  # exact wins
         assert host.proxy_jump == "bastion"
+
+    def test_userless_exact_block_inherits_wildcard_port_only_if_unset(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host login1.hpc.example.org\n"
+            "    IdentityFile ~/.ssh/id_hpc\n"
+            "    ForwardAgent no\n"
+            "Host login2.hpc.example.org\n"
+            "    Port 22\n"
+            "Host *.hpc.example.org\n"
+            "    User bob\n"
+            "    Port 2222\n"
+            "    ForwardAgent yes\n"
+        )
+        parser = SSHConfigParser(str(cfg))
+        login1 = parser.get_host("login1.hpc.example.org")
+        assert login1.user == "bob"
+        assert login1.port == 2222
+        assert login1.forward_agent is False  # explicit "no" is kept
+        login2 = parser.get_host("login2.hpc.example.org")
+        assert login2.port == 22  # explicit Port 22 is kept
