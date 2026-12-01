@@ -125,13 +125,15 @@ class TestUserlessAndHostKeyOptions:
     def test_catch_all_defaults_block_alone_is_not_a_match(self, tmp_path):
         """A mistyped alias still reports "not found" with a ``Host *`` block."""
         cfg = tmp_path / "config"
-        cfg.write_text("Host *\n    AddKeysToAgent yes\n    IdentityFile ~/.ssh/k\n")
+        key = tmp_path / "k"
+        key.write_text("")
+        cfg.write_text(f"Host *\n    AddKeysToAgent yes\n    IdentityFile {key}\n")
         parser = SSHConfigParser(str(cfg))
         assert parser.get_host("clustr-typo", alias=True) is None
         # A plain host name still gets the defaults, as in OpenSSH.
         plain = parser.get_host("dgx.example.org")
         assert plain is not None
-        assert plain.identity_file == os.path.expanduser("~/.ssh/k")
+        assert plain.identity_file == str(key)
 
     def test_catch_all_with_user_still_matches(self, tmp_path):
         cfg = tmp_path / "config"
@@ -288,9 +290,16 @@ class TestUserlessAndHostKeyOptions:
         assert host.identity_file == os.path.expanduser("~/.ssh/cluster_key")
 
     def test_catch_all_identity_file_used_when_host_sets_none(self, tmp_path):
+        key = tmp_path / "id_ed25519"
+        key.write_text("")
+        cfg = tmp_path / "config"
+        cfg.write_text(f"Host *\n    IdentityFile {key}\nHost c\n    User me\n")
+        host = SSHConfigParser(str(cfg)).get_host("c")
+        assert host.identity_file == str(key)
+
+    def test_missing_catch_all_identity_file_is_skipped(self, tmp_path):
         cfg = tmp_path / "config"
         cfg.write_text(
-            "Host *\n    IdentityFile ~/.ssh/id_ed25519\nHost c\n    User me\n"
+            f"Host *\n    IdentityFile {tmp_path / 'gone'}\nHost c\n    User me\n"
         )
-        host = SSHConfigParser(str(cfg)).get_host("c")
-        assert host.identity_file == os.path.expanduser("~/.ssh/id_ed25519")
+        assert SSHConfigParser(str(cfg)).get_host("c").identity_file is None

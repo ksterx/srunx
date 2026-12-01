@@ -215,6 +215,15 @@ class SSHConfigParser:
         )
         if specific_key is not None and specific_key != merged.identity_file:
             merged = merged.model_copy(update={"identity_file": specific_key})
+        elif (
+            specific_key is None
+            and merged.identity_file
+            and not os.path.exists(merged.identity_file)
+        ):
+            # A key named only by ``Host *`` that does not exist (a leftover
+            # ``IdentityFile ~/.ssh/id_rsa``) is skipped, as OpenSSH does;
+            # paramiko would instead abort the connect with FileNotFoundError.
+            merged = merged.model_copy(update={"identity_file": None})
         return merged
 
     def _match_pattern(self, pattern: str, hostname: str) -> bool:
