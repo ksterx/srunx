@@ -313,10 +313,12 @@ How srunx runs the command:
   `ProxyJump none` mean "no proxy", and setting both `ProxyJump` and
   `ProxyCommand` is an error. OpenSSH would use whichever line comes first,
   and srunx does not track that order.
-- Matching `Host` blocks are combined as in OpenSSH: the block for the exact
-  name first, then wildcard blocks in file order, and the first value wins.
-  `ProxyCommand` and `ProxyJump` count as one setting. A block for the exact
-  name that sets `User` is used on its own, as srunx always did.
+- Matching `Host` blocks are combined as in OpenSSH: every block whose
+  pattern matches is read in file order, and the first value wins.
+  `ProxyCommand` and `ProxyJump` count as one setting, decided by the first
+  block that sets either. A name matched only by a catch-all `Host *` block
+  without `User` counts as not configured, so a mistyped `--host` alias is
+  still reported.
 - Comments must be on their own line; srunx does not strip a trailing
   `# ...` from a value.
 - `Match` and `Include` directives are not read. If your `ProxyCommand` comes

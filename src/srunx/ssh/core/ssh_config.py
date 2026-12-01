@@ -176,30 +176,27 @@ class SSHConfigParser:
         )
 
     def get_host(self, host_pattern: str) -> SSHHost | None:
-        """Resolve *host_pattern* against the parsed Host blocks.
+        """Resolve *host_pattern* against the parsed Host blocks, like OpenSSH.
 
-        A concrete block that sets ``User`` is returned as is (srunx's
-        long-standing behaviour). Otherwise the concrete block, if any, and
-        every matching wildcard block are merged as OpenSSH does: blocks are
-        read in that order and the first value seen for an option wins.
-        ``ProxyCommand`` and ``ProxyJump`` count as one option, so a block
-        that sets either is not overridden by a later block setting the
-        other. Returns None when no block matches.
+        Every matching block (concrete or wildcard) is read in file order and
+        the first value seen for an option wins. ``ProxyCommand`` and
+        ``ProxyJump`` count as one option: the first block that sets either
+        decides both (a block setting both is left for ``select_proxy`` to
+        reject).
+
+        Returns None when nothing specific matches: no block at all, or only
+        a catch-all ``Host *`` without ``User`` (a defaults block, as in most
+        configs). That keeps "not found in ~/.ssh/config" for a mistyped
+        alias, as before ProxyCommand support.
         """
-        exact = self.hosts.get(host_pattern)
-        if exact is not None and _is_wildcard(host_pattern):
-            exact = None
-        if exact is not None and exact.user:
-            return exact
-        blocks = [] if exact is None else [exact]
-        blocks += [
-            host
+        matches = [
+            (pattern, host)
             for pattern, host in self.hosts.items()
-            if _is_wildcard(pattern) and self._match_pattern(pattern, host_pattern)
+            if self._match_pattern(pattern, host_pattern)
         ]
-        if not blocks:
+        if not any(pattern != "*" or host.user for pattern, host in matches):
             return None
-        return _merge_blocks(host_pattern, blocks)
+        return _merge_blocks(host_pattern, [host for _pattern, host in matches])
 
     def _match_pattern(self, pattern: str, hostname: str) -> bool:
         """Simple pattern matching for SSH host patterns"""

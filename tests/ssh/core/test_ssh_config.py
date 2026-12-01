@@ -122,12 +122,41 @@ class TestUserlessAndHostKeyOptions:
         assert host.host_key_alias == "compute.123"
         assert host.user_known_hosts_file == "~/.ssh/google_compute_known_hosts"
 
-    def test_userless_wildcard_matches_like_openssh(self, tmp_path):
+    def test_catch_all_defaults_block_alone_is_not_a_match(self, tmp_path):
+        """A mistyped alias still reports "not found" with a ``Host *`` block."""
         cfg = tmp_path / "config"
-        cfg.write_text("Host *\n    ServerAliveInterval 30\n")
+        cfg.write_text("Host *\n    AddKeysToAgent yes\n    IdentityFile ~/.ssh/k\n")
+        assert SSHConfigParser(str(cfg)).get_host("clustr-typo") is None
+
+    def test_catch_all_with_user_still_matches(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text("Host *\n    User u\n")
         host = SSHConfigParser(str(cfg)).get_host("anything")
-        assert host is not None
-        assert (host.hostname, host.user, host.port) == ("anything", "", 22)
+        assert (host.hostname, host.user) == ("anything", "u")
+
+    def test_exact_block_with_user_inherits_wildcard_proxycommand(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host gcp-*\n"
+            "    ProxyCommand gcloud compute start-iap-tunnel %h 22 --listen-on-stdin\n"
+            "Host gcp-a\n"
+            "    User alice\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("gcp-a")
+        assert host.user == "alice"
+        assert host.proxy_command is not None
+
+    def test_blocks_are_read_in_file_order(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host *.corp\n"
+            "    ProxyJump bastion\n"
+            "Host db.corp\n"
+            "    User u\n"
+            "    ProxyJump none\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("db.corp")
+        assert host.proxy_jump == "bastion"  # first in the file wins, as in ssh
 
     def test_no_matching_block(self, tmp_path):
         cfg = tmp_path / "config"
