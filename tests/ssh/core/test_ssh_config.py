@@ -227,3 +227,13 @@ class TestUserlessAndHostKeyOptions:
         assert login1.forward_agent is False  # explicit "no" is kept
         login2 = parser.get_host("login2.hpc.example.org")
         assert login2.port == 22  # explicit Port 22 is kept
+
+    def test_conflict_within_one_block_is_kept_for_select_proxy(self, tmp_path):
+        from srunx.ssh.core.config import select_proxy
+
+        cfg = tmp_path / "config"
+        cfg.write_text("Host gcp-*\n    ProxyCommand nc %h %p\n    ProxyJump bastion\n")
+        host = SSHConfigParser(str(cfg)).get_host("gcp-1")
+        assert host.proxy_command and host.proxy_jump
+        with pytest.raises(ValueError, match="both ProxyJump and ProxyCommand"):
+            select_proxy(None, host)

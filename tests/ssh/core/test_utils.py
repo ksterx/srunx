@@ -70,3 +70,19 @@ class TestKnownHostsOverride:
         client = paramiko.SSHClient()
         configure_host_key_verification(client, [str(tmp_path)])  # a directory
         assert len(client.get_host_keys()) == 0
+
+    def test_accept_new_appends_on_its_own_line(self, tmp_path, monkeypatch):
+        from srunx.ssh.core.utils import configure_host_key_verification
+
+        monkeypatch.setenv("SRUNX_SSH_HOST_KEY_POLICY", "accept-new")
+        known = tmp_path / "known"
+        old = paramiko.RSAKey.generate(2048)
+        known.write_text(f"other ssh-rsa {old.get_base64()}")  # no trailing \\n
+        client = paramiko.SSHClient()
+        configure_host_key_verification(client, [str(known)])
+        key = paramiko.RSAKey.generate(2048)
+        client._policy.missing_host_key(client, "compute.1", key)
+
+        reloaded = paramiko.HostKeys(str(known))
+        assert reloaded.lookup("other") is not None
+        assert reloaded.lookup("compute.1") is not None

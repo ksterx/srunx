@@ -64,10 +64,14 @@ def _merge_blocks(name: str, blocks: list[SSHHost]) -> SSHHost:
     """Merge *blocks* (in precedence order) for host *name*, first value wins."""
     values: dict[str, object] = {}
     for block in blocks:
+        # The proxy pair is decided by the first block that sets either one.
+        # Within that block both are kept, so select_proxy() still rejects a
+        # block that sets both instead of silently picking one.
+        proxy_taken = bool(_PROXY_FIELDS & values.keys())
         for field in _OPTION_FIELDS.values():
             if field not in block.set_fields or field in values:
                 continue
-            if field in _PROXY_FIELDS and _PROXY_FIELDS & values.keys():
+            if field in _PROXY_FIELDS and proxy_taken:
                 continue
             values[field] = getattr(block, field)
     set_fields = frozenset(values)
