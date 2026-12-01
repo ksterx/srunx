@@ -524,3 +524,41 @@ class TestSubmissionContextMountSelection:
         )
         assert ctx is not None
         assert ctx.mount_name is None
+
+
+class TestSshBannerProxy:
+    """The banner names the proxy that ~/.ssh/config supplies (#260)."""
+
+    def _banner(self, monkeypatch, resolved):
+        import getpass
+
+        from srunx.ssh.core import ssh_config
+        from srunx.ssh.core.config import ServerProfile
+        from srunx.transport import registry
+
+        profile = ServerProfile(
+            hostname="", username="", key_filename="", ssh_host="iapvm"
+        )
+        monkeypatch.setattr(registry, "_lookup_profile_silently", lambda _n: profile)
+        monkeypatch.setattr(
+            ssh_config, "get_ssh_config_host", lambda *_a, **_k: resolved
+        )
+        body = registry._format_ssh_banner_body(profile_name="gcp", source_display="x")
+        return body, getpass.getuser()
+
+    def test_proxycommand_and_local_user(self, monkeypatch):
+        from srunx.ssh.core.ssh_config import SSHHost
+
+        body, me = self._banner(
+            monkeypatch,
+            SSHHost(hostname="instance-1", user="", proxy_command="gcloud ... %h %p"),
+        )
+        assert f"{me}@instance-1 via ProxyCommand" in body
+
+    def test_ssh_config_proxyjump(self, monkeypatch):
+        from srunx.ssh.core.ssh_config import SSHHost
+
+        body, _ = self._banner(
+            monkeypatch, SSHHost(hostname="dgx", user="u", proxy_jump="bastion")
+        )
+        assert "u@dgx via bastion" in body

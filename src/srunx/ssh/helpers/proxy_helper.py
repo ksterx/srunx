@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import getpass
 import sys
 
 from ..core.ssh_config import get_ssh_config_host
@@ -25,7 +26,8 @@ def suggest_port_forwarding(host: str, ssh_config_path: str | None = None):
     print("   If you have direct access to the target host, add a cluster with:")
     print(
         f"   srunx cluster add {host}-direct --hostname <real_hostname> "
-        f"--username {ssh_host.user} --key-file {ssh_host.identity_file}"
+        f"--username {ssh_host.user or getpass.getuser()} "
+        f"--key-file {ssh_host.identity_file}"
     )
 
     print("\n3. Use SSH config with a bastion setup:")

@@ -41,3 +41,32 @@ class TestHostKeyVerification:
         client = paramiko.SSHClient()
         configure_host_key_verification(client)
         assert isinstance(client._policy, paramiko.WarningPolicy)
+
+
+class TestKnownHostsOverride:
+    """UserKnownHostsFile handling in configure_host_key_verification (#260)."""
+
+    def test_accept_new_creates_missing_first_file(self, tmp_path, monkeypatch):
+        from srunx.ssh.core.utils import configure_host_key_verification
+
+        monkeypatch.setenv("SRUNX_SSH_HOST_KEY_POLICY", "accept-new")
+        first = tmp_path / "missing_known_hosts"
+        second = tmp_path / "second"
+        second.write_text("")
+        client = paramiko.SSHClient()
+        configure_host_key_verification(client, [str(first), str(second)])
+
+        key = paramiko.RSAKey.generate(2048)
+        client._policy.missing_host_key(client, "compute.1", key)
+
+        assert first.read_text() == f"compute.1 ssh-rsa {key.get_base64()}\n"
+        assert (first.stat().st_mode & 0o777) == 0o600
+        assert second.read_text() == ""
+        assert client.get_host_keys().lookup("compute.1") is not None
+
+    def test_unreadable_entry_is_skipped(self, tmp_path):
+        from srunx.ssh.core.utils import configure_host_key_verification
+
+        client = paramiko.SSHClient()
+        configure_host_key_verification(client, [str(tmp_path)])  # a directory
+        assert len(client.get_host_keys()) == 0

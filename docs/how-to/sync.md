@@ -271,9 +271,11 @@ as Google Cloud IAP TCP forwarding. With IAP you do not need the
 `gcloud compute config-ssh` asks for.
 
 ```sshconfig
+# HostName is the instance name, passed to IAP as %h.
+# User is optional; without it your local user name is used.
 Host my-vm
-    HostName my-vm                       # the instance name, passed to IAP as %h
-    User researcher                      # optional; defaults to your local user
+    HostName my-vm
+    User researcher
     IdentityFile ~/.ssh/google_compute_engine
     ProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin --project=my-project --zone=us-central1-a --verbosity=warning
     # Where `gcloud compute ssh --tunnel-through-iap` stores the host key:
@@ -311,6 +313,12 @@ How srunx runs the command:
   `ProxyJump none` mean "no proxy", and setting both `ProxyJump` and
   `ProxyCommand` is an error. OpenSSH would use whichever line comes first,
   and srunx does not track that order.
+- Matching `Host` blocks are combined as in OpenSSH: the block for the exact
+  name first, then wildcard blocks in file order, and the first value wins.
+  `ProxyCommand` and `ProxyJump` count as one setting. A block for the exact
+  name that sets `User` is used on its own, as srunx always did.
+- Comments must be on their own line; srunx does not strip a trailing
+  `# ...` from a value.
 - `Match` and `Include` directives are not read. If your `ProxyCommand` comes
   from one of those, copy it into the `Host` block.
 

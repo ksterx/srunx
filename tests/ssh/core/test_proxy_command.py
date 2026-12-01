@@ -160,3 +160,19 @@ class TestManagedProxyCommand:
             for fd in fillers:
                 os.close(fd)
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_no_group_signal_after_leader_reaped_elsewhere(self, monkeypatch):
+        proxy = ManagedProxyCommand("true")
+        proxy.process.wait()  # reaped outside close(): pid may be reused
+        calls = []
+        monkeypatch.setattr(
+            "srunx.ssh.core.proxy_command.os.killpg",
+            lambda pid, sig: calls.append((pid, sig)),
+        )
+        proxy.close()
+        assert calls == []
+
+        from srunx.ssh.core.proxy_command import _kill_group
+
+        _kill_group(proxy.process)
+        assert calls == []

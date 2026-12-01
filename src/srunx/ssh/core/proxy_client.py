@@ -1,3 +1,4 @@
+import getpass
 from typing import Any
 
 import paramiko
@@ -29,7 +30,8 @@ class ProxySSHClient:
 
             proxy_connect_kwargs = {
                 "hostname": proxy_host_config.hostname,
-                "username": proxy_host_config.user,
+                # A Host block without User means the local user (OpenSSH).
+                "username": proxy_host_config.user or getpass.getuser(),
                 "port": proxy_host_config.port,
             }
 

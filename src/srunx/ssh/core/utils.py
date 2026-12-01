@@ -16,6 +16,10 @@ from typing import Any
 
 import paramiko
 
+from srunx.common.logging import get_logger
+
+_logger = get_logger(__name__)
+
 
 def configure_host_key_verification(
     client: paramiko.SSHClient, known_hosts_files: list[str] | None = None
@@ -39,7 +43,9 @@ def configure_host_key_verification(
     replaces ``~/.ssh/known_hosts`` instead of adding to it, as in OpenSSH.
     paramiko consults the keys loaded by ``load_system_host_keys`` first, so
     a stale entry left in the default file would otherwise win over the
-    correct key in the configured one. Missing files are skipped.
+    correct key in the configured one. Missing or unreadable files are
+    skipped. With ``accept-new``, a new key is appended to the first listed
+    file (created if missing), where OpenSSH writes it.
     """
     if known_hosts_files is None:
         client.load_system_host_keys()
@@ -50,21 +56,52 @@ def configure_host_key_verification(
             except OSError:
                 pass
     else:
-        # paramiko saves newly accepted keys (``accept-new``) to the file
-        # loaded last; load in reverse so that is the first listed file,
-        # where OpenSSH writes them.
-        for path in reversed(known_hosts_files):
+        # ``HostKeys.load`` rather than ``client.load_host_keys``: the latter
+        # also makes that file paramiko's save target, which would rewrite it
+        # with every key loaded from the other files.
+        for path in known_hosts_files:
             expanded = os.path.expanduser(path)
-            if os.path.exists(expanded):
-                client.load_host_keys(expanded)
+            if os.path.isfile(expanded):
+                try:
+                    client.get_host_keys().load(expanded)
+                except OSError:
+                    pass
 
     policy = os.environ.get("SRUNX_SSH_HOST_KEY_POLICY", "reject").strip().lower()
     if policy == "accept-new":
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        if known_hosts_files:
+            client.set_missing_host_key_policy(
+                _AppendNewHostKey(os.path.expanduser(known_hosts_files[0]))
+            )
+        else:
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     elif policy == "warn":
         client.set_missing_host_key_policy(paramiko.WarningPolicy())
     else:
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+
+class _AppendNewHostKey(paramiko.MissingHostKeyPolicy):
+    """Trust-on-first-use that appends the new key to one known_hosts file."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def missing_host_key(
+        self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey
+    ) -> None:
+        client.get_host_keys().add(hostname, key.get_name(), key)
+        line = f"{hostname} {key.get_name()} {key.get_base64()}\n"
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(line)
+        except OSError as exc:
+            # The key is still trusted for this connection, as with OpenSSH
+            # when known_hosts cannot be written.
+            _logger.warning(
+                "Could not record host key for {} in {}: {}", hostname, self.path, exc
+            )
 
 
 # scontrol prints whitespace-separated ``Key=Value`` tokens; ``JobState=`` is

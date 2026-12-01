@@ -122,10 +122,74 @@ class TestUserlessAndHostKeyOptions:
         assert host.host_key_alias == "compute.123"
         assert host.user_known_hosts_file == "~/.ssh/google_compute_known_hosts"
 
-    def test_wildcard_without_user_still_skipped(self, tmp_path):
+    def test_userless_wildcard_matches_like_openssh(self, tmp_path):
         cfg = tmp_path / "config"
         cfg.write_text("Host *\n    ServerAliveInterval 30\n")
+        host = SSHConfigParser(str(cfg)).get_host("anything")
+        assert host is not None
+        assert (host.hostname, host.user, host.port) == ("anything", "", 22)
+
+    def test_no_matching_block(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text("Host other\n    User u\n")
         assert SSHConfigParser(str(cfg)).get_host("anything") is None
+
+    def test_userless_wildcard_proxycommand_applies(self, tmp_path):
+        """C1: ``Host gcp-*`` with ProxyCommand and no User."""
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host gcp-*\n"
+            "    ProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin\n"
+            "    HostKeyAlias compute.1\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("gcp-login")
+        assert host is not None
+        assert host.hostname == "gcp-login"
+        assert host.proxy_command.startswith("gcloud compute start-iap-tunnel")
+        assert host.host_key_alias == "compute.1"
+
+    def test_proxy_options_are_one_setting_when_merging(self, tmp_path):
+        """C2: exact ProxyCommand is not joined by a wildcard ProxyJump."""
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host iapvm\n"
+            "    ProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin\n"
+            "Host *\n"
+            "    User alice\n"
+            "    ProxyJump bastion\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("iapvm")
+        assert host.user == "alice"
+        assert host.proxy_command is not None
+        assert host.proxy_jump is None
+
+    def test_userless_exact_block_inherits_wildcard_hostname(self, tmp_path):
+        """Codex: HostName from the wildcard block, with %h expanded."""
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host alias\n"
+            "    IdentityFile ~/.ssh/k\n"
+            "Host *\n"
+            "    User alice\n"
+            "    HostName %h.example.org\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("alias")
+        assert (host.hostname, host.user) == ("alias.example.org", "alice")
+
+    def test_wildcard_blocks_merge_first_value_wins(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host *.hpc\n"
+            "    IdentityFile ~/.ssh/first\n"
+            "Host *\n"
+            "    User bob\n"
+            "    IdentityFile ~/.ssh/second\n"
+            "    Port 2200\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("n1.hpc")
+        assert host.user == "bob"
+        assert host.identity_file == os.path.expanduser("~/.ssh/first")
+        assert host.port == 2200
 
     def test_userless_exact_block_inherits_wildcard_user(self, tmp_path):
         cfg = tmp_path / "config"

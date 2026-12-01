@@ -41,6 +41,7 @@ class SSHHost(BaseModel):
 
 # ssh_config keyword (lower-case) -> SSHHost field it sets.
 _OPTION_FIELDS: dict[str, str] = {
+    "hostname": "hostname",
     "user": "user",
     "port": "port",
     "identityfile": "identity_file",
@@ -50,6 +51,36 @@ _OPTION_FIELDS: dict[str, str] = {
     "hostkeyalias": "host_key_alias",
     "userknownhostsfile": "user_known_hosts_file",
 }
+
+
+_PROXY_FIELDS = frozenset({"proxy_command", "proxy_jump"})
+
+
+def _is_wildcard(pattern: str) -> bool:
+    return "*" in pattern or "?" in pattern
+
+
+def _merge_blocks(name: str, blocks: list[SSHHost]) -> SSHHost:
+    """Merge *blocks* (in precedence order) for host *name*, first value wins."""
+    values: dict[str, object] = {}
+    for block in blocks:
+        for field in _OPTION_FIELDS.values():
+            if field not in block.set_fields or field in values:
+                continue
+            if field in _PROXY_FIELDS and _PROXY_FIELDS & values.keys():
+                continue
+            values[field] = getattr(block, field)
+    set_fields = frozenset(values)
+    hostname = values.pop("hostname", None)
+    return SSHHost.model_validate(
+        {
+            "user": "",
+            **values,
+            # OpenSSH expands %h in HostName to the name being looked up.
+            "hostname": str(hostname).replace("%h", name) if hostname else name,
+            "set_fields": set_fields,
+        }
+    )
 
 
 class SSHConfigParser:
@@ -109,13 +140,10 @@ class SSHConfigParser:
         # For wildcard patterns (*), always use the provided hostname when querying
         hostname = config.get("hostname", host_pattern)
 
-        if "user" not in config:
-            # A wildcard block without User (``Host *`` holding only defaults)
-            # is not a usable host on its own. A concrete alias without User
-            # is — OpenSSH falls back to the local user — and is the usual
-            # shape of an IAP / ProxyCommand block.
-            if "*" in host_pattern or "?" in host_pattern:
-                return None
+        # Blocks without User are kept: a concrete alias without User uses
+        # the local user (OpenSSH), and a User-less wildcard block still
+        # contributes options such as ProxyCommand when blocks are merged in
+        # get_host.
 
         # Parse port
         if config.get("port"):
@@ -144,60 +172,30 @@ class SSHConfigParser:
         )
 
     def get_host(self, host_pattern: str) -> SSHHost | None:
-        """Get host configuration by exact match or pattern matching"""
-        # First try exact match
-        if host_pattern in self.hosts:
-            exact = self.hosts[host_pattern]
-            if exact.user:
-                return exact
-            # A User-less concrete block (kept so ProxyCommand/IAP blocks work)
-            # must not hide a wildcard block that supplies User and friends:
-            # before such blocks were kept, lookup fell through to that
-            # wildcard. Fill the exact block's unset fields from it; values in
-            # the exact block win, as when OpenSSH reads it first.
-            wildcard = self._match_wildcard(host_pattern)
-            if wildcard is None:
-                return exact
-            inherited = {
-                field
-                for field in _OPTION_FIELDS.values()
-                if field not in exact.set_fields and field in wildcard.set_fields
-            }
-            return exact.model_copy(
-                update={
-                    **{field: getattr(wildcard, field) for field in inherited},
-                    "set_fields": exact.set_fields | inherited,
-                }
-            )
+        """Resolve *host_pattern* against the parsed Host blocks.
 
-        return self._match_wildcard(host_pattern)
-
-    def _match_wildcard(self, host_pattern: str) -> SSHHost | None:
-        """Return a copy of the first wildcard block matching *host_pattern*.
-
-        Concrete names are handled by the exact lookup in :meth:`get_host`.
+        A concrete block that sets ``User`` is returned as is (srunx's
+        long-standing behaviour). Otherwise the concrete block, if any, and
+        every matching wildcard block are merged as OpenSSH does: blocks are
+        read in that order and the first value seen for an option wins.
+        ``ProxyCommand`` and ``ProxyJump`` count as one option, so a block
+        that sets either is not overridden by a later block setting the
+        other. Returns None when no block matches.
         """
-        for pattern, host in self.hosts.items():
-            if "*" not in pattern and "?" not in pattern:
-                continue
-            if self._match_pattern(pattern, host_pattern):
-                # Create a copy with the actual hostname
-                return SSHHost(
-                    hostname=host.hostname
-                    if host.hostname != pattern
-                    else host_pattern,
-                    user=host.user,
-                    port=host.port,
-                    identity_file=host.identity_file,
-                    proxy_command=host.proxy_command,
-                    proxy_jump=host.proxy_jump,
-                    forward_agent=host.forward_agent,
-                    host_key_alias=host.host_key_alias,
-                    user_known_hosts_file=host.user_known_hosts_file,
-                    set_fields=host.set_fields,
-                )
-
-        return None
+        exact = self.hosts.get(host_pattern)
+        if exact is not None and _is_wildcard(host_pattern):
+            exact = None
+        if exact is not None and exact.user:
+            return exact
+        blocks = [] if exact is None else [exact]
+        blocks += [
+            host
+            for pattern, host in self.hosts.items()
+            if _is_wildcard(pattern) and self._match_pattern(pattern, host_pattern)
+        ]
+        if not blocks:
+            return None
+        return _merge_blocks(host_pattern, blocks)
 
     def _match_pattern(self, pattern: str, hostname: str) -> bool:
         """Simple pattern matching for SSH host patterns"""

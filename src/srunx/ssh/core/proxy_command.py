@@ -112,6 +112,7 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
         self.timeout: float | None = None
         self._closed_lock = threading.Lock()
         self._close_called = False
+        self._eof = False
         self._stderr_tail: collections.deque[str] = collections.deque(
             maxlen=_STDERR_TAIL_LINES
         )
@@ -149,8 +150,11 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
 
     def stderr_tail(self) -> str:
         """Return the last lines the proxy wrote to stderr (may be empty)."""
-        # Give the drain thread a moment to catch up when the proxy just died.
-        if self.process.poll() is not None:
+        # Give the drain thread a moment to catch up when the proxy just
+        # closed its stdout. Deliberately no poll(): reaping the leader here
+        # would let its pid (= the group id) be reused before close() signals
+        # the group.
+        if self._eof:
             self._stderr_thread.join(timeout=1.0)
         return "\n".join(self._stderr_tail)
 
@@ -178,7 +182,10 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
                 select_timeout = self.timeout - elapsed
             try:
                 if self._selector.select(select_timeout):
-                    return os.read(stdout.fileno(), size)
+                    data = os.read(stdout.fileno(), size)
+                    if not data:
+                        self._eof = True
+                    return data
             except (OSError, ValueError) as exc:
                 if self._close_called:
                     return b""
@@ -208,9 +215,19 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
                 except OSError:
                     pass
 
+        # Only close() reaps the leader (no poll() elsewhere), so while
+        # ``returncode`` is None its pid — the process group id — cannot have
+        # been reused and the group may be signalled. If it was reaped some
+        # other way, the id may belong to someone else now: leave it alone.
+        if self.process.returncode is not None:
+            self._finish_close()
+            return
+
         # SIGTERM the whole group, then SIGKILL whatever is left of it after
         # the grace period. The leader exiting is not enough: a helper it
-        # started may ignore SIGTERM and would outlive the connection.
+        # started may ignore SIGTERM and would outlive the connection. (After
+        # wait() reaps the leader, a group that still has members keeps its
+        # id, so the checks below cannot hit a reused id.)
         self._signal_group(signal.SIGTERM)
         deadline = time.monotonic() + _TERM_GRACE_SECONDS
         try:
@@ -222,7 +239,9 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
         if self.process.poll() is None or _group_alive(self.process):
             self._signal_group(signal.SIGKILL)
         self.process.wait()
+        self._finish_close()
 
+    def _finish_close(self) -> None:
         self._selector.close()
         self._stderr_thread.join(timeout=1.0)
         if self.process.stderr is not None:
@@ -236,7 +255,9 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
 
     @property
     def closed(self) -> bool:
-        return self._close_called or self.process.poll() is not None
+        # No poll() here: see close(). A proxy that died on its own shows up
+        # as EOF in recv(), which ends the transport anyway.
+        return self._close_called
 
     def __repr__(self) -> str:
         return (
@@ -281,6 +302,8 @@ def _group_alive(process: subprocess.Popen[bytes]) -> bool:
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    if process.returncode is not None:
+        return  # already reaped: the group id may have been reused
     _signal_group(process, signal.SIGKILL)
     try:
         process.wait(timeout=1.0)
