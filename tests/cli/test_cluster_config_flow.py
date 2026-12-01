@@ -730,7 +730,7 @@ class TestSbatchDefaultsTable:
         )
         r = runner.invoke(app, ["sbatch", "--wrap", "echo"])
         assert r.exit_code == 2
-        assert "mem-per-cpu" in r.output
+        assert "mem-per-cpu" in re.sub(r"\x1b\[[0-9;]*m", "", r.output)
         local_slurm.submit.assert_not_called()
 
     def test_sbatch_defaults_unset_flag(self, tmp_path, local_slurm):
