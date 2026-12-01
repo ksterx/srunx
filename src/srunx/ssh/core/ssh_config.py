@@ -126,10 +126,43 @@ class SSHConfigParser:
         """Get host configuration by exact match or pattern matching"""
         # First try exact match
         if host_pattern in self.hosts:
-            return self.hosts[host_pattern]
+            exact = self.hosts[host_pattern]
+            if exact.user:
+                return exact
+            # A User-less concrete block (kept so ProxyCommand/IAP blocks work)
+            # must not hide a wildcard block that supplies User and friends:
+            # before such blocks were kept, lookup fell through to that
+            # wildcard. Fill the exact block's unset fields from it; values in
+            # the exact block win, as when OpenSSH reads it first.
+            wildcard = self._match_wildcard(host_pattern)
+            if wildcard is None:
+                return exact
+            return exact.model_copy(
+                update={
+                    field: getattr(wildcard, field)
+                    for field in (
+                        "user",
+                        "identity_file",
+                        "proxy_command",
+                        "proxy_jump",
+                        "forward_agent",
+                        "host_key_alias",
+                        "user_known_hosts_file",
+                    )
+                    if not getattr(exact, field)
+                }
+            )
 
-        # Then try pattern matching
+        return self._match_wildcard(host_pattern)
+
+    def _match_wildcard(self, host_pattern: str) -> SSHHost | None:
+        """Return a copy of the first wildcard block matching *host_pattern*.
+
+        Concrete names are handled by the exact lookup in :meth:`get_host`.
+        """
         for pattern, host in self.hosts.items():
+            if "*" not in pattern and "?" not in pattern:
+                continue
             if self._match_pattern(pattern, host_pattern):
                 # Create a copy with the actual hostname
                 return SSHHost(

@@ -113,3 +113,50 @@ class TestManagedProxyCommand:
         del proxy
         gc.collect()
         assert process.wait(timeout=5) is not None
+
+    def test_close_kills_sigterm_ignoring_helper(self):
+        # The leader exits on SIGTERM, its helper ignores it: close() must
+        # still take the helper down.
+        proxy = ManagedProxyCommand(
+            'sh -c \'sh -c "trap \\"\\" TERM; echo \\$\\$ >&2; '
+            "while :; do sleep 1; done\" & wait'"
+        )
+        import time
+
+        deadline = time.monotonic() + 5
+        while not proxy._stderr_tail and time.monotonic() < deadline:
+            time.sleep(0.02)
+        helper = int(proxy._stderr_tail[0])
+        assert _alive(helper)
+        proxy.close()
+        deadline = time.monotonic() + 5
+        while _alive(helper) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _alive(helper)
+
+    def test_recv_works_with_fd_above_1024(self):
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 1200
+        if hard != resource.RLIM_INFINITY and hard < want:
+            pytest.skip("RLIMIT_NOFILE hard limit too low")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, want), hard))
+        fillers = []
+        try:
+            while True:
+                fd = os.open(os.devnull, os.O_RDONLY)
+                fillers.append(fd)
+                if fd >= 1030:
+                    break
+            relay = "import os\nwhile (b := os.read(0, 4096)):\n    os.write(1, b)"
+            proxy = ManagedProxyCommand(f"{sys.executable} -c {shlex.quote(relay)}")
+            assert proxy.process.stdout.fileno() >= 1024
+            proxy.settimeout(5)
+            proxy.send(b"x")
+            assert proxy.recv(1) == b"x"
+            proxy.close()
+        finally:
+            for fd in fillers:
+                os.close(fd)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

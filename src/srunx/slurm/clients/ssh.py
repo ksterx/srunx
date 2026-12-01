@@ -26,6 +26,7 @@ connection lock + lifecycle.
 
 from __future__ import annotations
 
+import getpass
 import shlex
 import threading
 from collections.abc import Sequence
@@ -158,7 +159,9 @@ class SlurmSSHClient:
                         f"SSH host '{profile.ssh_host}' not found in ~/.ssh/config"
                     )
                 self._hostname = ssh_host.hostname or profile.ssh_host
-                self._username = ssh_host.user or ""
+                # A Host block without ``User`` means the local user (OpenSSH);
+                # resolve it here so connection_spec / from_spec carry it.
+                self._username = ssh_host.user or getpass.getuser()
                 self._key_filename = ssh_host.identity_file
                 self._port = ssh_host.port or 22
                 self._proxy = select_proxy(None, ssh_host)
@@ -186,7 +189,9 @@ class SlurmSSHClient:
                     resolved_hostname = ssh_host.hostname
                     if ssh_host.identity_file and not resolved_key:
                         resolved_key = ssh_host.identity_file
-                    if ssh_host.port:
+                    # Same rule as connection_params: an explicit cluster port
+                    # wins; SSHHost.port defaults to 22 even when unset.
+                    if ssh_host.port and resolved_port == 22:
                         resolved_port = ssh_host.port
                     resolved_proxy = select_proxy(profile.proxy_jump, ssh_host)
 

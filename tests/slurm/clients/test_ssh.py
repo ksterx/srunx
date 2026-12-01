@@ -97,3 +97,29 @@ def test_failed_proxy_error_reaches_caller(monkeypatch):
 
     with pytest.raises(RuntimeError, match="IAP denied"):
         client._ensure_connected()
+
+
+def test_userless_host_resolves_local_user_and_clones(monkeypatch):
+    import getpass
+
+    host = SSHHost(
+        hostname="instance-1", user="", identity_file="/k", proxy_command=IAP
+    )
+    profile = ServerProfile(hostname="", username="", key_filename="", ssh_host="iap")
+    _patch(monkeypatch, profile, {"iap": host})
+
+    spec = SlurmSSHClient(profile_name="gcp").connection_spec
+    assert spec.username == getpass.getuser()
+
+    clone = SlurmSSHClient.from_spec(spec)  # used to raise: empty username
+    assert clone.connection_spec.proxy_command == IAP
+
+
+def test_explicit_cluster_port_survives_userless_block(monkeypatch):
+    host = SSHHost(hostname="h.example.org", user="", identity_file="/k")
+    profile = ServerProfile(
+        hostname="h.example.org", username="me", key_filename="/k", port=2222
+    )
+    _patch(monkeypatch, profile, {"h.example.org": host})
+
+    assert SlurmSSHClient(profile_name="c").connection_spec.port == 2222

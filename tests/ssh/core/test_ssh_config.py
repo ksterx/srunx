@@ -126,3 +126,19 @@ class TestUserlessAndHostKeyOptions:
         cfg = tmp_path / "config"
         cfg.write_text("Host *\n    ServerAliveInterval 30\n")
         assert SSHConfigParser(str(cfg)).get_host("anything") is None
+
+    def test_userless_exact_block_inherits_wildcard_user(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host login1.hpc.example.org\n"
+            "    IdentityFile ~/.ssh/id_hpc\n"
+            "Host *.hpc.example.org\n"
+            "    User bob\n"
+            "    IdentityFile ~/.ssh/other\n"
+            "    ProxyJump bastion\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("login1.hpc.example.org")
+        assert host is not None
+        assert host.user == "bob"
+        assert host.identity_file == os.path.expanduser("~/.ssh/id_hpc")  # exact wins
+        assert host.proxy_jump == "bastion"

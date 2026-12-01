@@ -17,7 +17,9 @@ from typing import Any
 import paramiko
 
 
-def configure_host_key_verification(client: paramiko.SSHClient) -> None:
+def configure_host_key_verification(
+    client: paramiko.SSHClient, known_hosts_files: list[str] | None = None
+) -> None:
     """Load known host keys and set the missing-host-key policy on ``client``.
 
     Loads both the system host-keys file and the user's ``~/.ssh/known_hosts``
@@ -32,14 +34,29 @@ def configure_host_key_verification(client: paramiko.SSHClient) -> None:
     - ``warn``: legacy behaviour — accept unknown keys with only a warning.
 
     Override via ``SRUNX_SSH_HOST_KEY_POLICY``.
+
+    *known_hosts_files* (an ``~/.ssh/config`` ``UserKnownHostsFile``)
+    replaces ``~/.ssh/known_hosts`` instead of adding to it, as in OpenSSH.
+    paramiko consults the keys loaded by ``load_system_host_keys`` first, so
+    a stale entry left in the default file would otherwise win over the
+    correct key in the configured one. Missing files are skipped.
     """
-    client.load_system_host_keys()
-    user_known_hosts = os.path.expanduser("~/.ssh/known_hosts")
-    if os.path.exists(user_known_hosts):
-        try:
-            client.load_host_keys(user_known_hosts)
-        except OSError:
-            pass
+    if known_hosts_files is None:
+        client.load_system_host_keys()
+        user_known_hosts = os.path.expanduser("~/.ssh/known_hosts")
+        if os.path.exists(user_known_hosts):
+            try:
+                client.load_host_keys(user_known_hosts)
+            except OSError:
+                pass
+    else:
+        # paramiko saves newly accepted keys (``accept-new``) to the file
+        # loaded last; load in reverse so that is the first listed file,
+        # where OpenSSH writes them.
+        for path in reversed(known_hosts_files):
+            expanded = os.path.expanduser(path)
+            if os.path.exists(expanded):
+                client.load_host_keys(expanded)
 
     policy = os.environ.get("SRUNX_SSH_HOST_KEY_POLICY", "reject").strip().lower()
     if policy == "accept-new":

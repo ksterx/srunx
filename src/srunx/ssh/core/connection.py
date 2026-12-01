@@ -89,7 +89,9 @@ class SSHConnection:
                 )
             else:
                 self.ssh_client = paramiko.SSHClient()
-                configure_host_key_verification(self.ssh_client)
+                configure_host_key_verification(
+                    self.ssh_client, self._known_hosts_override()
+                )
 
                 connect_kwargs: dict[str, object] = {
                     "hostname": self.hostname,
@@ -101,7 +103,7 @@ class SSHConnection:
                 else:
                     connect_kwargs["password"] = self.password
                 if self.proxy_command:
-                    self._apply_host_key_overrides(self.ssh_client, connect_kwargs)
+                    self._apply_host_key_alias(connect_kwargs)
                     self._proxy_sock = ManagedProxyCommand(
                         expand_proxy_command(
                             self.proxy_command,
@@ -136,10 +138,14 @@ class SSHConnection:
             self._last_error = e
             return False
 
-    def _apply_host_key_overrides(
-        self, client: paramiko.SSHClient, connect_kwargs: dict[str, object]
-    ) -> None:
-        """Honor ``UserKnownHostsFile`` / ``HostKeyAlias`` for a proxied host.
+    def _known_hosts_override(self) -> list[str] | None:
+        """``UserKnownHostsFile`` entries, used only on the ProxyCommand path."""
+        if self.proxy_command and self.user_known_hosts_file:
+            return shlex.split(self.user_known_hosts_file)
+        return None
+
+    def _apply_host_key_alias(self, connect_kwargs: dict[str, object]) -> None:
+        """Look the host key up under ``HostKeyAlias`` for a proxied host.
 
         paramiko looks the server key up under the ``hostname`` passed to
         ``connect`` (``[host]:port`` off port 22) and, with ``sock`` given,
@@ -147,11 +153,6 @@ class SSHConnection:
         22, reproduces OpenSSH's lookup of a ``HostKeyAlias`` (which ignores
         the port).
         """
-        if self.user_known_hosts_file:
-            for path in shlex.split(self.user_known_hosts_file):
-                expanded = os.path.expanduser(path)
-                if os.path.exists(expanded):
-                    client.load_host_keys(expanded)
         if self.host_key_alias:
             connect_kwargs["hostname"] = self.host_key_alias
             connect_kwargs["port"] = 22

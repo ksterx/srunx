@@ -360,3 +360,72 @@ def test_proxy_death_mid_session_then_reconnect(
     assert len(accepted) == 2
     conn.disconnect()
     assert not _alive(second.process.pid)
+
+
+def test_user_known_hosts_file_replaces_default_file(
+    ssh_server: tuple[int, _Server, list[int]],
+    relay_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A stale entry in ~/.ssh/known_hosts must not shadow UserKnownHostsFile."""
+    port, iface, _accepted = ssh_server
+    monkeypatch.setenv("SRUNX_SSH_HOST_KEY_POLICY", "reject")
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    _known_hosts(
+        home / ".ssh" / "known_hosts", "compute.1234", paramiko.RSAKey.generate(2048)
+    )
+    known = tmp_path / "google_compute_known_hosts"
+    _known_hosts(known, "compute.1234", iface.host_key)
+
+    conn = SSHConnection(
+        hostname=UNRESOLVABLE,
+        username="alice",
+        password="secret",
+        port=port,
+        proxy_command=_relay(relay_script),
+        host_key_alias="compute.1234",
+        user_known_hosts_file=str(known),
+    )
+    assert conn.connect(), conn._last_error
+    conn.disconnect()
+
+
+def test_accept_new_saves_to_first_known_hosts_file_only(
+    ssh_server: tuple[int, _Server, list[int]],
+    relay_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    port, iface, _accepted = ssh_server
+    monkeypatch.setenv("SRUNX_SSH_HOST_KEY_POLICY", "accept-new")
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    default = home / ".ssh" / "known_hosts"
+    _known_hosts(default, "unrelated.example", paramiko.RSAKey.generate(2048))
+    default_before = default.read_text()
+    first = tmp_path / "first_known_hosts"
+    first.write_text("")
+    second = tmp_path / "second_known_hosts"
+    _known_hosts(second, "other.example", paramiko.RSAKey.generate(2048))
+    second_before = second.read_text()
+
+    conn = SSHConnection(
+        hostname=UNRESOLVABLE,
+        username="alice",
+        password="secret",
+        port=port,
+        proxy_command=_relay(relay_script),
+        host_key_alias="compute.1234",
+        user_known_hosts_file=f"{first} {second}",
+    )
+    assert conn.connect(), conn._last_error
+    conn.disconnect()
+
+    assert "compute.1234" in first.read_text()
+    assert "unrelated.example" not in first.read_text()  # default file not copied
+    assert second.read_text() == second_before
+    assert default.read_text() == default_before

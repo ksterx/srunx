@@ -25,13 +25,13 @@ from __future__ import annotations
 
 import collections
 import os
+import selectors
 import shlex
 import signal
 import subprocess
 import threading
 import time
 import weakref
-from select import select
 from typing import IO
 
 import paramiko
@@ -57,8 +57,9 @@ def expand_proxy_command(
 ) -> str:
     """Expand the OpenSSH tokens srunx supports in a ``ProxyCommand``.
 
-    ``%h`` host, ``%p`` port, ``%r`` remote user, ``%n`` the host name as
-    originally given (falls back to *host*), ``%%`` a literal ``%``. Any other
+    ``%h`` host, ``%p`` port, ``%r`` remote user, ``%n`` *alias* (falls back
+    to *host*; srunx's callers pass none, so it is the resolved HostName rather
+    than the alias OpenSSH would use), ``%%`` a literal ``%``. Any other
     ``%x`` token is rejected rather than passed through, because OpenSSH would
     substitute something there and a silently different command is harder to
     debug than an error.
@@ -131,6 +132,12 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
             daemon=True,
         )
         self._stderr_thread.start()
+        # A selector rather than select.select(): the latter rejects file
+        # descriptors >= 1024, which a long-running Web / MCP server holding
+        # several pooled proxies can reach.
+        self._selector = selectors.DefaultSelector()
+        if self.process.stdout is not None:
+            self._selector.register(self.process.stdout, selectors.EVENT_READ)
         # Safety net for a client that is dropped or an interpreter that exits
         # without close() (long-running Web / MCP servers): terminate the
         # group then. Holds only the Popen, not ``self``.
@@ -170,8 +177,7 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
                     raise TimeoutError()
                 select_timeout = self.timeout - elapsed
             try:
-                readable, _, _ = select([stdout], [], [], select_timeout)
-                if readable:
+                if self._selector.select(select_timeout):
                     return os.read(stdout.fileno(), size)
             except (OSError, ValueError) as exc:
                 if self._close_called:
@@ -202,17 +208,22 @@ class ManagedProxyCommand(paramiko.ProxyCommand):
                 except OSError:
                     pass
 
-        if self.process.poll() is None:
-            self._signal_group(signal.SIGTERM)
-            try:
-                self.process.wait(timeout=_TERM_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                self._signal_group(signal.SIGKILL)
-                self.process.wait()
-        else:
-            # Already exited; still kill stragglers it may have left behind.
-            self._signal_group(signal.SIGTERM)
+        # SIGTERM the whole group, then SIGKILL whatever is left of it after
+        # the grace period. The leader exiting is not enough: a helper it
+        # started may ignore SIGTERM and would outlive the connection.
+        self._signal_group(signal.SIGTERM)
+        deadline = time.monotonic() + _TERM_GRACE_SECONDS
+        try:
+            self.process.wait(timeout=_TERM_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        while _group_alive(self.process) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self.process.poll() is None or _group_alive(self.process):
+            self._signal_group(signal.SIGKILL)
+        self.process.wait()
 
+        self._selector.close()
         self._stderr_thread.join(timeout=1.0)
         if self.process.stderr is not None:
             try:
@@ -252,6 +263,21 @@ def _signal_group(process: subprocess.Popen[bytes], sig: signal.Signals) -> None
         os.killpg(process.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def _group_alive(process: subprocess.Popen[bytes]) -> bool:
+    """True while any process is left in the proxy's process group.
+
+    Checked after the leader has been reaped (or while it still runs), so a
+    live group still owns the id and it cannot have been reused.
+    """
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:

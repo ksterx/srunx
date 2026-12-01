@@ -1,3 +1,4 @@
+import getpass
 import os
 import re
 from pathlib import Path
@@ -198,7 +199,7 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
             )
         return {
             "hostname": resolved.hostname or profile.ssh_host,
-            "username": resolved.user or "",
+            "username": resolved.user or getpass.getuser(),
             "key_filename": resolved.identity_file,
             "port": resolved.port or 22,
             **select_proxy(None, resolved).as_kwargs(),
