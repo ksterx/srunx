@@ -29,7 +29,9 @@ from srunx.cli._helpers.sbatch_passthrough import (
 from srunx.cli._helpers.sbatch_resolve import (
     has_clusters_option,
     merge_script_defaults,
+    option_names,
     parse_directives,
+    script_options,
 )
 from srunx.cli._helpers.snapshot_submit import (
     build_snapshot_plan,
@@ -48,6 +50,7 @@ from srunx.common.config import (
     use_project,
 )
 from srunx.common.logging import get_logger
+from srunx.common.sbatch_options import config_option_token
 from srunx.domain import (
     Job,
     JobEnvironment,
@@ -729,41 +732,35 @@ def _sbatch_with_config(
     # * --wrap: the rendered template already carries every resource
     #   from ``job.resources`` (config defaults included); only the
     #   passthrough tokens belong on the command line.
-    merge = None
-    if script is not None:
-        typed_args = _build_extra_sbatch_args(
-            ctx,
-            values={
-                "nodes": nodes,
-                "gpus_per_node": gpus_per_node,
-                "ntasks_per_node": ntasks_per_node,
-                "cpus_per_task": cpus_per_task,
-                "memory": memory,
-                "time": time,
-                "nodelist": nodelist,
-                "partition": partition,
-                "work_dir": work_dir,
-            },
-            log_dir_user=log_dir_user,
-        )
-        if gres is not None:
-            typed_args.append(f"--gres={gres}")
-        explicit_options = {a.split("=", 1)[0] for a in typed_args}
-        explicit_options |= {
-            t.split("=", 1)[0] for t in passthrough if t.startswith("--")
-        }
-        # Short passthrough spellings (``-p x``) count too.
-        from srunx.cli._helpers.sbatch_resolve import DIRECTIVES
+    # Every sbatch option the user typed, in any spelling (own flags such as
+    # ``-p``, passthrough such as ``-x`` / ``--excl``): these always win over
+    # configured defaults.
+    typed_args = _build_extra_sbatch_args(
+        ctx,
+        values={
+            "nodes": nodes,
+            "gpus_per_node": gpus_per_node,
+            "ntasks_per_node": ntasks_per_node,
+            "cpus_per_task": cpus_per_task,
+            "memory": memory,
+            "time": time,
+            "nodelist": nodelist,
+            "partition": partition,
+            "work_dir": work_dir,
+        },
+        log_dir_user=log_dir_user,
+    )
+    if gres is not None:
+        typed_args.append(f"--gres={gres}")
+    explicit_options = set(option_names([*typed_args, *passthrough]))
 
-        short_to_long = {v: k for k, v in DIRECTIVES.items() if v}
-        explicit_options |= {
-            short_to_long[t[:2]] for t in passthrough if t[:2] in short_to_long
-        }
+    if script is not None:
         merge = merge_script_defaults(
-            config, directives, explicit_options=explicit_options
+            config,
+            directives,
+            explicit_options=explicit_options,
+            script_opts=script_options(script_text or ""),
         )
-        for w in merge.warnings:
-            logger.warning(w)
         inherited = merge.args
         if load_settings().cluster(cluster_name).transport == "ssh":
             from srunx.cli._helpers.sbatch_resolve import translate_local_paths
@@ -772,11 +769,33 @@ def _sbatch_with_config(
             profile = ConfigManager().get_profile(cluster_name)
             if profile is not None and profile.mounts:
                 inherited = translate_local_paths(inherited, profile.mounts)
-        extra_sbatch_args = inherited + typed_args + list(passthrough)
+        extra_sbatch_args = (
+            inherited + merge.sbatch_args + typed_args + list(passthrough)
+        )
     else:
-        extra_sbatch_args = list(passthrough)
+        # The rendered template carries the resources; only the configured
+        # ``defaults.sbatch`` options (minus what the user typed or a custom
+        # template's own ``#SBATCH`` lines set) join the passthrough tokens.
+        merge = merge_script_defaults(
+            config,
+            {},
+            explicit_options=explicit_options,
+            # Render as submitted: configured options such as
+            # ``cpus-per-gpu`` change what the template itself emits.
+            script_opts=_template_options(
+                template,
+                job,
+                [
+                    *(config_option_token(k, v) for k, v in config.sbatch.items()),
+                    *passthrough,
+                ],
+            ),
+        )
+        extra_sbatch_args = merge.sbatch_args + list(passthrough)
         if gres is not None:
             extra_sbatch_args.insert(0, f"--gres={gres}")
+    for w in merge.warnings:
+        logger.warning(w)
 
     if dry_run:
         console = Console()
@@ -815,11 +834,17 @@ def _sbatch_with_config(
                 )
             for option, value in directives.items():
                 console.print(f"  {option}={value}  [dim](#SBATCH)[/dim]")
-            if merge is not None:
-                for option, (value, source) in merge.forwarded.items():
-                    console.print(f"  {option}={value}  [dim]({escape(source)})[/dim]")
-                for w in merge.warnings:
-                    console.print(f"  [yellow]warning: {escape(w)}[/yellow]")
+            for option, (value, source) in merge.forwarded.items():
+                shown = f"{option}={value}" if value else option
+                console.print(f"  {shown}  [dim]({escape(source)})[/dim]")
+        if isinstance(job, Job):
+            for token in merge.sbatch_args:
+                name = token.split("=", 1)[0]
+                value, source = merge.forwarded[name]
+                shown = f"{name}={value}" if value else name
+                console.print(f"  {shown}  [dim]({escape(source)})[/dim]")
+        for w in merge.warnings:
+            console.print(f"  [yellow]warning: {escape(w)}[/yellow]")
         if extra_sbatch_args:
             console.print(f"  sbatch arguments: {' '.join(extra_sbatch_args)}")
         # #137 part 2: when the dry run targets an SSH in-place
@@ -924,3 +949,35 @@ def _sbatch_with_config(
                     console.print(
                         f"Job {submitted_job.job_id} is still running in the background"
                     )
+
+
+def _template_options(
+    template: str | None, job: Job | ShellJob, passthrough: list[str]
+) -> dict[str, str]:
+    """``#SBATCH`` options a user's custom ``--template`` sets itself.
+
+    They count as the script's own directives, so a configured
+    ``defaults.sbatch`` option never overrides them from the command line.
+    The template is rendered for this job first, so directives inside Jinja
+    conditionals or includes are seen exactly as submitted. Built-in
+    templates are srunx's own and carry only what srunx renders.
+    """
+    import tempfile
+
+    from srunx.runtime.rendering import render_job_script
+    from srunx.runtime.templates import BUILTIN_TEMPLATES, get_template_path
+
+    if template is None or template in BUILTIN_TEMPLATES or not isinstance(job, Job):
+        return {}
+    try:
+        path = Path(template) if Path(template).is_file() else None
+        if path is None:
+            path = Path(get_template_path(template))
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = render_job_script(
+                path, job, output_dir=tmp, extra_sbatch_args=passthrough
+            )
+            text = Path(rendered).read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 — submission reports template errors itself
+        return {}
+    return script_options(text)

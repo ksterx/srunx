@@ -639,3 +639,188 @@ class TestCodeDir:
         r = runner.invoke(app, ["sbatch", "--dry-run", str(script)])
         assert r.exit_code == 0, r.output
         assert f"SRUNX_CODE_DIR: {root.resolve()}" in r.stdout
+
+
+class TestSbatchDefaultsTable:
+    """``defaults.sbatch``: extra sbatch options per cluster (#263)."""
+
+    def test_sbatch_defaults_forwarded_for_script(self, tmp_path, local_slurm):
+        append_user_config(
+            '[clusters.local.defaults.sbatch]\nexclude = "n[1-4]"\nrequeue = true'
+        )
+        script = tmp_path / "run.sh"
+        script.write_text("echo\n")
+        r = runner.invoke(app, ["sbatch", str(script)])
+        assert r.exit_code == 0, r.output
+        assert local_slurm.submit.call_args.kwargs["extra_sbatch_args"] == [
+            "--exclude=n[1-4]",
+            "--requeue",
+        ]
+
+    def test_sbatch_defaults_project_cluster_overrides_user(
+        self, tmp_path, monkeypatch, local_slurm
+    ):
+        append_user_config('[clusters.local.defaults.sbatch]\naccount = "user"')
+        root = _project(
+            tmp_path / "p",
+            'name = "p"\n[clusters.local.defaults.sbatch]\naccount = "proj"\n',
+        )
+        script = root / "run.sh"
+        script.write_text("echo\n")
+        monkeypatch.chdir(root)
+        r = runner.invoke(app, ["sbatch", str(script)])
+        assert r.exit_code == 0, r.output
+        assert local_slurm.submit.call_args.kwargs["extra_sbatch_args"] == [
+            "--account=proj"
+        ]
+
+    @pytest.mark.parametrize(
+        "cli",
+        [
+            ["-x", "m1"],
+            ["--exclude=m1"],
+            ["--sbatch-arg=-xm1"],
+            ["--sbatch-arg=--exclud=m1"],
+        ],
+    )
+    def test_sbatch_defaults_cli_spelling_wins(self, tmp_path, local_slurm, cli):
+        append_user_config('[clusters.local.defaults.sbatch]\nexclude = "n1"')
+        script = tmp_path / "run.sh"
+        script.write_text("echo\n")
+        r = runner.invoke(app, ["sbatch", *cli, str(script)])
+        assert r.exit_code == 0, r.output
+        extra = local_slurm.submit.call_args.kwargs["extra_sbatch_args"]
+        assert "--exclude=n1" not in extra
+
+    @pytest.mark.parametrize("directive", ["#SBATCH --no-requeue", "#SBATCH --requeue"])
+    def test_sbatch_defaults_script_directive_wins(
+        self, tmp_path, local_slurm, directive
+    ):
+        append_user_config(
+            '[clusters.local.defaults.sbatch]\nrequeue = true\naccount = "a"'
+        )
+        script = tmp_path / "run.sh"
+        script.write_text(f"#!/bin/bash\n{directive}\n#SBATCH -A mine\necho\n")
+        r = runner.invoke(app, ["sbatch", str(script)])
+        assert r.exit_code == 0, r.output
+        assert not local_slurm.submit.call_args.kwargs["extra_sbatch_args"]
+
+    def test_sbatch_defaults_wrap(self, local_slurm):
+        append_user_config(
+            '[clusters.local.defaults.sbatch]\nexclude = "n1"\ncpus-per-gpu = 4'
+        )
+        r = runner.invoke(app, ["sbatch", "--wrap", "echo", "--sbatch-arg=--qos=hi"])
+        assert r.exit_code == 0, r.output
+        assert local_slurm.submit.call_args.kwargs["extra_sbatch_args"] == [
+            "--exclude=n1",
+            "--cpus-per-gpu=4",
+            "--qos=hi",
+        ]
+
+    def test_sbatch_defaults_wrap_typed_resource_wins(self, local_slurm):
+        append_user_config('[clusters.local.defaults.sbatch]\nmem-per-cpu = "2G"')
+        r = runner.invoke(app, ["sbatch", "--wrap", "echo", "--mem", "8G"])
+        assert r.exit_code == 0, r.output
+        assert local_slurm.submit.call_args.kwargs["extra_sbatch_args"] is None
+
+    def test_sbatch_defaults_conflicting_config_is_an_error(self, local_slurm):
+        append_user_config(
+            '[clusters.local.defaults.resources]\nmemory_per_node = "8G"\n'
+            '[clusters.local.defaults.sbatch]\nmem-per-cpu = "2G"'
+        )
+        r = runner.invoke(app, ["sbatch", "--wrap", "echo"])
+        assert r.exit_code == 2
+        assert "mem-per-cpu" in r.output
+        local_slurm.submit.assert_not_called()
+
+    def test_sbatch_defaults_unset_flag(self, tmp_path, local_slurm):
+        append_user_config(
+            '[clusters.local.defaults.sbatch]\nexclude = "n1"\nmail-type = "END"'
+        )
+        script = tmp_path / "run.sh"
+        script.write_text("echo\n")
+        r = runner.invoke(app, ["sbatch", "--unset", "sbatch.mail-type", str(script)])
+        assert r.exit_code == 0, r.output
+        assert local_slurm.submit.call_args.kwargs["extra_sbatch_args"] == [
+            "--exclude=n1"
+        ]
+
+    def test_sbatch_defaults_dry_run_shows_sources(self, tmp_path):
+        append_user_config(
+            '[clusters.local.defaults.sbatch]\nexclude = "n[1-4]"\nrequeue = true'
+        )
+        script = tmp_path / "run.sh"
+        script.write_text("echo\n")
+        r = runner.invoke(app, ["sbatch", "--dry-run", str(script)])
+        assert r.exit_code == 0, r.output
+        assert re.search(r"--exclude=n\[1-4\]\s+\(.*\[clusters\.local\]\)", r.stdout)
+        assert re.search(r"--requeue\s+\(.*\[clusters\.local\]\)", r.stdout)
+
+    def test_sbatch_defaults_dry_run_wrap_shows_sources(self):
+        append_user_config('[clusters.local.defaults.sbatch]\naccount = "a"')
+        r = runner.invoke(app, ["sbatch", "--dry-run", "--wrap", "echo"])
+        assert r.exit_code == 0, r.output
+        assert re.search(r"--account=a\s+\(.*\[clusters\.local\]\)", r.stdout)
+
+    def test_sbatch_defaults_custom_template_directive_wins(
+        self, tmp_path, local_slurm
+    ):
+        append_user_config('[clusters.local.defaults.sbatch]\naccount = "cfg"')
+        template = tmp_path / "t.slurm.jinja"
+        template.write_text(
+            "#!/bin/bash\n{% if nodes > 0 %}\n#SBATCH --account=tpl\n{% endif %}\n"
+            "{{ command }}\n"
+        )
+        r = runner.invoke(
+            app, ["sbatch", "--wrap", "echo", "--template", str(template)]
+        )
+        assert r.exit_code == 0, r.output
+        assert local_slurm.submit.call_args.kwargs["extra_sbatch_args"] is None
+
+    def test_config_sbatch_set_and_unset(self):
+        r = runner.invoke(
+            app, ["config", "set", "sbatch.requeue", "true", "--cluster", "local"]
+        )
+        assert r.exit_code == 0, r.output
+        assert load_requeue() is True
+        r = runner.invoke(app, ["config", "set", "sbatch.partition", "gpu"])
+        assert r.exit_code != 0
+        r = runner.invoke(
+            app, ["config", "unset", "sbatch.requeue", "--cluster", "local"]
+        )
+        assert r.exit_code == 0, r.output
+        assert load_requeue() is None
+
+
+def load_requeue():
+    from srunx.common.config import load_settings
+
+    return load_settings(reload=True).effective("local").sbatch.get("requeue")
+
+
+def test_config_set_parses_booleans():
+    from srunx.common import paths
+    from srunx.common.config_store import ConfigStore
+
+    r = runner.invoke(app, ["config", "set", "sync.auto", "false"])
+    assert r.exit_code == 0, r.output
+    assert ConfigStore(paths.user_config_path()).read()["sync"]["auto"] is False
+
+
+def test_sbatch_defaults_copied_base_template_keeps_cpus_per_gpu(tmp_path):
+    from unittest.mock import MagicMock, patch
+
+    from srunx.runtime.templates import get_template_path
+
+    append_user_config("[clusters.local.defaults.sbatch]\ncpus-per-gpu = 4")
+    template = tmp_path / "mine.slurm.jinja"
+    template.write_text(Path(get_template_path("base")).read_text())
+    with patch("srunx.slurm.local.Slurm") as slurm_cls:
+        client = MagicMock()
+        client.submit.return_value = MagicMock(job_id=7, name="j", command=["x"])
+        slurm_cls.return_value = client
+        r = runner.invoke(
+            app, ["sbatch", "--wrap", "echo", "--template", str(template)]
+        )
+    assert r.exit_code == 0, r.output
+    assert client.submit.call_args.kwargs["extra_sbatch_args"] == ["--cpus-per-gpu=4"]

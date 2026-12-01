@@ -81,125 +81,16 @@ from typing import Any, cast
 import typer
 
 from srunx.cli._helpers.click_compat import OptionLike, is_option
+from srunx.common.sbatch_options import (  # re-exported
+    REJECTED_SBATCH_OPTIONS as REJECTED_SBATCH_OPTIONS,
+)
+from srunx.common.sbatch_options import (
+    SBATCH_OPTIONS as SBATCH_OPTIONS,
+)
 
 SBATCH_ARG_OPT = "--sbatch-arg"
 SCRIPT_ARG_OPT = "--script-arg"
 
-# long -> (short | None, takes_value)
-#
-# ``takes_value`` is True only for options sbatch requires a mandatory
-# argument for. Options with an *optional* argument (``--exclusive[=...]``,
-# ``--nice[=...]``, ``--propagate[=...]``, ``--get-user-env[=...]``,
-# ``--no-kill[=...]``) are recorded as False: their value can only be
-# supplied via the ``--opt=value`` form, matching getopt_long's
-# optional-argument behaviour and preventing e.g. ``--exclusive script.sh``
-# from swallowing the script path as its value.
-SBATCH_OPTIONS: dict[str, tuple[str | None, bool]] = {
-    "--array": ("-a", True),
-    "--account": ("-A", True),
-    "--dependency": ("-d", True),
-    "--qos": ("-q", True),
-    "--output": ("-o", True),
-    "--error": ("-e", True),
-    "--exclusive": (None, False),
-    "--begin": ("-b", True),
-    "--deadline": (None, True),
-    "--mail-type": (None, True),
-    "--mail-user": (None, True),
-    "--ntasks": ("-n", True),
-    "--mem-per-cpu": (None, True),
-    "--mem-per-gpu": (None, True),
-    "--constraint": ("-C", True),
-    "--exclude": ("-x", True),
-    "--reservation": (None, True),
-    "--comment": (None, True),
-    "--requeue": (None, False),
-    "--no-requeue": (None, False),
-    "--hold": ("-H", False),
-    "--nice": (None, False),
-    "--priority": (None, True),
-    "--signal": (None, True),
-    "--switches": (None, True),
-    "--distribution": ("-m", True),
-    "--overcommit": ("-O", False),
-    "--oversubscribe": ("-s", False),
-    "--contiguous": (None, False),
-    "--threads-per-core": (None, True),
-    "--sockets-per-node": (None, True),
-    "--cores-per-socket": (None, True),
-    "--ntasks-per-core": (None, True),
-    "--ntasks-per-socket": (None, True),
-    "--gpus": ("-G", True),
-    "--gpus-per-task": (None, True),
-    "--gpu-bind": (None, True),
-    "--gpu-freq": (None, True),
-    "--cpus-per-gpu": (None, True),
-    "--mincpus": (None, True),
-    "--tmp": (None, True),
-    "--clusters": ("-M", True),
-    "--licenses": ("-L", True),
-    "--network": (None, True),
-    "--propagate": (None, False),
-    "--kill-on-invalid-dep": (None, True),
-    "--open-mode": (None, True),
-    "--wckey": (None, True),
-    "--uid": (None, True),
-    "--gid": (None, True),
-    "--acctg-freq": (None, True),
-    "--batch": (None, True),
-    "--delay-boot": (None, True),
-    "--extra-node-info": ("-B", True),
-    "--get-user-env": (None, False),
-    "--ignore-pbs": (None, False),
-    "--no-kill": ("-k", False),
-    "--power": (None, True),
-    "--spread-job": (None, False),
-    "--thread-spec": (None, True),
-    "--use-min-nodes": (None, False),
-    "--wait-all-nodes": (None, True),
-    "--input": ("-i", True),
-    "--core-spec": ("-S", True),
-    "--nodefile": ("-F", True),
-    "--time-min": (None, True),
-    "--hint": (None, True),
-    "--mem-bind": (None, True),
-    "--cpu-freq": (None, True),
-    "--export-file": (None, True),
-    "--prefer": (None, True),
-    "--reboot": (None, False),
-    "--tres-per-task": (None, True),
-    "--tres-bind": (None, True),
-}
-
-# long -> short | None. Rejected outright by validate_passthrough_args (R2.5).
-#
-# Every entry breaks srunx's reading of the submission result. That matters
-# more than it sounds: the local path parses the job ID with
-# ``int(stdout.split(";")[0])`` and the SSH paths with
-# ``re.search(r"Submitted batch job (\d+)")``. When either fails on a job
-# that *was* submitted, srunx reports a failure the user then retries —
-# double-submitting to the cluster.
-#
-#   --parsable   srunx already passes it on the local path; a second one is
-#                harmless to sbatch but makes the intent ambiguous, and the
-#                SSH paths parse the *human* "Submitted batch job N" line,
-#                which --parsable replaces with a bare ID.
-#   --test-only  exits 0 without submitting and prints no job ID.
-#   --quiet/-Q   suppresses the job-ID output entirely.
-#   --wrap       srunx has its own --wrap; a second one bypasses the
-#                script/--wrap mutual-exclusion check.
-#   --help/-h    prints help instead of submitting.
-#   --usage      same.
-#   --version/-V same.
-REJECTED_SBATCH_OPTIONS: dict[str, str | None] = {
-    "--parsable": None,
-    "--test-only": None,
-    "--quiet": "-Q",
-    "--wrap": None,
-    "--help": "-h",
-    "--usage": None,
-    "--version": "-V",
-}
 
 # Every real sbatch(1) short option that takes a mandatory argument, used
 # only to decompose a raw short-option cluster (e.g. ``-JQ``) into its

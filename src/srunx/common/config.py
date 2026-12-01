@@ -175,14 +175,40 @@ class SrunxConfig(BaseModel):
     sync: SyncDefaults = Field(default_factory=SyncDefaults)
     log_dir: str = Field(default="logs", description="Default log directory")
     work_dir: str | None = Field(default=None, description="Default working directory")
+    sbatch: dict[str, str | int | bool] = Field(
+        default_factory=dict,
+        description=(
+            "Extra sbatch options by long name without '--' "
+            "(exclude = 'node[001-004]', requeue = true)"
+        ),
+    )
 
     # Resolution context — not configuration values.
     cluster: str | None = Field(default=None, exclude=True)
     project_root: str | None = Field(default=None, exclude=True)
     sources: dict[str, str] = Field(default_factory=dict, exclude=True)
 
+    @field_validator("sbatch")
+    @classmethod
+    def _v_sbatch(cls, v: dict[str, str | int | bool]) -> dict[str, str | int | bool]:
+        from srunx.common.sbatch_options import config_option_error, option_group
 
-DEFAULTS_KEYS = ("resources", "environment", "log_dir", "work_dir")
+        for key, value in v.items():
+            error = config_option_error(key, value)
+            if error is not None:
+                raise ValueError(error)
+            mates = sorted(
+                m[2:] for m in option_group(f"--{key}") if m[2:] != key and m[2:] in v
+            )
+            if mates:
+                raise ValueError(
+                    f"sbatch.{key} and sbatch.{mates[0]} decide the same thing; "
+                    "keep one of them"
+                )
+        return v
+
+
+DEFAULTS_KEYS = ("resources", "environment", "log_dir", "work_dir", "sbatch")
 
 
 # ── file schemas ────────────────────────────────────────────────────
@@ -428,6 +454,32 @@ def merge_layer(
     return result
 
 
+def _drop_replaced_sbatch_options(
+    merged: dict[str, Any], layer: dict[str, Any], sources: dict[str, str]
+) -> None:
+    """A layer setting ``sbatch.requeue`` replaces a lower ``no-requeue``.
+
+    Equivalent options (see :data:`~srunx.common.sbatch_options.EQUIVALENT_GROUPS`)
+    behave like one key across layers, so only the higher layer's choice is
+    left instead of two contradicting defaults.
+    """
+    from srunx.common.sbatch_options import option_group
+
+    table = layer.get("sbatch")
+    current = merged.get("sbatch")
+    if not isinstance(table, dict) or not isinstance(current, dict):
+        return
+    current = dict(current)
+    for key in table:
+        if key == "unset":
+            continue
+        for mate in option_group(f"--{key}") - {f"--{key}"}:
+            name = mate[2:]
+            current.pop(name, None)
+            sources.pop(f"sbatch.{name}", None)
+    merged["sbatch"] = current
+
+
 # ── settings ────────────────────────────────────────────────────────
 
 
@@ -572,6 +624,7 @@ class Settings:
         sources: dict[str, str] = {}
         merged: dict[str, Any] = {}
         for label, data in self.layers(cluster):
+            _drop_replaced_sbatch_options(merged, data, sources)
             merged = merge_layer(merged, data, sources, label)
         try:
             config = SrunxConfig.model_validate(merged)
@@ -808,10 +861,23 @@ def apply_unset(config: SrunxConfig, keys: list[str]) -> SrunxConfig:
     sources = dict(config.sources)
     defaults = SrunxConfig().model_dump()
     for raw in keys:
-        dotted = UNSET_ALIASES.get(raw.replace("-", "_"), raw.replace("-", "_"))
+        if raw == "sbatch" or raw.startswith("sbatch."):
+            dotted = raw  # sbatch option names keep their dashes
+        else:
+            dotted = UNSET_ALIASES.get(raw.replace("-", "_"), raw.replace("-", "_"))
         parts = dotted.split(".")
         if parts[0] not in DEFAULTS_KEYS:
             raise ConfigError(f"Cannot unset {raw!r}: not a job default")
+        if parts[0] == "sbatch" and len(parts) == 2:
+            from srunx.common.sbatch_options import SBATCH_OPTIONS
+
+            if f"--{parts[1]}" not in SBATCH_OPTIONS:
+                raise ConfigError(f"Cannot unset {raw!r}: unknown sbatch option")
+            # Extra sbatch options have no built-in values: drop the entry.
+            data["sbatch"].pop(parts[1], None)
+            for src_key in [k for k in sources if k == dotted]:
+                del sources[src_key]
+            continue
         node, default = data, defaults
         try:
             for part in parts[:-1]:
@@ -895,6 +961,10 @@ transport = "local"
 #
 # [clusters.gpu.defaults.resources]
 # partition = "gpu"
+#
+# [clusters.gpu.defaults.sbatch]   # other sbatch options, by long name
+# exclude = "node[001-004]"
+# requeue = true
 """
 
 

@@ -23,6 +23,7 @@ from srunx.common.config import (
     merge_layer,
     use_project,
 )
+from tests.conftest import append_user_config
 
 
 def write_user(text: str) -> Path:
@@ -406,3 +407,56 @@ def test_duplicate_local_roots_rejected(tmp_path):
     )
     with pytest.raises(ConfigError, match="share the local directory"):
         Settings(root).mounts("gpu")
+
+
+class TestSbatchDefaults:
+    def test_valid_table_merges_per_option_with_sources(self, tmp_path):
+        append_user_config(
+            '[defaults.sbatch]\naccount = "a"\nrequeue = true\n'
+            '[clusters.local.defaults.sbatch]\nexclude = "n[1-4]"\n'
+        )
+        root = make_project(
+            tmp_path / "p",
+            'name = "p"\n[clusters.local.defaults.sbatch]\naccount = "b"\n',
+        )
+        with use_project(root):
+            cfg = load_settings(reload=True).effective("local")
+        assert cfg.sbatch == {"account": "b", "requeue": True, "exclude": "n[1-4]"}
+        assert "[clusters.local]" in cfg.sources["sbatch.exclude"]
+        assert str(root) in cfg.sources["sbatch.account"]
+
+    def test_invalid_option_rejected(self):
+        append_user_config('[defaults.sbatch]\npartition = "gpu"\n')
+        with pytest.raises(Exception, match="srunx-managed"):
+            load_settings(reload=True).effective("local")
+
+    def test_higher_layer_replaces_equivalent_option(self):
+        append_user_config(
+            "[defaults.sbatch]\nno-requeue = true\n"
+            "[clusters.local.defaults.sbatch]\nrequeue = true\n"
+        )
+        cfg = load_settings(reload=True).effective("local")
+        assert cfg.sbatch == {"requeue": True}
+        assert "sbatch.no-requeue" not in cfg.sources
+
+    def test_table_unset(self):
+        append_user_config(
+            '[defaults.sbatch]\naccount = "a"\nexclude = "x"\n'
+            '[clusters.local.defaults.sbatch]\nunset = ["exclude"]\n'
+        )
+        cfg = load_settings(reload=True).effective("local")
+        assert cfg.sbatch == {"account": "a"}
+
+    def test_apply_unset_sbatch_keys_keep_dashes(self):
+        append_user_config('[defaults.sbatch]\nmail-type = "END"\naccount = "a"\n')
+        cfg = load_settings(reload=True).effective("local")
+        assert apply_unset(cfg, ["sbatch.mail-type"]).sbatch == {"account": "a"}
+        assert apply_unset(cfg, ["sbatch"]).sbatch == {}
+        assert "sbatch.account" not in apply_unset(cfg, ["sbatch"]).sources
+        with pytest.raises(ConfigError):
+            apply_unset(cfg, ["sbatch.nonsense"])
+
+
+def test_equivalent_sbatch_options_in_one_table_rejected():
+    with pytest.raises(Exception, match="decide the same thing"):
+        SrunxConfig.model_validate({"sbatch": {"requeue": True, "no-requeue": True}})

@@ -189,8 +189,12 @@ type; srunx's built-in defaults are never forwarded, because Slurm has its own.
   inherited `gpus_per_node`.
 - On an SSH cluster, inherited `work_dir` / `log_dir` values that are absolute
   local paths under a mount are translated to the remote path.
+- Other sbatch options can be configured as defaults in a `sbatch` table
+  (see below); they follow the same rule: forwarded only when neither the
+  script nor the command line sets the same option in any spelling.
 - `--unset KEY` (repeatable) drops an inherited default for this submission,
-  e.g. `--unset partition`.
+  e.g. `--unset partition` or `--unset sbatch.exclude` (`--unset sbatch` drops
+  every configured sbatch option).
 - `--dry-run` shows the selected cluster and where each value came from.
 - Slurm's `--clusters` / `-M` is rejected everywhere (flags and `#SBATCH`);
   use srunx's `--cluster` instead.
@@ -573,6 +577,47 @@ host = "gpu-login"          # alias from ~/.ssh/config
 partition = "gpu"
 ```
 
+### Extra sbatch options (`defaults.sbatch`)
+
+Site policies that are not resources (excluded nodes, account, requeue, mail
+settings, ...) go in a `sbatch` table inside any `defaults` table. Keys are
+sbatch long option names without `--`; values are strings or integers, or
+`true` for a flag:
+
+``` toml
+[clusters.gpu.defaults.sbatch]
+exclude = "node[001-004]"
+account = "research"
+requeue = true
+mail-type = "END,FAIL"
+```
+
+- Options merge one by one across layers, like `resources.*`, and each one
+  shows its source in `--dry-run` and `config show`. Mutually exclusive
+  options behave as one key across layers: a project's `requeue = true`
+  replaces a user-level `no-requeue = true` (the same for
+  `exclusive` / `oversubscribe` and the memory, CPU and GPU spellings).
+- Precedence is the same as for resources: command-line flags (own flags,
+  native passthrough such as `-x`, or `--sbatch-arg`) beat the script's
+  `#SBATCH` lines, which beat these defaults. Equivalent spellings count
+  (`-x`, `--exclude`, an unambiguous abbreviation via `--sbatch-arg`;
+  `--no-requeue` covers `requeue`; `--mem` covers `mem-per-cpu`). A warning
+  is printed when the script contradicts a cluster-specific value.
+- Applies to positional scripts (local, SSH, `--snapshot`) and to `--wrap`
+  jobs. With a custom `--template`, the template's own `#SBATCH` lines count
+  as the script's.
+- Allowed keys are the sbatch options srunx passes through (the
+  `SBATCH_OPTIONS` table). Options srunx manages itself are rejected with a
+  hint (`partition`, `time`, `mem`, ... belong under `resources`; `output` /
+  `error` under `log_dir`), and so are `clusters` and options that break
+  job-ID parsing (`parsable`, `test-only`, ...). `false` is rejected: drop an
+  inherited option with `unset = ["requeue"]` or set the opposite option.
+- A configured resource and a configured sbatch option for the same thing
+  (`resources.memory_per_node` and `sbatch.mem-per-cpu`) is an error at
+  submission unless the script or the command line decides that resource.
+- Path values (`input`, `nodefile`, `export-file`) are passed as they are:
+  write the path as the cluster sees it.
+
 ### Managing config from the CLI
 
 ``` bash
@@ -588,7 +633,10 @@ srunx config delete resources.partition                  # inherit again
 srunx config unset resources.partition --project         # explicitly clear (adds to unset)
 ```
 
-`resources.*`, `environment.*`, `log_dir`, and `work_dir` are stored under
+`srunx config set sbatch.requeue true --cluster gpu` and
+`srunx config unset sbatch.exclude --cluster gpu` work the same way.
+
+`resources.*`, `environment.*`, `sbatch.*`, `log_dir`, and `work_dir` are stored under
 `defaults` (or `clusters.<c>.defaults` with `--cluster`); other keys are
 top-level (or `clusters.<c>.<key>` with `--cluster`). Values are parsed as TOML;
 bare words are strings.
