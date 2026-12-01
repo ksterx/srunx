@@ -297,7 +297,9 @@ class TestProxyResolution:
         from srunx.ssh.core import ssh_config
 
         monkeypatch.setattr(
-            ssh_config, "get_ssh_config_host", lambda name, _path=None: hosts.get(name)
+            ssh_config,
+            "get_ssh_config_host",
+            lambda name, _path=None, **_kw: hosts.get(name),
         )
 
     def _host(self, **kw):

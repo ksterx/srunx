@@ -73,7 +73,9 @@ class ProxySSHClient:
         """Connect to target host through proxy"""
 
         # Get proxy host configuration
-        proxy_host_config = get_ssh_config_host(proxy_host_name, ssh_config_path)
+        proxy_host_config = get_ssh_config_host(
+            proxy_host_name, ssh_config_path, alias=True
+        )
         if not proxy_host_config:
             raise ValueError(f"Proxy host '{proxy_host_name}' not found in SSH config")
 

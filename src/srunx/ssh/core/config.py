@@ -192,7 +192,7 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
     from .ssh_config import get_ssh_config_host
 
     if profile.ssh_host:
-        resolved = get_ssh_config_host(profile.ssh_host, None)
+        resolved = get_ssh_config_host(profile.ssh_host, None, alias=True)
         if resolved is None:
             raise ValueError(
                 f"SSH host '{profile.ssh_host}' not found in ~/.ssh/config"

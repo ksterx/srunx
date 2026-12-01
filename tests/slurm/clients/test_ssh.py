@@ -16,7 +16,7 @@ class _Parser:
     def __init__(self, hosts: dict[str, SSHHost]) -> None:
         self._hosts = hosts
 
-    def get_host(self, name: str) -> SSHHost | None:
+    def get_host(self, name: str, *, alias: bool = False) -> SSHHost | None:
         return self._hosts.get(name)
 
 

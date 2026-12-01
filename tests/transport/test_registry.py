@@ -346,7 +346,7 @@ class TestSSHBannerBody:
                 profile_name="gpu",
                 source_display="via current profile",
             )
-        lookup.assert_called_once_with("gpu")
+        lookup.assert_called_once_with("gpu", alias=True)
         assert "alice@login.example.org:8822" in body
         assert "(cluster: gpu · via current profile)" in body
         assert "@[/cyan]" not in body  # no empty-target leak

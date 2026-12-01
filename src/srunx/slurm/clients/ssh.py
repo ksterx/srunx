@@ -153,7 +153,7 @@ class SlurmSSHClient:
             # Resolve connection: ssh_host (from ~/.ssh/config) or direct fields.
             if profile.ssh_host:
                 parser = SSHConfigParser()
-                ssh_host = parser.get_host(profile.ssh_host)
+                ssh_host = parser.get_host(profile.ssh_host, alias=True)
                 if not ssh_host:
                     raise ValueError(
                         f"SSH host '{profile.ssh_host}' not found in ~/.ssh/config"

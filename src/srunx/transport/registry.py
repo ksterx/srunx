@@ -238,7 +238,7 @@ def _format_ssh_banner_body(*, profile_name: str, source_display: str) -> str:
         try:
             from srunx.ssh.core.ssh_config import get_ssh_config_host
 
-            resolved = get_ssh_config_host(profile.ssh_host)
+            resolved = get_ssh_config_host(profile.ssh_host, alias=True)
         except Exception as exc:  # noqa: BLE001 — banner must never raise
             logger.debug(
                 "ssh_config lookup for alias {!r} failed: {}", profile.ssh_host, exc

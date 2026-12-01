@@ -316,9 +316,12 @@ How srunx runs the command:
 - Matching `Host` blocks are combined as in OpenSSH: every block whose
   pattern matches is read in file order, and the first value wins.
   `ProxyCommand` and `ProxyJump` count as one setting, decided by the first
-  block that sets either. A name matched only by a catch-all `Host *` block
-  without `User` counts as not configured, so a mistyped `--host` alias is
-  still reported.
+  block that sets either. srunx uses one `IdentityFile`: a host's own block
+  (or any pattern other than `Host *`) wins over a `Host *` default.
+  For a `--host` alias (and a ProxyJump host), a name matched only by a
+  catch-all `Host *` block without `User` counts as not configured, so a
+  mistyped alias is still reported. A `--hostname` cluster still gets the
+  `Host *` defaults.
 - Comments must be on their own line; srunx does not strip a trailing
   `# ...` from a value.
 - `Match` and `Include` directives are not read. If your `ProxyCommand` comes

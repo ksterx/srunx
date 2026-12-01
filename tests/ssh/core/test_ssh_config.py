@@ -126,7 +126,12 @@ class TestUserlessAndHostKeyOptions:
         """A mistyped alias still reports "not found" with a ``Host *`` block."""
         cfg = tmp_path / "config"
         cfg.write_text("Host *\n    AddKeysToAgent yes\n    IdentityFile ~/.ssh/k\n")
-        assert SSHConfigParser(str(cfg)).get_host("clustr-typo") is None
+        parser = SSHConfigParser(str(cfg))
+        assert parser.get_host("clustr-typo", alias=True) is None
+        # A plain host name still gets the defaults, as in OpenSSH.
+        plain = parser.get_host("dgx.example.org")
+        assert plain is not None
+        assert plain.identity_file == os.path.expanduser("~/.ssh/k")
 
     def test_catch_all_with_user_still_matches(self, tmp_path):
         cfg = tmp_path / "config"
@@ -266,3 +271,26 @@ class TestUserlessAndHostKeyOptions:
         assert host.proxy_command and host.proxy_jump
         with pytest.raises(ValueError, match="both ProxyJump and ProxyCommand"):
             select_proxy(None, host)
+
+    def test_host_key_file_beats_catch_all_identity_file(self, tmp_path):
+        """macOS-style ``Host *`` defaults above the host's own block."""
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host *\n"
+            "    AddKeysToAgent yes\n"
+            "    IdentityFile ~/.ssh/id_ed25519\n"
+            "Host cluster\n"
+            "    HostName cluster.example.com\n"
+            "    User me\n"
+            "    IdentityFile ~/.ssh/cluster_key\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("cluster")
+        assert host.identity_file == os.path.expanduser("~/.ssh/cluster_key")
+
+    def test_catch_all_identity_file_used_when_host_sets_none(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host *\n    IdentityFile ~/.ssh/id_ed25519\nHost c\n    User me\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("c")
+        assert host.identity_file == os.path.expanduser("~/.ssh/id_ed25519")

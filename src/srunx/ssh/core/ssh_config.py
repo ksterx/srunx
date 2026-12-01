@@ -175,7 +175,7 @@ class SSHConfigParser:
             ),
         )
 
-    def get_host(self, host_pattern: str) -> SSHHost | None:
+    def get_host(self, host_pattern: str, *, alias: bool = False) -> SSHHost | None:
         """Resolve *host_pattern* against the parsed Host blocks, like OpenSSH.
 
         Every matching block (concrete or wildcard) is read in file order and
@@ -184,19 +184,38 @@ class SSHConfigParser:
         decides both (a block setting both is left for ``select_proxy`` to
         reject).
 
-        Returns None when nothing specific matches: no block at all, or only
-        a catch-all ``Host *`` without ``User`` (a defaults block, as in most
-        configs). That keeps "not found in ~/.ssh/config" for a mistyped
-        alias, as before ProxyCommand support.
+        Returns None when no block matches. With ``alias=True`` (the name is
+        an ``ssh_host`` alias or a ProxyJump host that must be configured),
+        it also returns None when the only match is a catch-all ``Host *``
+        without ``User`` (a defaults block, as in most configs), so a
+        mistyped alias is still reported as "not found in ~/.ssh/config".
+        A plain host name keeps those defaults, as in OpenSSH.
         """
         matches = [
             (pattern, host)
             for pattern, host in self.hosts.items()
             if self._match_pattern(pattern, host_pattern)
         ]
-        if not any(pattern != "*" or host.user for pattern, host in matches):
+        if not matches:
             return None
-        return _merge_blocks(host_pattern, [host for _pattern, host in matches])
+        if alias and not any(pattern != "*" or host.user for pattern, host in matches):
+            return None
+        merged = _merge_blocks(host_pattern, [host for _pattern, host in matches])
+        # IdentityFile is cumulative in OpenSSH (every matching block adds a
+        # key to try), but srunx passes a single key. Prefer one set by a
+        # block more specific than the catch-all ``Host *``, so a defaults
+        # block at the top of the file does not replace a host's own key.
+        specific_key = next(
+            (
+                host.identity_file
+                for pattern, host in matches
+                if pattern != "*" and "identity_file" in host.set_fields
+            ),
+            None,
+        )
+        if specific_key is not None and specific_key != merged.identity_file:
+            merged = merged.model_copy(update={"identity_file": specific_key})
+        return merged
 
     def _match_pattern(self, pattern: str, hostname: str) -> bool:
         """Simple pattern matching for SSH host patterns"""
@@ -240,8 +259,8 @@ class SSHConfigParser:
 
 
 def get_ssh_config_host(
-    hostname: str, config_path: str | None = None
+    hostname: str, config_path: str | None = None, *, alias: bool = False
 ) -> SSHHost | None:
-    """Convenience function to get host configuration"""
+    """Convenience function to get host configuration (see ``get_host``)."""
     parser = SSHConfigParser(config_path)
-    return parser.get_host(hostname)
+    return parser.get_host(hostname, alias=alias)
