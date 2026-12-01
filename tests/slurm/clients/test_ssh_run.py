@@ -19,6 +19,7 @@ from srunx.slurm.clients.ssh import (
     SlurmSSHClientSpec,
     SSHMonitorTimeoutError,
 )
+from srunx.ssh.core.config import ProxySettings
 
 # --- Helpers ---------------------------------------------------------
 
@@ -34,7 +35,7 @@ def _bare_adapter(callbacks: list[Callback] | None = None) -> SlurmSSHClient:
     adapter._username = "tester"
     adapter._key_filename = None
     adapter._port = 22
-    adapter._proxy_jump = None
+    adapter._proxy = ProxySettings()
     adapter._explicit_mounts = ()
     # Review fix #7: submission_source is mutable per-handle state the
     # transport registry sets; tests that bypass __init__ must provide

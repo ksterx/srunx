@@ -16,6 +16,12 @@ class SSHHost(BaseModel):
         None, description="The proxy command of the SSH host"
     )
     proxy_jump: str | None = Field(None, description="The proxy jump of the SSH host")
+    host_key_alias: str | None = Field(
+        None, description="HostKeyAlias: name to look the host key up under"
+    )
+    user_known_hosts_file: str | None = Field(
+        None, description="UserKnownHostsFile (raw, may list several files)"
+    )
     forward_agent: bool | None = Field(
         None, description="The forward agent of the SSH host"
     )
@@ -86,7 +92,12 @@ class SSHConfigParser:
         hostname = config.get("hostname", host_pattern)
 
         if "user" not in config:
-            return None
+            # A wildcard block without User (``Host *`` holding only defaults)
+            # is not a usable host on its own. A concrete alias without User
+            # is — OpenSSH falls back to the local user — and is the usual
+            # shape of an IAP / ProxyCommand block.
+            if "*" in host_pattern or "?" in host_pattern:
+                return None
 
         # Parse port
         if config.get("port"):
@@ -101,12 +112,14 @@ class SSHConfigParser:
 
         return SSHHost(
             hostname=hostname,
-            user=config["user"],
+            user=config.get("user", ""),
             port=port,
             identity_file=config.get("identityfile"),
             proxy_command=config.get("proxycommand"),
             proxy_jump=config.get("proxyjump"),
             forward_agent=forward_agent,
+            host_key_alias=config.get("hostkeyalias"),
+            user_known_hosts_file=config.get("userknownhostsfile"),
         )
 
     def get_host(self, host_pattern: str) -> SSHHost | None:
@@ -129,6 +142,8 @@ class SSHConfigParser:
                     proxy_command=host.proxy_command,
                     proxy_jump=host.proxy_jump,
                     forward_agent=host.forward_agent,
+                    host_key_alias=host.host_key_alias,
+                    user_known_hosts_file=host.user_known_hosts_file,
                 )
 
         return None

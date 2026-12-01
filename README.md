@@ -313,7 +313,7 @@ srunx tail 847291 --follow                       # stream remote logs
 srunx flow run pipeline.yaml                     # full DAG: sync once, hold the per-mount lock, submit
 ```
 
-- SSH config hosts, ProxyJump support; connection settings live only in the user/system config, never in a project file
+- SSH config hosts, ProxyJump and ProxyCommand (e.g. Google Cloud IAP) support; connection settings live only in the user/system config, never in a project file
 - Environment variable passthrough (`--env KEY=VALUE`)
 - File sync via rsync with per-mount locking; the first sync to a new remote path asks for confirmation (`--yes` to approve)
 - Layered job defaults (user → cluster → project → project × cluster → script `#SBATCH` → CLI flags); `srunx config show` shows where each value came from

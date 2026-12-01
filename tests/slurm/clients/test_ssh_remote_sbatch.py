@@ -18,6 +18,7 @@ from srunx.callbacks import Callback
 from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
 from srunx.domain import ShellJob
 from srunx.slurm.clients.ssh import SlurmSSHClient
+from srunx.ssh.core.config import ProxySettings
 
 
 def _bare_adapter(
@@ -35,7 +36,7 @@ def _bare_adapter(
     adapter._username = "tester"
     adapter._key_filename = None
     adapter._port = 22
-    adapter._proxy_jump = None
+    adapter._proxy = ProxySettings()
     adapter._explicit_mounts = ()
     adapter.submission_source = "cli"
 

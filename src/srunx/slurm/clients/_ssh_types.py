@@ -71,4 +71,7 @@ class SlurmSSHClientSpec:
     key_filename: str | None
     port: int
     proxy_jump: str | None = None
+    proxy_command: str | None = None
+    host_key_alias: str | None = None
+    user_known_hosts_file: str | None = None
     mounts: tuple[MountConfig, ...] = field(default_factory=tuple)

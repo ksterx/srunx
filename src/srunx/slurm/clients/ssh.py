@@ -70,7 +70,12 @@ from srunx.slurm.clients._ssh_types import (
     _resolve_monitor_timeout_default,
 )
 from srunx.ssh.core.client import SSHSlurmClient
-from srunx.ssh.core.config import ConfigManager, MountConfig
+from srunx.ssh.core.config import (
+    ConfigManager,
+    MountConfig,
+    ProxySettings,
+    select_proxy,
+)
 from srunx.ssh.core.ssh_config import SSHConfigParser
 
 if TYPE_CHECKING:
@@ -98,6 +103,9 @@ class SlurmSSHClient:
         key_filename: str | None = None,
         port: int = 22,
         proxy_jump: str | None = None,
+        proxy_command: str | None = None,
+        host_key_alias: str | None = None,
+        user_known_hosts_file: str | None = None,
         mounts: Sequence[MountConfig] | None = None,
         callbacks: Sequence[Callback] | None = None,
         submission_source: str = "web",
@@ -124,7 +132,7 @@ class SlurmSSHClient:
         self._username: str = ""
         self._key_filename: str | None = None
         self._port: int = port
-        self._proxy_jump: str | None = None
+        self._proxy: ProxySettings = ProxySettings()
         # ``None`` = resolve the current project's mounts on demand (they
         # depend on the request / command project, not on this adapter).
         self._explicit_mounts: tuple[MountConfig, ...] | None = (
@@ -153,21 +161,24 @@ class SlurmSSHClient:
                 self._username = ssh_host.user or ""
                 self._key_filename = ssh_host.identity_file
                 self._port = ssh_host.port or 22
-                self._proxy_jump = ssh_host.proxy_jump
+                self._proxy = select_proxy(None, ssh_host)
                 self._client = SSHSlurmClient(
                     hostname=self._hostname,
                     username=self._username,
                     key_filename=self._key_filename,
                     port=self._port,
-                    proxy_jump=self._proxy_jump,
                     profile_name=profile_name,
+                    proxy_jump=self._proxy.proxy_jump,
+                    proxy_command=self._proxy.proxy_command,
+                    host_key_alias=self._proxy.host_key_alias,
+                    user_known_hosts_file=self._proxy.user_known_hosts_file,
                 )
             else:
                 # Resolve hostname via ~/.ssh/config if it's an alias.
                 resolved_hostname = profile.hostname
                 resolved_key = profile.key_filename
                 resolved_port = profile.port
-                resolved_proxy = profile.proxy_jump
+                resolved_proxy = ProxySettings(proxy_jump=profile.proxy_jump)
 
                 parser = SSHConfigParser()
                 ssh_host = parser.get_host(profile.hostname)
@@ -177,35 +188,45 @@ class SlurmSSHClient:
                         resolved_key = ssh_host.identity_file
                     if ssh_host.port:
                         resolved_port = ssh_host.port
-                    if ssh_host.proxy_jump and not resolved_proxy:
-                        resolved_proxy = ssh_host.proxy_jump
+                    resolved_proxy = select_proxy(profile.proxy_jump, ssh_host)
 
                 self._hostname = resolved_hostname
                 self._username = profile.username
                 self._key_filename = resolved_key
                 self._port = resolved_port
-                self._proxy_jump = resolved_proxy
+                self._proxy = resolved_proxy
                 self._client = SSHSlurmClient(
                     hostname=resolved_hostname,
                     username=profile.username,
                     key_filename=resolved_key,
                     port=resolved_port,
-                    proxy_jump=resolved_proxy,
                     profile_name=profile_name,
+                    proxy_jump=self._proxy.proxy_jump,
+                    proxy_command=self._proxy.proxy_command,
+                    host_key_alias=self._proxy.host_key_alias,
+                    user_known_hosts_file=self._proxy.user_known_hosts_file,
                 )
         elif hostname and username:
             self._hostname = hostname
             self._username = username
             self._key_filename = key_filename
             self._port = port
-            self._proxy_jump = proxy_jump
+            self._proxy = ProxySettings(
+                proxy_jump=proxy_jump,
+                proxy_command=proxy_command,
+                host_key_alias=host_key_alias,
+                user_known_hosts_file=user_known_hosts_file,
+            )
             self._client = SSHSlurmClient(
                 hostname=hostname,
                 username=username,
                 key_filename=key_filename,
                 port=port,
-                proxy_jump=proxy_jump,
                 profile_name=self._profile_name,
+                proxy_jump=self._proxy.proxy_jump,
+                proxy_command=self._proxy.proxy_command,
+                host_key_alias=self._proxy.host_key_alias,
+                user_known_hosts_file=self._proxy.user_known_hosts_file,
             )
         else:
             raise ValueError("Either profile_name or (hostname, username) required")
@@ -251,8 +272,11 @@ class SlurmSSHClient:
             username=self._username,
             key_filename=self._key_filename,
             port=self._port,
-            proxy_jump=self._proxy_jump,
             mounts=self._mounts,
+            proxy_jump=self._proxy.proxy_jump,
+            proxy_command=self._proxy.proxy_command,
+            host_key_alias=self._proxy.host_key_alias,
+            user_known_hosts_file=self._proxy.user_known_hosts_file,
         )
 
     @classmethod
@@ -292,6 +316,9 @@ class SlurmSSHClient:
             key_filename=spec.key_filename,
             port=spec.port,
             proxy_jump=spec.proxy_jump,
+            proxy_command=spec.proxy_command,
+            host_key_alias=spec.host_key_alias,
+            user_known_hosts_file=spec.user_known_hosts_file,
             mounts=list(spec.mounts) if spec.mounts else None,
             callbacks=callbacks,
             submission_source=submission_source,
@@ -367,7 +394,9 @@ class SlurmSSHClient:
             if ssh is None:
                 logger.debug("SSH client connecting for the first time")
                 if not self._client.connect():
-                    raise RuntimeError("SSH connection failed")
+                    raise RuntimeError(
+                        f"SSH connection failed: {self._connect_error()}"
+                    )
                 self._set_keepalive()
                 return
 
@@ -378,9 +407,13 @@ class SlurmSSHClient:
             logger.warning("SSH connection lost, reconnecting...")
             self._client.disconnect()
             if not self._client.connect():
-                raise RuntimeError("SSH reconnection failed")
+                raise RuntimeError(f"SSH reconnection failed: {self._connect_error()}")
             self._set_keepalive()
             logger.info("SSH reconnection successful")
+
+    def _connect_error(self) -> str:
+        cause = self._client.connection._last_error
+        return f"{type(cause).__name__}: {cause}" if cause else "unknown error"
 
     def __enter__(self) -> SlurmSSHClient:
         self.connect()

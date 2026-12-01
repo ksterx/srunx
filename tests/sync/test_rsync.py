@@ -137,6 +137,43 @@ class TestBuildSshCmd:
         idx = cmd.index("-J")
         assert cmd[idx + 1] == "jumphost"
 
+    def test_proxy_command_passed_raw_as_option(self):
+        raw = "gcloud compute start-iap-tunnel %h %p --listen-on-stdin --zone z"
+        client = _make_rsync_client(hostname="h", username="u", proxy_command=raw)
+        cmd = client._build_ssh_cmd()
+        idx = cmd.index(f"ProxyCommand={raw}")
+        assert cmd[idx - 1] == "-o"
+        assert "-J" not in cmd
+
+    def test_proxy_command_survives_rsync_e_quoting(self):
+        import shlex
+
+        raw = "sh -c 'nc %h %p'"
+        client = _make_rsync_client(hostname="h", username="u", proxy_command=raw)
+        rsync_cmd = client._build_rsync_cmd(
+            "a", "b", delete=False, dry_run=False, excludes=[]
+        )
+        e_value = rsync_cmd[rsync_cmd.index("-e") + 1]
+        assert f"ProxyCommand={raw}" in shlex.split(e_value)
+
+    def test_host_key_overrides(self):
+        client = _make_rsync_client(
+            hostname="h",
+            username="u",
+            proxy_command="nc %h %p",
+            host_key_alias="compute.1",
+            user_known_hosts_file="~/.ssh/google_compute_known_hosts",
+        )
+        cmd = client._build_ssh_cmd()
+        assert "HostKeyAlias=compute.1" in cmd
+        assert "UserKnownHostsFile=~/.ssh/google_compute_known_hosts" in cmd
+
+    def test_ssh_command_for_git_carries_proxy_command(self):
+        client = _make_rsync_client(
+            hostname="h", username="u", proxy_command="nc %h %p"
+        )
+        assert "ProxyCommand=nc %h %p" in client.ssh_command()
+
     def test_ssh_config(self):
         client = _make_rsync_client(
             hostname="h", username="u", ssh_config_path="/my/ssh/config"

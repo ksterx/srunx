@@ -102,3 +102,27 @@ Host *
         assert parser.config_path == Path(temp_ssh_config)
         # Should parse as empty without raising
         assert isinstance(parser.list_hosts(), dict)
+
+
+class TestUserlessAndHostKeyOptions:
+    def test_concrete_alias_without_user_is_kept(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text(
+            "Host my-vm\n"
+            "    HostName instance-1\n"
+            "    ProxyCommand gcloud compute start-iap-tunnel %h %p --listen-on-stdin\n"
+            "    HostKeyAlias compute.123\n"
+            "    UserKnownHostsFile ~/.ssh/google_compute_known_hosts\n"
+        )
+        host = SSHConfigParser(str(cfg)).get_host("my-vm")
+        assert host is not None
+        assert host.user == ""
+        assert host.hostname == "instance-1"
+        assert host.proxy_command.startswith("gcloud compute start-iap-tunnel")
+        assert host.host_key_alias == "compute.123"
+        assert host.user_known_hosts_file == "~/.ssh/google_compute_known_hosts"
+
+    def test_wildcard_without_user_still_skipped(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.write_text("Host *\n    ServerAliveInterval 30\n")
+        assert SSHConfigParser(str(cfg)).get_host("anything") is None

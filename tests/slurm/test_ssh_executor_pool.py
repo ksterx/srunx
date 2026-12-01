@@ -28,6 +28,7 @@ from srunx.slurm.ssh_executor import (
     SlurmSSHExecutorPool,
     SSHWorkflowJobExecutor,
 )
+from srunx.ssh.core.config import ProxySettings
 
 # --- Helpers ---------------------------------------------------------
 
@@ -55,7 +56,7 @@ def _bare_adapter(*, connected: bool = True) -> SlurmSSHClient:
     adapter._username = "tester"
     adapter._key_filename = None
     adapter._port = 22
-    adapter._proxy_jump = None
+    adapter._proxy = ProxySettings()
     adapter._explicit_mounts = ()
     adapter.submission_source = "web"
 
