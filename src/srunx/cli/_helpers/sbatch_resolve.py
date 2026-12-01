@@ -14,6 +14,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from srunx.cli._helpers.sbatch_helpers import last_option_value, script_sbatch_tokens
+from srunx.common.sbatch_options import (
+    CPU_OPTIONS,
+    GPU_OPTIONS,
+    MEM_OPTIONS,
+    option_group,
+)
 
 # The #SBATCH options srunx understands: canonical long name → short form.
 DIRECTIVES: dict[str, str | None] = {
@@ -60,16 +66,31 @@ CONFIG_OPTIONS: dict[str, str] = {
 # A script option that already covers a config key even though the option
 # differs (``--gres=gpu:4`` decides GPUs just like ``--gpus-per-node``).
 _COVERED_BY: dict[str, tuple[str, ...]] = {
-    "--gpus-per-node": (
-        "--gpus-per-node",
-        "--gres",
-        "--gpus",
-        "--gpus-per-task",
-        "--gpus-per-socket",
-    ),
-    "--mem": ("--mem", "--mem-per-cpu", "--mem-per-gpu"),
-    "--cpus-per-task": ("--cpus-per-task", "--cpus-per-gpu"),
+    "--gpus-per-node": GPU_OPTIONS,
+    "--mem": MEM_OPTIONS,
+    "--cpus-per-task": CPU_OPTIONS,
 }
+
+
+# Real sbatch long options srunx's tables leave out. Known here only so that
+# abbreviation expansion treats them as taken: ``--export`` must not be read
+# as an abbreviation of ``--export-file``, nor ``--wait`` of
+# ``--wait-all-nodes``.
+_UNTABLED_SBATCH_OPTIONS = frozenset(
+    {
+        "--export",
+        "--wait",
+        "--gres-flags",
+        "--profile",
+        "--bb",
+        "--bbf",
+        "--mcs-label",
+        "--container",
+        "--container-id",
+        "--segment",
+        "--verbose",
+    }
+)
 
 
 def _known_long_options() -> frozenset[str]:
@@ -82,6 +103,7 @@ def _known_long_options() -> frozenset[str]:
         frozenset(DIRECTIVES)
         | frozenset(SBATCH_OPTIONS)
         | frozenset(REJECTED_SBATCH_OPTIONS)
+        | _UNTABLED_SBATCH_OPTIONS
     )
 
 
@@ -174,6 +196,72 @@ def parse_directives(script_text: str) -> dict[str, str]:
     return found
 
 
+def _takes_value(long: str) -> bool:
+    from srunx.cli._helpers.sbatch_passthrough import SBATCH_OPTIONS
+
+    if long in SBATCH_OPTIONS:
+        return SBATCH_OPTIONS[long][1]
+    return long in DIRECTIVES
+
+
+def _short_to_long() -> dict[str, str]:
+    from srunx.cli._helpers.sbatch_passthrough import SBATCH_OPTIONS
+
+    mapping = {short: long for long, short in DIRECTIVES.items() if short}
+    for long, (short, _takes) in SBATCH_OPTIONS.items():
+        if short:
+            mapping.setdefault(short, long)
+    return mapping
+
+
+def option_names(tokens: Sequence[str]) -> dict[str, str]:
+    """``{canonical long option: value}`` for every known option in *tokens*.
+
+    Walks the tokens the way sbatch's ``getopt_long`` does, consuming each
+    option's value before looking for the next option (so the value of
+    ``--comment --exclusive`` is not read as an option). Accepts
+    ``--opt=v``, ``--opt v``, ``-x v``, ``-xv``, short bundles and
+    unambiguous long abbreviations. Flags map to ``""``. The last occurrence
+    wins; unknown options are skipped.
+    """
+    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+
+    shorts = _short_to_long()
+    found: dict[str, str] = {}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if tok.startswith("--") and tok != "--":
+            head, sep, value = tok.partition("=")
+            long = canonical_option(head)
+            if not sep and _takes_value(long) and i < len(tokens):
+                value = tokens[i]
+                i += 1
+            found[long] = value
+        elif tok.startswith("-") and len(tok) > 1:
+            body = tok[1:]
+            for pos, letter in enumerate(body):
+                takes = _ALL_SHORT_TAKES_VALUE.get(letter, False)
+                long = shorts.get(f"-{letter}", "")
+                value = ""
+                if takes:
+                    value = body[pos + 1 :]
+                    if not value and i < len(tokens):
+                        value = tokens[i]
+                        i += 1
+                if long:
+                    found[long] = value
+                if takes:
+                    break
+    return found
+
+
+def script_options(script_text: str) -> dict[str, str]:
+    """:func:`option_names` over a script's ``#SBATCH`` lines."""
+    return option_names([t for line in script_sbatch_tokens(script_text) for t in line])
+
+
 def has_clusters_option(tokens: Sequence[str]) -> bool:
     """True when *tokens* carry sbatch ``-M`` / ``--clusters`` in any spelling.
 
@@ -203,6 +291,9 @@ class ScriptMerge:
     """Result of combining config defaults with a script's directives."""
 
     args: list[str] = field(default_factory=list)
+    # ``defaults.sbatch`` options to forward (kept apart from ``args``: they
+    # are not paths, and a ``--wrap`` job forwards only these).
+    sbatch_args: list[str] = field(default_factory=list)
     forwarded: dict[str, tuple[str, str]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
@@ -219,6 +310,7 @@ def merge_script_defaults(
     directives: dict[str, str],
     *,
     explicit_options: set[str],
+    script_opts: dict[str, str] | None = None,
 ) -> ScriptMerge:
     """Forward config values the script and the command line leave unset.
 
@@ -227,6 +319,12 @@ def merge_script_defaults(
             (its ``sources`` tell built-in values apart from configured ones).
         directives: Output of :func:`parse_directives`.
         explicit_options: sbatch options the user typed (they always win).
+        script_opts: Output of :func:`script_options` (every known
+            ``#SBATCH`` option, flags included); defaults to *directives*.
+
+    Raises:
+        ConfigError: two configured values decide the same thing (e.g.
+            ``resources.memory_per_node`` and ``sbatch.mem-per-cpu``).
     """
     sources: dict[str, str] = getattr(config, "sources", {})
     explicit_options = {canonical_option(o) for o in explicit_options}
@@ -264,7 +362,61 @@ def merge_script_defaults(
             pattern = f"{log_dir}/%x_%j.log"
             result.args += [f"--output={pattern}", f"--error={pattern}"]
             result.forwarded["--output"] = (pattern, log_source)
+
+    _merge_sbatch_table(
+        config,
+        result,
+        script_opts if script_opts is not None else directives,
+        explicit_options,
+    )
     return result
+
+
+def _merge_sbatch_table(
+    config: object,
+    result: ScriptMerge,
+    script_opts: dict[str, str],
+    explicit_options: set[str],
+) -> None:
+    """Forward ``defaults.sbatch`` entries no script or CLI option covers."""
+    from srunx.common.config import ConfigError
+    from srunx.common.sbatch_options import config_option_token
+
+    sources: dict[str, str] = getattr(config, "sources", {})
+    table: dict[str, str | int | bool] = getattr(config, "sbatch", {}) or {}
+    for key, value in table.items():
+        option = f"--{key}"
+        source = sources.get(f"sbatch.{key}", "config")
+        token = config_option_token(key, value)
+        shown = "" if value is True else str(value)
+        group = option_group(option)
+        in_script = [o for o in group if o in script_opts]
+        if in_script:
+            other = in_script[0]
+            if "[clusters." in source and (other, script_opts[other]) != (
+                option,
+                shown,
+            ):
+                theirs = other + (
+                    f"={script_opts[other]}" if script_opts[other] else ""
+                )
+                result.warnings.append(
+                    f"script sets {theirs} but {source} sets "
+                    f"sbatch.{key} = {value!r}; the script wins"
+                )
+            continue
+        if any(o in explicit_options for o in group):
+            continue
+        clash = next((o for o in group if o != option and o in result.forwarded), None)
+        if clash is not None:
+            clash_value, clash_source = result.forwarded[clash]
+            clash_shown = clash + (f"={clash_value}" if clash_value else "")
+            raise ConfigError(
+                f"{token} ({source}) conflicts with {clash_shown} "
+                f"({clash_source}); unset one of them"
+            )
+        result.sbatch_args.append(token)
+        result.forwarded[option] = (shown, source)
 
 
 CODE_DIR_ENV = "SRUNX_CODE_DIR"

@@ -99,6 +99,10 @@ snapshot_root = "/data/ksterx/snapshots"   # 任意
 partition = "gpu"
 gpus_per_node = 8
 
+[clusters.gpu.defaults.sbatch]      # 資源以外の sbatch オプション
+exclude = "node[001-004]"
+requeue = true
+
 # 個人ごとに異なる同期先はユーザー側で project×cluster 単位に上書きできる
 [projects.myproj.clusters.gpu]      # キーは project 設定の name
 remote_dir = "/home/ksterx/work/myproj"
@@ -204,6 +208,7 @@ CLI、MCP、Web の入口は、省略された引数を既定値で埋めない�
 - 警告とエラーを分ける。
   - 警告：スクリプトの値がクラスタ別既定値と異なる（例：`#SBATCH -p gpu` だが投げ先 hr の既定は `a100`）。
   - エラー：投げ先で成立しない指定。具体的には `--clusters` / `-M` がどこにあってもエラー（srunx の記録と実際の投入先が食い違うため）。
+- `defaults.sbatch` テーブル（例：`exclude = "node[001-004]"`、`requeue = true`）に書いた追加オプションも同じ規則で渡す。スクリプトまたは CLI が同じオプションを指定していれば、綴り（長い形、短い形、略記）を問わず渡さない。同値の組（`requeue` と `no-requeue`、`exclusive` と `oversubscribe`、メモリ・CPU・GPU の各綴り）は一つのオプションとして扱う。設定した資源（`resources.memory_per_node`）と設定した追加オプション（`sbatch.mem-per-cpu`）が同じ資源を決めるときはエラーにする。
 - `--gres` の現行の限定的な変換（`gpu:N` → `gpus_per_node`）は廃止し、文字列のまま渡す。
 
 ## 7. CLI
@@ -272,7 +277,7 @@ srunx config show [--cluster NAME]      # 合成結果と出所
 
 ## 13. 実装メモ
 
-- `defaults` テーブルの中身は `resources.*`（nodes, gpus_per_node, ntasks_per_node, cpus_per_task, memory_per_node, time_limit, nodelist, partition）、`environment.*`（conda, venv, container, env_vars）、`log_dir`、`work_dir`。
+- `defaults` テーブルの中身は `resources.*`（nodes, gpus_per_node, ntasks_per_node, cpus_per_task, memory_per_node, time_limit, nodelist, partition）、`environment.*`（conda, venv, container, env_vars）、`log_dir`、`work_dir`、`sbatch.*`（sbatch の長いオプション名から `--` を除いたもの。値は文字列・整数、フラグは `true`）。
 - `remote_dir` を省略した場合の同期先は、`srunx cluster test` などで取得・キャッシュしたリモート環境（`<state_dir>/remote-env.json`）から計算する。未取得なら投入時に取得する。
 - Web UI で `?cluster=` を省略した API 呼び出しは、プロジェクトの `cluster` → `default_cluster` を使う（サーバープロセスの `$SRUNX_CLUSTER` は無視）。UI 自体は常に選択中のクラスタを付けて呼ぶ。
 - Web UI からの同期はユーザーの明示操作なので、初回同期の承認を兼ねる。

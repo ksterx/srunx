@@ -680,3 +680,32 @@ def test_clusters_passthrough_is_still_accepted_without_snapshot(runner, tmp_pat
         )
         is False
     )
+
+
+def test_snapshot_sbatch_defaults_follow_commit_directives(
+    runner, snapshot_env, tmp_path
+):
+    """Cluster sbatch defaults reach a snapshot submission; the commit's own
+    ``#SBATCH`` (not the working tree's) decides what is overridden."""
+    from tests.conftest import append_user_config
+
+    append_user_config(
+        '[clusters.test-profile.defaults.sbatch]\nexclude = "n[1-4]"\nrequeue = true'
+    )
+    script = tmp_path / "job.sbatch"
+    # The working tree has --no-requeue; the commit (from-commit) does not.
+    script.write_text("#SBATCH --no-requeue\necho\n")
+    rt = _rt_with_ops()
+
+    @contextmanager
+    def fake_rt(*a, **k):
+        yield rt
+
+    with patch("srunx.cli.commands.jobs.sbatch.resolve_transport", fake_rt):
+        result = runner.invoke(
+            app, ["sbatch", "--snapshot", "--cluster", "test-profile", str(script)]
+        )
+    assert result.exit_code == 0, result.output
+    extra = rt.job_ops.submit_remote_sbatch.call_args.kwargs["extra_sbatch_args"]
+    assert "--exclude=n[1-4]" in extra
+    assert "--requeue" in extra

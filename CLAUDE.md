@@ -117,6 +117,18 @@ or `#SBATCH`) — srunx's own `--cluster` picks the target. `--unset KEY`
 (repeatable) drops an inherited default for one submission; `--dry-run` shows
 the selected cluster and each value's source.
 
+Other sbatch options are configured per option in a `defaults.sbatch` table
+(any defaults layer, e.g. `[clusters.<c>.defaults.sbatch]` with
+`exclude = "node[001-004]"`, `requeue = true`; keys are `SBATCH_OPTIONS` long
+names without `--`, validated in `src/srunx/common/sbatch_options.py`). Same
+rule as above: forwarded (script and `--wrap` jobs, including `--snapshot`)
+only when neither the script (or a custom `--template`) nor the CLI sets the
+option in any spelling; equivalence groups (`requeue`/`no-requeue`,
+`exclusive`/`oversubscribe`, memory/CPU/GPU spellings) count as one option,
+and across layers the higher layer's member replaces the lower one's. A
+configured resource and a configured sbatch option deciding the same thing
+is an error. `--unset sbatch.<opt>` / `--unset sbatch` drop them.
+
 ##### Auto-sync + in-place execution
 
 When the positional script lives under one of the current project's mounts on

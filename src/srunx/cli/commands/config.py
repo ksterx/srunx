@@ -199,9 +199,11 @@ def _parse_value(raw: str) -> Any:
     import datetime
 
     try:
-        value = tomlkit.parse(f"v = {raw}")["v"].unwrap()
+        item = tomlkit.parse(f"v = {raw}")["v"]
     except Exception:  # noqa: BLE001 — bare words are strings
         return raw
+    # tomlkit hands booleans back as plain ``bool`` (no ``unwrap``).
+    value = item.unwrap() if hasattr(item, "unwrap") else item
     if isinstance(value, (datetime.date, datetime.time)):
         return raw
     return value
