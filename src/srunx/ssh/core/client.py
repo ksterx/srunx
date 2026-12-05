@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from srunx.common.logging import get_logger
 from srunx.sync import RsyncClient
@@ -37,6 +38,9 @@ from .connection import SSHConnection
 from .file_manager import RemoteFileManager
 from .log_reader import RemoteLogReader
 from .slurm import SlurmRemoteClient
+
+if TYPE_CHECKING:
+    from srunx.ssh.core.ssh_config import KeyFilename
 
 # Re-export so ``from srunx.ssh.core.client import SlurmJob`` keeps working.
 __all__ = ["SSHSlurmClient", "SlurmJob"]
@@ -69,7 +73,7 @@ class SSHSlurmClient:
         hostname: str,
         username: str,
         password: str | None = None,
-        key_filename: str | None = None,
+        key_filename: KeyFilename = None,
         port: int = 22,
         proxy_jump: str | None = None,
         ssh_config_path: str | None = None,

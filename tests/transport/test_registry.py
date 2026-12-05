@@ -339,14 +339,14 @@ class TestSSHBannerBody:
             port=8822,
         )
         with patch(
-            "srunx.ssh.core.ssh_config.get_ssh_config_host",
+            "srunx.ssh.core.ssh_config.resolve_ssh_host",
             return_value=resolved,
         ) as lookup:
             body = _registry._format_ssh_banner_body(
                 profile_name="gpu",
                 source_display="via current profile",
             )
-        lookup.assert_called_once_with("gpu", alias=True)
+        lookup.assert_called_once_with("gpu")
         assert "alice@login.example.org:8822" in body
         assert "(cluster: gpu · via current profile)" in body
         assert "@[/cyan]" not in body  # no empty-target leak
@@ -359,7 +359,7 @@ class TestSSHBannerBody:
         )
         monkeypatch.setattr(_registry, "_lookup_profile_silently", lambda name: profile)
         with patch(
-            "srunx.ssh.core.ssh_config.get_ssh_config_host",
+            "srunx.ssh.core.ssh_config.resolve_ssh_host",
         ) as lookup:
             body = _registry._format_ssh_banner_body(
                 profile_name="dgx",
@@ -368,15 +368,15 @@ class TestSSHBannerBody:
         lookup.assert_not_called()
         assert "alice@dgx.example.com" in body
 
-    def test_ssh_host_alias_fallback_when_ssh_config_lookup_returns_none(
-        self, monkeypatch
-    ):
-        """No matching ``Host`` in ``~/.ssh/config`` → show alias name."""
+    def test_ssh_host_alias_fallback_when_ssh_config_lookup_fails(self, monkeypatch):
+        """``ssh -G`` failing (e.g. ssh missing) → show alias name."""
+        from srunx.ssh.core.ssh_config import SSHConfigError
+
         profile = self._stub_profile(ssh_host="orphan")
         monkeypatch.setattr(_registry, "_lookup_profile_silently", lambda name: profile)
         with patch(
-            "srunx.ssh.core.ssh_config.get_ssh_config_host",
-            return_value=None,
+            "srunx.ssh.core.ssh_config.resolve_ssh_host",
+            side_effect=SSHConfigError("ssh not found"),
         ):
             body = _registry._format_ssh_banner_body(
                 profile_name="orphan",
@@ -392,7 +392,7 @@ class TestSSHBannerBody:
         profile = self._stub_profile(ssh_host="gpu")
         monkeypatch.setattr(_registry, "_lookup_profile_silently", lambda name: profile)
         with patch(
-            "srunx.ssh.core.ssh_config.get_ssh_config_host",
+            "srunx.ssh.core.ssh_config.resolve_ssh_host",
             side_effect=RuntimeError("ssh_config exploded"),
         ):
             body = _registry._format_ssh_banner_body(
@@ -540,9 +540,7 @@ class TestSshBannerProxy:
             hostname="", username="", key_filename="", ssh_host="iapvm"
         )
         monkeypatch.setattr(registry, "_lookup_profile_silently", lambda _n: profile)
-        monkeypatch.setattr(
-            ssh_config, "get_ssh_config_host", lambda *_a, **_k: resolved
-        )
+        monkeypatch.setattr(ssh_config, "resolve_ssh_host", lambda *_a, **_k: resolved)
         body = registry._format_ssh_banner_body(profile_name="gcp", source_display="x")
         return body, getpass.getuser()
 

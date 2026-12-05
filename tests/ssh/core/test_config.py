@@ -298,14 +298,14 @@ class TestProxyResolution:
 
         monkeypatch.setattr(
             ssh_config,
-            "get_ssh_config_host",
-            lambda name, _path=None, **_kw: hosts.get(name),
+            "resolve_ssh_host",
+            lambda name, **_kw: hosts.get(name) or ssh_config.SSHHost(hostname=name),
         )
 
     def _host(self, **kw):
         from srunx.ssh.core.ssh_config import SSHHost
 
-        base = {"hostname": "instance-1", "user": "me", "identity_file": "/k"}
+        base = {"hostname": "instance-1", "user": "me", "identity_files": ("/k",)}
         return SSHHost(**{**base, **kw})
 
     def test_ssh_host_alias_returns_proxy_command(self, monkeypatch):

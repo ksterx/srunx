@@ -4,13 +4,13 @@ import argparse
 import getpass
 import sys
 
-from ..core.ssh_config import get_ssh_config_host
+from ..core.ssh_config import SSHConfigError, resolve_ssh_host
 
 
 def suggest_port_forwarding(host: str, ssh_config_path: str | None = None):
     """Suggest SSH port forwarding setup for ProxyJump hosts"""
-    ssh_host = get_ssh_config_host(host, ssh_config_path)
-    if not ssh_host or not ssh_host.proxy_jump:
+    ssh_host = resolve_ssh_host(host, config_path=ssh_config_path)
+    if not ssh_host.proxy_jump:
         print(f"Host '{host}' does not use ProxyJump")
         return
 
@@ -62,9 +62,10 @@ def main():
 
     args = parser.parse_args()
 
-    ssh_host = get_ssh_config_host(args.host, args.ssh_config)
-    if not ssh_host:
-        print(f"Error: Host '{args.host}' not found in SSH config", file=sys.stderr)
+    try:
+        ssh_host = resolve_ssh_host(args.host, config_path=args.ssh_config)
+    except SSHConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
     print(f"SSH Config Analysis for '{args.host}':")

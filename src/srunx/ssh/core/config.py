@@ -154,9 +154,9 @@ def select_proxy(
     ``ProxyJump``. ``none`` (OpenSSH's "no proxy") counts as unset for both.
 
     Raises:
-        ValueError: The ``~/.ssh/config`` block sets both ``ProxyJump`` and
-            ``ProxyCommand``. OpenSSH uses whichever line comes first; srunx's
-            parser does not keep that order, so it refuses to guess.
+        ValueError: Both ``ProxyJump`` and ``ProxyCommand`` are set. ``ssh -G``
+            prints only the one OpenSSH uses, so this is a guard for
+            hand-built ``SSHHost`` values.
     """
     from .proxy_command import is_disabled
 
@@ -185,42 +185,43 @@ def select_proxy(
 def connection_params(profile: ServerProfile) -> dict[str, Any]:
     """Resolve concrete SSH connection parameters for *profile*.
 
-    ``ssh_host`` aliases are looked up in ``~/.ssh/config``; direct
-    profiles still pick up IdentityFile / Port / ProxyJump / ProxyCommand
-    from a matching ``Host`` block.
+    Settings come from OpenSSH (``ssh -G``, see :mod:`.ssh_config`). An
+    ``ssh_host`` alias is configured entirely by ``~/.ssh/config``. A direct
+    profile's own fields win: its key, a port other than 22 and its
+    ``proxy_jump``; the rest (HostName, IdentityFile, Port, ProxyJump /
+    ProxyCommand) come from ``~/.ssh/config`` as OpenSSH would apply them.
+
+    Raises:
+        SSHConfigError: ``ssh -G`` failed or the settings are unsupported.
     """
-    from .ssh_config import get_ssh_config_host
+    from .ssh_config import resolve_ssh_host
 
     if profile.ssh_host:
-        resolved = get_ssh_config_host(profile.ssh_host, None, alias=True)
-        if resolved is None:
-            raise ValueError(
-                f"SSH host '{profile.ssh_host}' not found in ~/.ssh/config"
-            )
+        resolved = resolve_ssh_host(profile.ssh_host)
         return {
-            "hostname": resolved.hostname or profile.ssh_host,
+            "hostname": resolved.hostname,
+            # A Host block without User means the local user (OpenSSH).
             "username": resolved.user or getpass.getuser(),
-            "key_filename": resolved.identity_file,
-            "port": resolved.port or 22,
+            "key_filename": resolved.key_filename,
+            "port": resolved.port,
             **select_proxy(None, resolved).as_kwargs(),
         }
-    hostname = profile.hostname
-    key_filename = profile.key_filename or None
-    port = profile.port
-    proxy = ProxySettings(proxy_jump=profile.proxy_jump)
-    resolved = get_ssh_config_host(profile.hostname, None)
-    if resolved is not None and resolved.hostname:
-        hostname = resolved.hostname
-        key_filename = key_filename or resolved.identity_file
-        if resolved.port and port == 22:
-            port = resolved.port
-        proxy = select_proxy(profile.proxy_jump, resolved)
+    resolved = resolve_ssh_host(
+        profile.hostname,
+        user=profile.username or None,
+        # 22 is also the "unset" value of a cluster's port, so it does not
+        # override a Port from ~/.ssh/config.
+        port=profile.port if profile.port != 22 else None,
+    )
+    # Same rule as before: an explicit cluster port wins; ``port`` is 22 when
+    # the cluster leaves it unset.
+    port = profile.port if profile.port != 22 else resolved.port
     return {
-        "hostname": hostname,
+        "hostname": resolved.hostname,
         "username": profile.username,
-        "key_filename": key_filename,
+        "key_filename": profile.key_filename or resolved.key_filename,
         "port": port,
-        **proxy.as_kwargs(),
+        **select_proxy(profile.proxy_jump, resolved).as_kwargs(),
     }
 
 
