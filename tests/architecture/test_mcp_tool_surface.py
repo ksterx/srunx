@@ -144,16 +144,12 @@ def _tool_functions() -> list[tuple[str, str, bool]]:
     return out
 
 
-def test_cluster_touching_tools_do_not_run_on_the_event_loop() -> None:
-    # Tools without scheduler contact (config / template / YAML reads) may stay
-    # plain ``def``; every tool that can talk to a cluster must not.
+def test_no_tool_runs_on_the_event_loop() -> None:
+    # Even "local" tools read config files, render every sweep cell or write
+    # YAML; a synchronous body would stall every other tool call meanwhile.
     funcs = _tool_functions()
     assert {name for _, name, _ in funcs} == EXPECTED_TOOLS
-    bad = [
-        f"{file}:{name}"
-        for file, name, ok in funcs
-        if name in CLUSTER_TOUCHING_TOOLS and not ok
-    ]
+    bad = [f"{file}:{name}" for file, name, ok in funcs if not ok]
     assert not bad, f"tools neither blocking_tool nor async def: {bad}"
 
 

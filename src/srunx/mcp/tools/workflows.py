@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from srunx.common.logging import get_logger
-from srunx.mcp.app import mcp
+from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     err,
     error_from_exception,
@@ -119,7 +119,7 @@ def _guarded_prepare(
     return prepared
 
 
-@mcp.tool()
+@blocking_tool()
 def create_workflow(
     name: str,
     jobs: list[dict[str, Any]],
@@ -206,7 +206,7 @@ def create_workflow(
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def validate_workflow(
     yaml_path: str,
     args: dict[str, Any] | None = None,
@@ -1009,7 +1009,7 @@ def run_response(run: BackgroundRun) -> dict[str, Any]:
     return ok(**base)
 
 
-@mcp.tool()
+@blocking_tool()
 def list_workflows(
     directory: str | None = None, project: str | None = None
 ) -> dict[str, Any]:
@@ -1078,7 +1078,7 @@ def list_workflows(
         return error_from_exception(e)
 
 
-@mcp.tool()
+@blocking_tool()
 def get_workflow(
     yaml_path: str, project: str | None = None, cluster: str | None = None
 ) -> dict[str, Any]:

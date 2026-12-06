@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from srunx.mcp.app import blocking_tool, mcp
+from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import err, error_from_exception, ok
 
 
-@mcp.tool()
+@blocking_tool()
 def get_config(
     cluster: str | None = None, project: str | None = None
 ) -> dict[str, Any]:
@@ -47,7 +47,7 @@ def get_config(
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def list_clusters(project: str | None = None) -> dict[str, Any]:
     """List configured clusters (job targets).
 
