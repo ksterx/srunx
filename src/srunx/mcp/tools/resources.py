@@ -157,17 +157,30 @@ async def wait_for_gpus(
                     ResourceMonitor,
                 )
 
+                # strict: a denied squeue / failing sinfo must raise, not
+                # read as "no GPUs in use" / "no GPUs at all".
                 return ResourceMonitor(
-                    min_gpus=0, partition=partition
+                    min_gpus=0, partition=partition, strict=True
                 ).get_partition_resources()
 
-            outcome = await poll_until(
-                query,
-                lambda snap: snap.gpus_available >= min_gpus,
-                timeout=timeout_seconds,
-                interval=interval_seconds,
-                what=f"GPUs on {cluster}",
-            )
+            try:
+                outcome = await poll_until(
+                    query,
+                    lambda snap: snap.gpus_available >= min_gpus,
+                    timeout=timeout_seconds,
+                    interval=interval_seconds,
+                    what=f"GPUs on {cluster}",
+                )
+            except (
+                RuntimeError,
+                OSError,
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                # Only the first poll's error reaches here (poll_until
+                # tolerates later ones).
+                detail = str(getattr(exc, "stderr", "") or exc).strip()
+                return unavailable("GPU availability cannot be queried", detail)
         finally:
             with anyio.CancelScope(shield=True):
                 await anyio.to_thread.run_sync(close)

@@ -32,6 +32,7 @@ class ResourceMonitor(BaseMonitor):
         config: MonitorConfig | None = None,
         callbacks: list[Callback] | None = None,
         source: ResourceSource | None = None,
+        strict: bool = False,
     ) -> None:
         """Initialize resource monitor.
 
@@ -45,6 +46,10 @@ class ResourceMonitor(BaseMonitor):
                 instead of the local-subprocess fallback. Required when
                 ``sinfo`` / ``squeue`` aren't on the caller's PATH
                 (e.g. a developer laptop driving a remote cluster).
+            strict: Local-subprocess path only. Raise when ``sinfo`` /
+                ``squeue`` fails or times out instead of reporting zeros
+                (a denied ``squeue`` would otherwise make every GPU look
+                free). Default ``False`` keeps the tolerant CLI behaviour.
 
         Raises:
             ValueError: If min_gpus < 0.
@@ -57,6 +62,7 @@ class ResourceMonitor(BaseMonitor):
         self.min_gpus = min_gpus
         self.partition = partition
         self._source = source
+        self._strict = strict
         self._was_available: bool | None = None  # None = uninitialized
         self._cached_snapshot: ResourceSnapshot | None = None
 
@@ -228,9 +234,13 @@ class ResourceMonitor(BaseMonitor):
 
         except subprocess.TimeoutExpired:
             logger.warning("Timeout querying node stats with sinfo")
+            if self._strict:
+                raise
             return 0, 0, 0, 0
         except subprocess.CalledProcessError as e:
             logger.warning(f"Failed to query node stats with sinfo: {e}")
+            if self._strict:
+                raise
             return 0, 0, 0, 0
 
     def _get_gpu_usage(self) -> tuple[int, int]:
@@ -297,9 +307,13 @@ class ResourceMonitor(BaseMonitor):
 
         except subprocess.TimeoutExpired:
             logger.warning("Timeout querying GPU usage with squeue")
+            if self._strict:
+                raise
             return 0, 0
         except subprocess.CalledProcessError as e:
             logger.warning(f"Failed to query GPU usage with squeue: {e}")
+            if self._strict:
+                raise
             return 0, 0
 
     def _notify_callbacks(self, event: str) -> None:

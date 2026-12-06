@@ -266,6 +266,70 @@ class TestWaitForGpus:
             result = self._call(rt, cluster="local", min_gpus=2, timeout_seconds=1)
         assert result["available"] is True and result["gpus_available"] == 5
 
+    @staticmethod
+    def _local_run(script):
+        """subprocess.run stand-in; *script* maps (tool, n-th call) -> None | 'fail'."""
+        import subprocess
+        from types import SimpleNamespace
+
+        counts: dict[str, int] = {}
+
+        def run(cmd, **kwargs):
+            tool = cmd[0]
+            n = counts[tool] = counts.get(tool, 0) + 1
+            if script(tool, n) == "fail":
+                raise subprocess.CalledProcessError(1, cmd, stderr="denied")
+            if tool == "sinfo":
+                return SimpleNamespace(stdout="n1 gpu:4 idle\n", returncode=0)
+            return SimpleNamespace(stdout="", returncode=0)
+
+        return run
+
+    @pytest.mark.parametrize("failing", ["sinfo", "squeue"])
+    def test_local_first_poll_failure_is_unavailable(self, failing):
+        rt = MagicMock()
+        rt.transport_type = "local"
+        run = self._local_run(lambda tool, n: "fail" if tool == failing else None)
+        with patch(
+            "srunx.observability.monitoring.resource_monitor.subprocess.run", run
+        ):
+            result = self._call(rt, cluster="local", min_gpus=1, timeout_seconds=1)
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
+
+    def test_local_later_transient_failure_is_tolerated(self):
+        rt = MagicMock()
+        rt.transport_type = "local"
+        # Poll 1: 4 GPUs in use -> 0 free. Poll 2: squeue denied. Poll 3: free.
+        import subprocess
+        from types import SimpleNamespace
+
+        calls = {"squeue": 0}
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "sinfo":
+                return SimpleNamespace(stdout="n1 gpu:4 idle\n", returncode=0)
+            calls["squeue"] += 1
+            if calls["squeue"] == 2:
+                raise subprocess.CalledProcessError(1, cmd, stderr="denied")
+            out = "1 RUNNING gres:gpu:4\n" if calls["squeue"] == 1 else ""
+            return SimpleNamespace(stdout=out, returncode=0)
+
+        with patch(
+            "srunx.observability.monitoring.resource_monitor.subprocess.run", run
+        ):
+            result = self._call(
+                rt,
+                cluster="local",
+                min_gpus=1,
+                timeout_seconds=30,
+                interval_seconds=1,
+            )
+        assert result["success"] is True
+        assert result["available"] is True and result["gpus_available"] == 4
+        # The denied poll was not read as "nothing in use" (that would end at 2).
+        assert calls["squeue"] == 3
+
     @pytest.mark.parametrize(
         "kw",
         [
