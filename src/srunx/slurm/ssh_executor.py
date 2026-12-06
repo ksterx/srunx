@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from srunx.callbacks import Callback
     from srunx.domain import RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
+    from srunx.runtime.workflow.control import RunControl
 
 logger = get_logger(__name__)
 
@@ -52,19 +53,32 @@ class SSHWorkflowJobExecutor:
         workflow_name: str | None = None,
         workflow_run_id: int | None = None,
         submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
     ) -> RunnableJobType:
         """Delegate to :meth:`SlurmSSHClient.run`.
 
         ``submission_context`` is forwarded so mount-aware path
         translation happens inside the client just before render (see
-        :meth:`SlurmSSHClient.run`).
+        :meth:`SlurmSSHClient.run`); so is ``control`` (cooperative cancel).
         """
+        if control is None:
+            return self._client.run(
+                job,
+                workflow_name=workflow_name,
+                workflow_run_id=workflow_run_id,
+                submission_context=submission_context,
+            )
         return self._client.run(
             job,
             workflow_name=workflow_name,
             workflow_run_id=workflow_run_id,
             submission_context=submission_context,
+            control=control,
         )
+
+    def cancel(self, job_id: str) -> None:
+        """Delegate to :meth:`SlurmSSHClient.cancel` (``scancel``)."""
+        self._client.cancel(job_id)
 
     def get_job_output_detailed(
         self,

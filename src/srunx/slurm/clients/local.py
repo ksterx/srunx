@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 import re
@@ -35,6 +36,7 @@ from srunx.utils import get_job_status, job_status_msg
 
 if TYPE_CHECKING:
     from srunx.runtime.rendering import SubmissionRenderContext
+    from srunx.runtime.workflow.control import RunControl
     from srunx.slurm.protocols import JobSnapshot, LogChunk
 
 logger = get_logger(__name__)
@@ -704,6 +706,7 @@ class LocalClient:
         job_obj_or_id: JobType | int | str,
         poll_interval: int = 5,
         sink: JobLifecycleSink | None = None,
+        control: RunControl | None = None,
     ) -> JobType:
         """Wait for a job to complete.
 
@@ -712,6 +715,9 @@ class LocalClient:
             poll_interval: Polling interval in seconds.
             sink: Optional per-call sink for a one-off listener in
                 addition to the instance sink.
+            control: Optional run control; a cancel wakes the poll sleep at
+                once and raises
+                :class:`~srunx.runtime.workflow.control.WorkflowCancelled`.
 
         Returns:
             Completed job object.
@@ -749,7 +755,14 @@ class LocalClient:
                 case JobStatus.CANCELLED | JobStatus.TIMEOUT:
                     self._emit_terminal(job, sink)
                     raise RuntimeError(self._build_error_msg(job))
-            time.sleep(poll_interval)
+            if control is None:
+                time.sleep(poll_interval)
+            elif control.wait(poll_interval):
+                from srunx.runtime.workflow.control import WorkflowCancelled
+
+                raise WorkflowCancelled(
+                    f"stopped monitoring job {job.job_id}: the run was cancelled"
+                )
 
     def _emit_terminal(self, job: BaseJob, extra_sink: JobLifecycleSink | None) -> None:
         """Fire on_terminal on the instance sink (+ optional per-call sink)."""
@@ -782,6 +795,7 @@ class LocalClient:
         workflow_run_id: int | None = None,
         *,
         submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
     ) -> RunnableJobType:
         """Submit a job and wait for completion.
 
@@ -791,19 +805,34 @@ class LocalClient:
         does not need mount-path translation, so the job is rendered
         verbatim from its own ``work_dir`` / ``log_dir`` fields. SSH-backed
         executors consume the context to rewrite local paths before render.
+
+        With a ``control`` the submission (``sbatch`` + DB record +
+        ``control.record_submitted``) runs under ``control.submission()``
+        and monitoring stops with ``WorkflowCancelled`` on a cancel.
         """
         del submission_context  # unused — local path has no mount translation
-        submitted_job = self.submit(
-            job,
-            template_path=template_path,
-            sink=sink,
-            verbose=verbose,
-            workflow_name=workflow_name,
-            workflow_run_id=workflow_run_id,
+        submission_scope = (
+            control.submission() if control is not None else contextlib.nullcontext()
         )
-        monitored_job = self.monitor(
-            submitted_job, poll_interval=poll_interval, sink=sink
-        )
+        with submission_scope:
+            submitted_job = self.submit(
+                job,
+                template_path=template_path,
+                sink=sink,
+                verbose=verbose,
+                workflow_name=workflow_name,
+                workflow_run_id=workflow_run_id,
+            )
+            if control is not None and submitted_job.job_id is not None:
+                control.record_submitted(str(submitted_job.job_id))
+        if control is None:
+            monitored_job = self.monitor(
+                submitted_job, poll_interval=poll_interval, sink=sink
+            )
+        else:
+            monitored_job = self.monitor(
+                submitted_job, poll_interval=poll_interval, sink=sink, control=control
+            )
 
         # Ensure the return type matches the expected type
         if isinstance(monitored_job, Job | ShellJob):

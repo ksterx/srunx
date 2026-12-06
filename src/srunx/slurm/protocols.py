@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 if TYPE_CHECKING:
     from srunx.domain import BaseJob, RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
+    from srunx.runtime.workflow.control import RunControl
 
 
 class JobSnapshot(BaseModel):
@@ -281,6 +282,7 @@ class WorkflowJobExecutor(Protocol):
         workflow_name: str | None = None,
         workflow_run_id: int | None = None,
         submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
     ) -> RunnableJobType:
         """Submit *job* to SLURM and block until it reaches a terminal status.
 
@@ -290,6 +292,13 @@ class WorkflowJobExecutor(Protocol):
         script. Local executors (e.g. :class:`srunx.slurm.local.LocalClient`)
         accept the kwarg for protocol conformance but ignore it — local
         submission does not perform mount translation.
+
+        ``control`` (optional) makes the run cancellable: ``sbatch``, the DB
+        record and ``control.record_submitted`` happen inside
+        ``control.submission()``, and monitoring raises
+        :class:`~srunx.runtime.workflow.control.WorkflowCancelled` within one
+        poll interval of a cancel. Callers pass it only when they have one,
+        so executors without the parameter keep working.
         """
         ...
 

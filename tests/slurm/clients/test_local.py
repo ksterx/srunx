@@ -508,3 +508,101 @@ class TestLocalStatusArrayParent:
         job = self._status(self._run(sacct_job="123|train|COMPLETED\n"))
         assert job.name == "train"
         assert job._status.value == "COMPLETED"
+
+
+class TestRunControlInExecutor:
+    """``LocalClient.run(..., control=...)`` submits under the control."""
+
+    @staticmethod
+    def _control():
+        from srunx.runtime.workflow.control import RunControl
+
+        return RunControl(kind="workflow", run_id=999_999, db_poll_seconds=3600)
+
+    @staticmethod
+    def _job() -> Job:
+        return Job(name="j", command=["echo", "hi"], log_dir="", work_dir="")
+
+    def test_submitted_id_recorded_under_the_control(self, client) -> None:
+        import threading
+
+        from srunx.domain import JobStatus
+
+        control = self._control()
+        held: list[bool] = []
+
+        def fake_run(*_a, **_k):
+            result: list[bool] = []
+            t = threading.Thread(
+                target=lambda: result.append(
+                    control._submission_lock.acquire(blocking=False)  # noqa: SLF001
+                )
+            )
+            t.start()
+            t.join()
+            if result[0]:
+                control._submission_lock.release()  # noqa: SLF001
+            held.append(not result[0])
+            return _fake_run_result("321")
+
+        def refresh(self, retries: int = 3):
+            self.status = JobStatus.COMPLETED
+            return self
+
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake_run),
+            patch("srunx.domain.jobs.BaseJob.refresh", refresh),
+        ):
+            job = client.run(self._job(), control=control)
+
+        assert job.job_id == "321"
+        assert held == [True]
+        assert control.submitted_ids == ("321",)
+
+    def test_cancelled_before_submit_submits_nothing(self, client) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        control = self._control()
+        control.request_cancel()
+        with patch("srunx.slurm.clients.local.subprocess.run") as run:
+            with pytest.raises(WorkflowCancelled):
+                client.run(self._job(), control=control)
+        run.assert_not_called()
+
+    def test_monitor_stops_within_one_poll_of_a_cancel(self, client) -> None:
+        import threading
+
+        from srunx.domain import JobStatus
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        control = self._control()
+        polled = threading.Event()
+
+        def refresh(self, retries: int = 3):
+            self.status = JobStatus.RUNNING
+            polled.set()
+            return self
+
+        outcome: list[BaseException | None] = []
+
+        def worker() -> None:
+            try:
+                client.run(self._job(), control=control, poll_interval=60)
+                outcome.append(None)
+            except BaseException as exc:  # noqa: BLE001
+                outcome.append(exc)
+
+        with (
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_fake_run_result("7"),
+            ),
+            patch("srunx.domain.jobs.BaseJob.refresh", refresh),
+        ):
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            assert polled.wait(5)
+            control.request_cancel()
+            t.join(5)
+        assert not t.is_alive()
+        assert len(outcome) == 1 and isinstance(outcome[0], WorkflowCancelled)
