@@ -59,6 +59,13 @@ class TestValidateJobId:
     def test_valid_array_job_id(self):
         assert validate_job_id("12345_1") == "12345_1"
 
+    def test_valid_array_range_id(self):
+        assert validate_job_id("12345_[1-5]") == "12345_[1-5]"
+
+    def test_invalid_heterogeneous_id(self):
+        with pytest.raises(ValueError, match="Invalid job ID"):
+            validate_job_id("123+0")
+
     def test_invalid_alpha(self):
         with pytest.raises(ValueError, match="Invalid job ID"):
             validate_job_id("abc")

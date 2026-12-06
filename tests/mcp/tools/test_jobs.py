@@ -11,6 +11,8 @@ module's lookup site with a contextmanager that yields a controllable ``rt``
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from srunx.mcp.tools.jobs import (
     cancel_job,
     get_job_logs,
@@ -198,7 +200,7 @@ class TestGetJobStatus:
         rt.job_ops.status.side_effect = ValueError("test")
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
             result = get_job_status(job_id="12345")
-        rt.job_ops.status.assert_called_once_with(12345)
+        rt.job_ops.status.assert_called_once_with("12345")
         assert result["success"] is False
 
     def test_ssh_success(self):
@@ -225,7 +227,7 @@ class TestGetJobStatus:
             result = get_job_status(job_id="12345", cluster="prod")
         assert result["success"] is True
         assert result["status"] == "COMPLETED"
-        rt.job_ops.status.assert_called_once_with(12345)
+        rt.job_ops.status.assert_called_once_with("12345")
 
     def test_injection_attempt(self):
         result = get_job_status(job_id="123; rm -rf /")
@@ -247,7 +249,7 @@ class TestCancelJob:
             result = cancel_job(job_id="12345")
         assert result["success"] is True
         assert result["message"] == "Job cancelled"
-        rt.job_ops.cancel.assert_called_once_with(12345)
+        rt.job_ops.cancel.assert_called_once_with("12345")
 
     def test_ssh_cancel(self):
         rt = _make_rt("ssh")
@@ -255,7 +257,7 @@ class TestCancelJob:
             result = cancel_job(job_id="12345", cluster="prod")
         assert result["success"] is True
         assert result["message"] == "Job cancelled"
-        rt.job_ops.cancel.assert_called_once_with(12345)
+        rt.job_ops.cancel.assert_called_once_with("12345")
 
     def test_cancel_fails(self):
         rt = _make_rt("ssh")
@@ -315,23 +317,65 @@ class TestGetJobLogs:
         assert result["log_files"] == []
 
 
-class TestArrayJobIdGuard:
-    """Array task IDs (e.g. '12345_7') must be rejected for status/cancel —
-    int('12345_7') == 123457 would silently target a different job."""
+class TestArrayJobIds:
+    """Array task IDs (e.g. '12345_7') are passed through verbatim as strings
+    (REQ-F4): the ops receive ``"12345_7"``, never a mangled ``123457``."""
 
-    def test_status_rejects_array_id_without_calling_ops(self):
+    @staticmethod
+    def _job() -> MagicMock:
+        job = MagicMock()
+        job.name = "j"
+        job.job_id = "12345_7"
+        job._status.value = "RUNNING"
+        del job.script_path
+        del job.command
+        for attr in (
+            "partition",
+            "user",
+            "elapsed_time",
+            "nodes",
+            "nodelist",
+            "cpus",
+            "gpus",
+        ):
+            setattr(job, attr, None)
+        return job
+
+    def test_status_passes_array_id_as_string(self):
         rt = _make_rt("ssh")
+        rt.job_ops.status.return_value = self._job()
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
             result = get_job_status(job_id="12345_7", cluster="prod")
-        assert result["success"] is False
-        assert "array task id" in result["error"].lower()
-        rt.job_ops.status.assert_not_called()
+        assert result["success"] is True
+        rt.job_ops.status.assert_called_once_with("12345_7")
 
-    def test_cancel_rejects_array_id_without_calling_ops(self):
+    def test_cancel_passes_array_id_as_string(self):
         rt = _make_rt("ssh")
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
             result = cancel_job(job_id="12345_7", cluster="prod")
-        assert result["success"] is False
+        assert result["success"] is True
+        assert result["job_id"] == "12345_7"
+        rt.job_ops.cancel.assert_called_once_with("12345_7")
+
+    def test_logs_pass_array_id(self):
+        rt = _make_rt("local")
+        rt.job_ops.get_job_output_detailed.return_value = {
+            "output": "",
+            "error": "",
+            "found_files": [],
+        }
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = get_job_logs(job_id="12345_7")
+        assert result["success"] is True
+        assert rt.job_ops.get_job_output_detailed.call_args.args[0] == "12345_7"
+
+    @pytest.mark.parametrize("bad", ["123+0", "12a", "1__2"])
+    def test_malformed_and_hetjob_ids_rejected_without_calling_ops(self, bad):
+        rt = _make_rt("ssh")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            assert get_job_status(job_id=bad, cluster="prod")["success"] is False
+            assert cancel_job(job_id=bad, cluster="prod")["success"] is False
+        rt.job_ops.status.assert_not_called()
         rt.job_ops.cancel.assert_not_called()
 
     def test_status_accepts_plain_numeric_id(self):
@@ -356,7 +400,7 @@ class TestArrayJobIdGuard:
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
             result = get_job_status(job_id="100")
         assert result["success"] is True
-        rt.job_ops.status.assert_called_once_with(100)
+        rt.job_ops.status.assert_called_once_with("100")
 
 
 class TestExplicitCluster:

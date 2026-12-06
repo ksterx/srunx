@@ -18,7 +18,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_SAFE_JOB_ID = re.compile(r"^\d+(_\d+)?$")
+from srunx.domain.job_ids import normalize_job_id
+
 _SAFE_PARTITION = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
 
@@ -37,10 +38,14 @@ def err(message: str) -> dict[str, Any]:
 
 
 def validate_job_id(job_id: str) -> str:
-    """Validate that ``job_id`` is a numeric SLURM job ID (e.g. '12345' or '12345_1')."""
-    if not _SAFE_JOB_ID.match(job_id):
-        raise ValueError(f"Invalid job ID: {job_id!r}. Must be numeric (e.g. '12345').")
-    return job_id
+    """Validate a SLURM job ID: ``12345``, array task ``12345_1`` or range ``12345_[1-5]``."""
+    try:
+        return normalize_job_id(job_id)
+    except ValueError:
+        raise ValueError(
+            f"Invalid job ID: {job_id!r}. Must be numeric, optionally with an "
+            "array suffix (e.g. '12345', '12345_1')."
+        ) from None
 
 
 def validate_partition(partition: str) -> str:
