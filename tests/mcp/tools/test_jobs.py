@@ -20,6 +20,7 @@ from srunx.mcp.tools.jobs import (
     list_jobs,
     submit_job,
 )
+from srunx.runtime.rendering import SubmissionRenderContext
 
 
 def _fake_transport(rt):
@@ -44,88 +45,300 @@ def _make_rt(transport_type="local"):
     return rt
 
 
-class TestSubmitJob:
-    """Test submit_job tool."""
+class FakeSlurm:
+    """Stand-in for ``srunx.slurm.local.Slurm`` capturing what ``submit_sbatch`` hands over."""
 
-    def test_submit_local_success(self):
-        rt = _make_rt("local")
-        result_job = MagicMock()
-        result_job.job_id = "12345"
-        result_job.name = "test_job"
-        result_job._status.value = "PENDING"
-        del result_job.script_path
-        result_job.command = "python train.py"
-        for attr in (
-            "partition",
-            "user",
-            "elapsed_time",
-            "nodes",
-            "nodelist",
-            "cpus",
-            "gpus",
-        ):
-            setattr(result_job, attr, None)
-        rt.job_ops.submit.return_value = result_job
+    instances: list["FakeSlurm"] = []
 
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = submit_job(command="python train.py", name="test_job")
+    def __init__(self, callbacks=None):
+        self.calls: list[tuple] = []
+        FakeSlurm.instances.append(self)
 
+    def submit(self, job, **kw):
+        self.calls.append((job, kw))
+        job.job_id = "5"
+        return job
+
+
+@pytest.fixture
+def fake_slurm(monkeypatch):
+    FakeSlurm.instances = []
+    monkeypatch.setattr("srunx.slurm.local.Slurm", FakeSlurm)
+    return FakeSlurm
+
+
+def _scoped_transport(rt):
+    """Like ``_fake_transport`` but honours ``project`` the way ``mcp_transport`` does."""
+    from srunx.common.config import project_scope
+
+    @contextmanager
+    def _cm(cluster, *, project=None, **kwargs):
+        with project_scope(project):
+            yield rt
+
+    return _cm
+
+
+def _local_rt():
+    rt = _make_rt("local")
+    rt.scheduler_key = "local"
+    rt.profile_name = None
+    return rt
+
+
+def _submitted(fake_slurm):
+    (inst,) = fake_slurm.instances
+    ((job, kw),) = inst.calls
+    return job, kw
+
+
+def _call(rt, **kwargs):
+    kwargs.setdefault("cluster", "local")
+    with patch("srunx.mcp.tools.jobs.mcp_transport", _scoped_transport(rt)):
+        return submit_job(**kwargs)
+
+
+def _project(tmp_path, body=""):
+    root = tmp_path / "proj"
+    (root / ".srunx").mkdir(parents=True)
+    (root / ".srunx" / "config.toml").write_text('name = "p"\n' + body)
+    return root
+
+
+class TestSubmitJobParity:
+    """``submit_job`` hands the scheduler what ``srunx sbatch`` would."""
+
+    def test_name_defaults_to_none(self):
+        import inspect
+
+        assert inspect.signature(submit_job).parameters["name"].default is None
+
+    def test_wrap_runs_under_bash(self, fake_slurm):
+        result = _call(_local_rt(), command="a && b")
+        job, _ = _submitted(fake_slurm)
         assert result["success"] is True
-        assert result["job_id"] == "12345"
-        assert result["name"] == "test_job"
+        assert job.command == ["bash", "-c", "a && b"]
+        assert result["job_id"] == "5"
+        assert result["name"] == "job"
         assert result["status"] == "PENDING"
-        # submit_job forwards the resolved submission context.
-        rt.job_ops.submit.assert_called_once()
-        assert (
-            rt.job_ops.submit.call_args.kwargs["submission_context"]
-            is rt.submission_context
-        )
 
-    def test_submit_ssh_requires_work_dir(self):
-        rt = _make_rt("ssh")
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = submit_job(command="python train.py", cluster="prod")
+    def test_name_is_used(self, fake_slurm):
+        result = _call(_local_rt(), command="x", name="train")
+        job, _ = _submitted(fake_slurm)
+        assert job.name == "train"
+        assert result["name"] == "train"
+
+    def test_env_vars_merge_over_config_and_code_dir(self, fake_slurm, tmp_path):
+        from tests.conftest import append_user_config
+
+        append_user_config('[defaults.environment.env_vars]\nA = "1"\nB = "cfg"\n')
+        root = _project(tmp_path)
+        _call(
+            _local_rt(),
+            command="x",
+            env_vars={"B": "2", "C": "3"},
+            project=str(root),
+        )
+        job, _ = _submitted(fake_slurm)
+        assert job.environment.env_vars == {
+            "A": "1",
+            "B": "2",
+            "C": "3",
+            "SRUNX_CODE_DIR": str(root.resolve()),
+        }
+
+    def test_env_values_never_returned(self, fake_slurm):
+        result = _call(_local_rt(), command="x", env_vars={"TOKEN": "sekret-value"})
+        assert result["success"] is True
+        assert "sekret-value" not in repr(result)
+
+    def test_invalid_env_var_name_is_usage_error(self, fake_slurm):
+        result = _call(_local_rt(), command="x", env_vars={"A=B": "1"})
+        assert result["error_code"] == "usage_error"
+        assert fake_slurm.instances == []
+
+    def test_defaults_sbatch_forwarded(self, fake_slurm):
+        from tests.conftest import append_user_config
+
+        append_user_config('[defaults.sbatch]\nexclude = "n1"\n')
+        _call(_local_rt(), command="x")
+        _, kw = _submitted(fake_slurm)
+        assert kw["extra_sbatch_args"] == ["--exclude=n1"]
+
+    def test_caller_sbatch_args_suppress_configured_option(self, fake_slurm):
+        from tests.conftest import append_user_config
+
+        append_user_config('[defaults.sbatch]\nexclude = "n1"\n')
+        _call(_local_rt(), command="x", sbatch_args=["--exclude=n2"])
+        _, kw = _submitted(fake_slurm)
+        assert kw["extra_sbatch_args"] == ["--exclude=n2"]
+
+    def test_configured_resources_apply_and_unset_drops_them(self, fake_slurm):
+        from tests.conftest import append_user_config
+
+        append_user_config('[defaults.resources]\npartition = "gpu"\n')
+        _call(_local_rt(), command="x")
+        job, _ = _submitted(fake_slurm)
+        assert job.resources.partition == "gpu"
+
+        fake_slurm.instances = []
+        _call(_local_rt(), command="x", unset=["partition"])
+        job, _ = _submitted(fake_slurm)
+        assert job.resources.partition is None
+
+    def test_gres_is_forwarded_first(self, fake_slurm):
+        _call(_local_rt(), command="x", gres="gpu:2", sbatch_args=["--qos=q"])
+        job, kw = _submitted(fake_slurm)
+        assert kw["extra_sbatch_args"] == ["--gres=gpu:2", "--qos=q"]
+        assert job.resources.gpus_per_node == 0
+
+    def test_resource_arguments(self, fake_slurm):
+        _call(
+            _local_rt(),
+            command="x",
+            nodes=2,
+            gpus_per_node=1,
+            ntasks_per_node=4,
+            cpus_per_task=3,
+            memory_per_node="8GB",
+            time_limit="1:00:00",
+            partition="p",
+            nodelist="n1",
+            conda="env",
+            log_dir="/logs",
+        )
+        job, _ = _submitted(fake_slurm)
+        r = job.resources
+        assert (r.nodes, r.gpus_per_node, r.ntasks_per_node, r.cpus_per_task) == (
+            2,
+            1,
+            4,
+            3,
+        )
+        assert (r.memory_per_node, r.time_limit, r.partition, r.nodelist) == (
+            "8GB",
+            "1:00:00",
+            "p",
+            "n1",
+        )
+        assert job.environment.conda == "env"
+        assert job.log_dir == "/logs"
+
+    def test_container_options(self, fake_slurm):
+        _call(
+            _local_rt(),
+            command="x",
+            container="/img.sif",
+            container_runtime="apptainer",
+        )
+        job, _ = _submitted(fake_slurm)
+        assert job.environment.container.image == "/img.sif"
+        assert job.environment.container.runtime == "apptainer"
+
+    def test_no_container_suppresses_configured_container(self, fake_slurm):
+        from tests.conftest import append_user_config
+
+        append_user_config('[defaults.environment.container]\nimage = "/cfg.sif"\n')
+        _call(_local_rt(), command="x")
+        job, _ = _submitted(fake_slurm)
+        assert job.environment.container.image == "/cfg.sif"
+
+        fake_slurm.instances = []
+        _call(_local_rt(), command="x", no_container=True)
+        job, _ = _submitted(fake_slurm)
+        assert job.environment.container is None
+
+    def test_template_is_handed_to_the_client(self, fake_slurm):
+        _call(_local_rt(), command="x", template="base")
+        _, kw = _submitted(fake_slurm)
+        assert kw["template_path"] == "base"
+
+    @pytest.mark.parametrize(
+        "tokens", [["--parsable"], ["--wrap=x"], ["-M", "x"], ["--clusters=x"]]
+    )
+    def test_rejected_sbatch_args_submit_nothing(self, fake_slurm, tokens):
+        result = _call(_local_rt(), command="x", sbatch_args=tokens)
         assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+        assert fake_slurm.instances == []
+
+    def test_cluster_is_never_implicit(self, monkeypatch):
+        monkeypatch.setenv("SRUNX_CLUSTER", "local")
+        result = submit_job(command="x")
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+
+    def test_ssh_uses_configured_work_dir(self, add_clusters, monkeypatch):
+        from tests.conftest import append_user_config
+
+        add_clusters("gold")
+        append_user_config('[defaults]\nwork_dir = "/cfg/work"\n')
+        rt = _ssh_rt()
+        result = _call(rt, command="x", cluster="gold")
+        assert result["success"] is True, result
+        job = rt.job_ops.submit.call_args.args[0]
+        assert job.work_dir == "/cfg/work"
+
+    def test_ssh_explicit_work_dir_wins(self, add_clusters):
+        from tests.conftest import append_user_config
+
+        add_clusters("gold")
+        append_user_config('[defaults]\nwork_dir = "/cfg/work"\n')
+        rt = _ssh_rt()
+        _call(rt, command="x", cluster="gold", work_dir="/mine")
+        assert rt.job_ops.submit.call_args.args[0].work_dir == "/mine"
+
+    def test_ssh_without_any_work_dir_is_an_error(self, add_clusters):
+        add_clusters("gold")
+        rt = _ssh_rt()
+        result = _call(rt, command="x", cluster="gold")
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
         assert "work_dir is required" in result["error"]
         rt.job_ops.submit.assert_not_called()
 
-    def test_submit_ssh_success(self):
-        rt = _make_rt("ssh")
-        result_job = MagicMock()
-        result_job.job_id = "99999"
-        result_job.name = "ssh_job"
-        result_job._status.value = "PENDING"
-        del result_job.script_path
-        result_job.command = "python train.py"
-        for attr in (
-            "partition",
-            "user",
-            "elapsed_time",
-            "nodes",
-            "nodelist",
-            "cpus",
-            "gpus",
-        ):
-            setattr(result_job, attr, None)
-        rt.job_ops.submit.return_value = result_job
+    def test_ssh_mount_default_work_dir_satisfies_the_requirement(self, add_clusters):
+        add_clusters("gold")
+        rt = _ssh_rt()
+        rt.submission_context = SubmissionRenderContext(default_work_dir="/mount/root")
+        result = _call(rt, command="x", cluster="gold")
+        assert result["success"] is True, result
 
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = submit_job(
-                command="python train.py",
-                name="ssh_job",
-                cluster="prod",
-                work_dir="/remote/workdir",
-            )
-        assert result["success"] is True
-        assert result["job_id"] == "99999"
+    def test_submission_failure_is_reported(self, monkeypatch):
+        class Boom(FakeSlurm):
+            def submit(self, job, **kw):
+                raise RuntimeError("slurm not available")
 
-    def test_submit_catches_exception(self):
-        rt = _make_rt("local")
-        rt.job_ops.submit.side_effect = RuntimeError("slurm not available")
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = submit_job(command="echo hi")
+        monkeypatch.setattr("srunx.slurm.local.Slurm", Boom)
+        result = _call(_local_rt(), command="echo hi")
         assert result["success"] is False
         assert "slurm not available" in result["error"]
+        assert result["error_code"] == "internal_error"
+
+
+def _ssh_rt():
+
+    rt = _make_rt("ssh")
+    rt.scheduler_key = "ssh:gold"
+    rt.profile_name = "gold"
+    rt.submission_context = SubmissionRenderContext()
+
+    def _submit(job, **kw):
+        job.job_id = "77"
+        return job
+
+    rt.job_ops.submit.side_effect = _submit
+    return rt
+
+
+@pytest.fixture(autouse=True)
+def _ssh_profile(monkeypatch, tmp_path):
+    from srunx.ssh.core.config import ConfigManager, ServerProfile
+
+    key = tmp_path / "id_rsa"
+    key.write_text("dummy")
+    profile = ServerProfile(hostname="h", username="u", key_filename=str(key))
+    monkeypatch.setattr(ConfigManager, "get_profile", lambda self, name: profile)
 
 
 class TestListJobs:
@@ -437,7 +650,7 @@ class TestSubmitDefaultsFromConfig:
         clear_settings_cache()
         captured = {}
 
-        def fake_submit(job, submission_context=None):
+        def fake_submit(job, **kwargs):
             captured["job"] = job
             job.job_id = 1
             return job

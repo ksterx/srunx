@@ -13,22 +13,30 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
+from srunx.common.config import apply_unset, load_settings
+from srunx.domain import Job
 from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import (
     err,
+    error_from_exception,
     job_to_dict,
     ok,
     validate_job_id,
 )
 from srunx.mcp.transport import mcp_transport
+from srunx.runtime.sbatch.errors import SbatchUsageError
+from srunx.runtime.sbatch.plan import plan_sbatch
+from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
+from srunx.runtime.sbatch.submit import submit_sbatch
 
 
 @blocking_tool()
 def submit_job(
-    command: str,
-    name: str = "job",
+    command: str | None = None,
+    name: str | None = None,
     nodes: int | None = None,
     gpus_per_node: int | None = None,
+    gres: str | None = None,
     ntasks_per_node: int | None = None,
     cpus_per_task: int | None = None,
     memory_per_node: str | None = None,
@@ -37,23 +45,31 @@ def submit_job(
     nodelist: str | None = None,
     conda: str | None = None,
     venv: str | None = None,
+    container: str | None = None,
+    container_runtime: str | None = None,
+    no_container: bool = False,
     env_vars: dict[str, str] | None = None,
+    template: str | None = None,
+    unset: list[str] | None = None,
+    sbatch_args: list[str] | None = None,
     log_dir: str | None = None,
     work_dir: str | None = None,
     cluster: str | None = None,
     project: str | None = None,
 ) -> dict[str, Any]:
-    """Submit a SLURM job.
+    """Submit a SLURM job, exactly as ``srunx sbatch`` would.
 
-    Omitted resource / environment arguments come from the cluster's
-    configured defaults (user config, and the project's when ``project`` is
-    given), not from fixed values.
+    Runs through the same service as the CLI. Omitted arguments come from the
+    cluster's configured defaults (user config, and the project's when
+    ``project`` is given); only arguments you pass are forwarded to
+    ``sbatch``. Environment variable values are never echoed back.
 
     Args:
-        command: Shell command to execute (e.g. "python train.py --epochs 100")
-        name: Job name for identification in SLURM queue
+        command: Shell command, run as ``bash -c <command>`` on the compute node.
+        name: Job name (default: ``job``).
         nodes: Number of compute nodes to allocate
         gpus_per_node: Number of GPUs per node (0 for CPU-only)
+        gres: Generic resource passed through verbatim (e.g. "gpu:4")
         ntasks_per_node: Number of tasks per node
         cpus_per_task: Number of CPUs per task
         memory_per_node: Memory per node (e.g. "32GB", "64G")
@@ -62,63 +78,102 @@ def submit_job(
         nodelist: Specific nodes to use (e.g. "node001,node002")
         conda: Conda environment name to activate before running
         venv: Path to Python virtual environment to activate
-        env_vars: Additional environment variables as key-value pairs
+        container: Container image or ``key=value,...`` spec
+        container_runtime: ``pyxis`` or ``apptainer``
+        no_container: Ignore a configured default container
+        env_vars: Environment variables, merged over the configured ones
+        template: Template name or path to render the job script with
+        unset: Config defaults to drop for this submission (e.g. ["partition"])
+        sbatch_args: Extra raw ``sbatch`` tokens (e.g. ["--array=1-4",
+            "--exclude=n1"]); they win over configured defaults.
+            ``--parsable``, ``--wrap``, ``--clusters``/``-M`` etc. are rejected.
         log_dir: Directory for stdout/stderr log files
-        work_dir: Working directory for the job (defaults to cwd)
+        work_dir: Working directory for the job. Over SSH it falls back to the
+            configured ``work_dir``; with neither the call fails.
         cluster: Cluster name (required; see ``list_clusters``).
-        project: Project root whose ``.srunx/config.toml`` defaults apply.
+        project: Project root whose ``.srunx/config.toml`` applies.
     """
     try:
-        from srunx.domain import Job, JobEnvironment, JobResource
-
-        def given(**values: Any) -> dict[str, Any]:
-            return {k: v for k, v in values.items() if v is not None}
-
         with mcp_transport(cluster, project=project) as rt:
-            resource = JobResource.model_validate(
-                given(
-                    nodes=nodes,
-                    gpus_per_node=gpus_per_node,
-                    ntasks_per_node=ntasks_per_node,
-                    cpus_per_task=cpus_per_task,
-                    memory_per_node=memory_per_node,
-                    time_limit=time_limit,
-                    partition=partition,
-                    nodelist=nodelist,
-                )
+            request = SbatchRequest(
+                wrap=command,
+                name=name,
+                nodes=nodes,
+                gpus_per_node=gpus_per_node,
+                gres=gres,
+                ntasks_per_node=ntasks_per_node,
+                cpus_per_task=cpus_per_task,
+                memory_per_node=memory_per_node,
+                time_limit=time_limit,
+                partition=partition,
+                nodelist=nodelist,
+                log_dir=log_dir,
+                work_dir=work_dir,
+                conda=conda,
+                venv=venv,
+                container=container,
+                container_runtime=container_runtime,
+                no_container=no_container,
+                env_vars=_validated_env(env_vars),
+                template=template,
+                sbatch_args=tuple(sbatch_args or ()),
             )
-            environment = JobEnvironment.model_validate(
-                given(conda=conda, venv=venv, env_vars=env_vars)
-            )
-            if rt.transport_type == "ssh" and not work_dir:
-                return err(
-                    "work_dir is required for SSH job submission "
-                    "(local cwd does not exist on the remote cluster)"
-                )
-
-            job = Job.model_validate(
-                {
-                    "name": name,
-                    "command": command,
-                    "resources": resource,
-                    "environment": environment,
-                    **given(log_dir=log_dir),
-                    "work_dir": work_dir or str(Path.cwd()),
-                }
-            )
-
-            # One submit path for both transports. The SSH adapter renders
-            # the script, applies mount translation via submission_context,
-            # uploads, and runs sbatch; the local client runs sbatch
-            # directly. MCP no longer hand-rolls Jinja rendering.
-            result = rt.job_ops.submit(job, submission_context=rt.submission_context)
+            plan = _plan_request(request, rt, cluster=cluster, unset=unset)
+            result = submit_sbatch(plan, rt)
             return ok(
                 job_id=result.job_id,
                 name=result.name,
-                status=job_to_dict(result)["status"],
+                status=job_to_dict(result.job)["status"],
+                route=result.route,
+                sbatch_args=list(plan.extra_sbatch_args),
+                warnings=[*plan.warnings, *result.warnings],
             )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
+
+
+def _validated_env(env_vars: dict[str, str] | None) -> dict[str, str] | None:
+    if env_vars is None:
+        return None
+    for key in env_vars:
+        if not key or "=" in key:
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+    return dict(env_vars)
+
+
+def _plan_request(
+    request: SbatchRequest,
+    rt: Any,
+    *,
+    cluster: str | None,
+    unset: list[str] | None,
+) -> SbatchPlan:
+    """Plan *request* against the effective config of the explicit *cluster*."""
+    assert cluster is not None  # mcp_transport rejected a missing cluster
+    settings = load_settings(reload=True)
+    config = apply_unset(settings.effective(cluster), unset or [])
+    _, origin = settings.cluster_source(cluster)
+    plan = plan_sbatch(
+        request,
+        config=config,
+        cluster_name=cluster,
+        cluster_origin=origin,
+        cwd=Path(config.project_root) if config.project_root else Path.cwd(),
+    )
+    context = rt.submission_context
+    if (
+        rt.transport_type == "ssh"
+        and isinstance(plan.job, Job)
+        and not plan.job.work_dir
+        and not (context is not None and context.default_work_dir)
+    ):
+        raise SbatchUsageError(
+            "work_dir is required for SSH job submission (the local cwd does "
+            "not exist on the remote cluster): pass work_dir or configure "
+            "defaults.work_dir.",
+            param_hint="work_dir",
+        )
+    return plan
 
 
 @blocking_tool()
