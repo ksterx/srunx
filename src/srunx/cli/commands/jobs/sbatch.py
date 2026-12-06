@@ -3,7 +3,7 @@
 import os
 import shlex
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
@@ -19,13 +19,7 @@ from srunx.cli._helpers.sbatch_helpers import (
     _print_in_place_sync_preview,
     _submit_via_transport,
 )
-from srunx.cli._helpers.snapshot_submit import (
-    build_snapshot_plan,
-    print_snapshot_dry_run,
-    reject_clusters_in_script,
-    require_ssh_transport,
-    validate_snapshot_options,
-)
+from srunx.cli._helpers.snapshot_submit import print_snapshot_dry_run
 from srunx.cli._helpers.transport import resolve_cluster_name, resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.config import (
@@ -44,7 +38,7 @@ from srunx.domain import (
     ShellJob,
 )
 from srunx.observability.notifications.legacy_slack import SlackCallback
-from srunx.runtime.sbatch.errors import SbatchUsageError
+from srunx.runtime.sbatch.errors import SbatchError, SbatchUsageError
 from srunx.runtime.sbatch.options import (
     OWN_OPTION_SPECS,
     SBATCH_ARG_OPT,
@@ -62,6 +56,12 @@ from srunx.runtime.sbatch.resolve import (
     script_options,
     script_sbatch_tokens,
     translate_local_paths,
+)
+from srunx.runtime.sbatch.snapshot import (
+    build_snapshot_plan,
+    reject_clusters_in_script,
+    require_ssh_transport,
+    validate_snapshot_options,
 )
 
 logger = get_logger(__name__)
@@ -340,6 +340,20 @@ def sbatch(
             _sbatch_in_project(**locals())
     except ConfigError as exc:
         raise typer.BadParameter(str(exc), param_hint="--cluster / config") from exc
+    except SbatchError as exc:
+        _exit_with(exc)
+
+
+def _exit_with(exc: SbatchError) -> NoReturn:
+    """Report a service error the way the CLI always has.
+
+    Usage errors and the in-place sync / sbatch failures (exit 2) are Typer
+    parameter errors; other submit failures print ``Error: ...`` and exit 1.
+    """
+    if isinstance(exc, SbatchUsageError) or exc.exit_code == 2:
+        raise typer.BadParameter(str(exc), param_hint=exc.param_hint) from exc
+    typer.echo(f"Error: {exc}", err=True)
+    raise typer.Exit(code=exc.exit_code) from exc
 
 
 def _sbatch_in_project(

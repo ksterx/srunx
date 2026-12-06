@@ -19,8 +19,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from srunx.cli._helpers import snapshot_submit as ss
 from srunx.domain import JobEnvironment, ShellJob
+from srunx.runtime.sbatch import snapshot as ss
+from srunx.runtime.sbatch.request import SbatchEvent
 from srunx.snapshot import SnapshotService, plan_snapshot
 from srunx.ssh.core.config import ServerProfile
 from tests.integration._local_shell import REAL_RUN, LocalShell
@@ -67,7 +68,6 @@ def remote_root(tmp_path: Path) -> Iterator[Path]:
 
 def test_submit_via_snapshot_creates_readonly_tree_and_binds_lease(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     repo: Path,
     remote_root: Path,
 ) -> None:
@@ -107,6 +107,7 @@ def test_submit_via_snapshot_creates_readonly_tree_and_binds_lease(
         environment=JobEnvironment(env_vars={"SRUNX_CODE_DIR": "user"}),
     )
 
+    events: list[SbatchEvent] = []
     submitted = ss.submit_via_snapshot(
         rt=rt,
         job=job,
@@ -114,10 +115,13 @@ def test_submit_via_snapshot_creates_readonly_tree_and_binds_lease(
         profile_name="prof",
         extra_sbatch_args=["--output=/abs/%j.log"],
         inject_job_name=True,
+        on_event=events.append,
     )
 
     tree = next(remote_root.glob(f"*/trees/{plan.sha}"))
-    assert f"Snapshot {plan.sha[:12]} created: {tree}" in capsys.readouterr().err
+    assert [(e.kind, e.message) for e in events] == [
+        ("snapshot", f"Snapshot {plan.sha[:12]} created: {tree}")
+    ]
     assert (tree / "jobs" / "train.sbatch").read_text() == "#!/bin/bash\necho hi\n"
     assert not os.access(tree / "README", os.W_OK)  # read-only snapshot
     assert (tree.parent / f"{plan.sha}.complete").exists()

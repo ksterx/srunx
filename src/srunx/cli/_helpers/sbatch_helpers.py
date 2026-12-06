@@ -18,11 +18,18 @@ from srunx.callbacks import Callback
 from srunx.cli._helpers.click_compat import is_commandline
 from srunx.common.logging import get_logger
 from srunx.domain import ContainerResource
+from srunx.runtime.sbatch.request import SbatchEvent
 
 if TYPE_CHECKING:
     from srunx.snapshot import SnapshotPlan
 
 logger = get_logger(__name__)
+
+
+def _print_event(event: SbatchEvent) -> None:
+    """Show service progress: snapshot status on stderr (like ``echo -e``)."""
+    if event.kind == "snapshot":
+        typer.echo(event.message, err=True)
 
 
 def _submit_via_transport(
@@ -106,7 +113,7 @@ def _submit_via_transport(
         )
 
     if snapshot is not None:
-        from srunx.cli._helpers.snapshot_submit import submit_via_snapshot
+        from srunx.runtime.sbatch.snapshot import submit_via_snapshot
 
         assert profile_name is not None  # snapshot mode is SSH-only (checked upstream)
         return submit_via_snapshot(
@@ -116,6 +123,7 @@ def _submit_via_transport(
             profile_name=profile_name,
             extra_sbatch_args=extra_sbatch_args,
             inject_job_name=inject_job_name,
+            on_event=_print_event,
         )
 
     # --- SSH transport ---

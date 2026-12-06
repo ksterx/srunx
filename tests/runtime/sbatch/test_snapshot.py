@@ -1,4 +1,4 @@
-"""Tests for ``srunx.cli._helpers.snapshot_submit``."""
+"""Tests for ``srunx.runtime.sbatch.snapshot``."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-import typer
 
-from srunx.cli._helpers import snapshot_submit as ss
 from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
 from srunx.domain import JobEnvironment, ShellJob
+from srunx.runtime.sbatch import snapshot as ss
+from srunx.runtime.sbatch.errors import SbatchSubmitError, SbatchUsageError
 from srunx.snapshot import PreparedSnapshot, SnapshotPlan, SnapshotRemoteError
 from srunx.snapshot.errors import SnapshotValidationError
 
@@ -44,12 +44,12 @@ def _prepared(plan: SnapshotPlan) -> PreparedSnapshot:
 class FakeHandle:
     def __init__(self, prepared: PreparedSnapshot) -> None:
         self.prepared = prepared
-        self.bound: list[int] = []
+        self.bound: list[str] = []
 
     def metadata(self) -> dict[str, Any]:
         return {"snapshot": {"sha": self.prepared.plan.sha}}
 
-    def bind(self, job_id: int) -> None:
+    def bind(self, job_id: str) -> None:
         self.bound.append(job_id)
 
 
@@ -95,7 +95,7 @@ def _rt(side_effect: Any = None) -> MagicMock:
     rt = MagicMock()
 
     def _submit(remote_path: str, *, callbacks_job: Any, **_kw: Any) -> Any:
-        callbacks_job.job_id = 77
+        callbacks_job.job_id = "77"
         return callbacks_job
 
     rt.job_ops.submit_remote_sbatch.side_effect = side_effect or _submit
@@ -158,24 +158,24 @@ def test_validate_snapshot_rev_implies_snapshot() -> None:
 def test_validate_conflicts_name_the_option(
     override: dict[str, Any], flag: str
 ) -> None:
-    with pytest.raises(typer.BadParameter, match=flag):
+    with pytest.raises(SbatchUsageError, match=flag):
         ss.validate_snapshot_options(**{**_OK, **override})
 
 
 def test_validate_requires_script() -> None:
-    with pytest.raises(typer.BadParameter, match="script"):
+    with pytest.raises(SbatchUsageError, match="script"):
         ss.validate_snapshot_options(**{**_OK, "script": None})
 
 
 def test_validate_rev_implied_snapshot_still_rejects_conflicts() -> None:
-    with pytest.raises(typer.BadParameter, match="--wrap"):
+    with pytest.raises(SbatchUsageError, match="--wrap"):
         ss.validate_snapshot_options(
             **{**_OK, "snapshot": False, "snapshot_rev": "HEAD", "wrap": "x"}
         )
 
 
 def test_validate_empty_rev_rejected() -> None:
-    with pytest.raises(typer.BadParameter, match="snapshot-rev"):
+    with pytest.raises(SbatchUsageError, match="snapshot-rev"):
         ss.validate_snapshot_options(**{**_OK, "snapshot_rev": " "})
 
 
@@ -189,7 +189,7 @@ def test_build_snapshot_plan_validation_error_is_bad_parameter(
         raise SnapshotValidationError("not a git repository")
 
     monkeypatch.setattr(ss, "plan_snapshot", boom)
-    with pytest.raises(typer.BadParameter, match="not a git repository"):
+    with pytest.raises(SbatchUsageError, match="not a git repository"):
         ss.build_snapshot_plan(script=Path("j"), rev=None, cwd=tmp_path)
 
 
@@ -238,7 +238,7 @@ def test_submit_uses_snapshot_script_cwd_env_metadata_and_binds(
         "K": "v",
     }
     assert fake_service.last is not None and fake_service.last.handle is not None
-    assert fake_service.last.handle.bound == [77]
+    assert fake_service.last.handle.bound == ["77"]
     assert result is job
 
 
@@ -306,10 +306,10 @@ def test_submit_remote_errors_exit_1(
     def boom(*_a: Any, **_k: Any) -> None:
         raise exc
 
-    with pytest.raises(typer.Exit) as ei:
+    with pytest.raises(SbatchSubmitError) as ei:
         _submit(_rt(boom), _plan())
     assert ei.value.exit_code == 1
-    assert str(exc) in capsys.readouterr().err
+    assert str(ei.value) == str(exc)
 
 
 def test_submit_remote_error_from_service_exit_1(
@@ -323,7 +323,7 @@ def test_submit_remote_error_from_service_exit_1(
 
     FakeService.__init__ = init  # type: ignore[method-assign]
     try:
-        with pytest.raises(typer.Exit) as ei:
+        with pytest.raises(SbatchSubmitError) as ei:
             _submit(_rt(), _plan())
     finally:
         FakeService.__init__ = orig  # type: ignore[method-assign]
@@ -341,7 +341,7 @@ def test_submit_validation_error_is_bad_parameter(
 
     FakeService.__init__ = init  # type: ignore[method-assign]
     try:
-        with pytest.raises(typer.BadParameter, match="root inside mount"):
+        with pytest.raises(SbatchUsageError, match="root inside mount"):
             _submit(_rt(), _plan())
     finally:
         FakeService.__init__ = orig  # type: ignore[method-assign]
@@ -393,3 +393,56 @@ def test_output_warning_cli_overrides_directive() -> None:
     assert ss.output_warning(text, ["--output=/abs/o"]) is None
     text2 = "#SBATCH --output=/abs/o\necho\n"
     assert ss.output_warning(text2, ["--output=rel.out"]) is not None
+
+
+# -- on_event / snapshot_dry_run_data ---------------------------------------
+
+
+def test_submit_reports_the_snapshot_status_as_an_event(
+    fake_service: type[FakeService],
+) -> None:
+    events: list[Any] = []
+    ss.submit_via_snapshot(
+        rt=_rt(),
+        job=_job(),
+        plan=_plan(),
+        profile_name="p",
+        extra_sbatch_args=["--output=/abs/%j.log"],
+        inject_job_name=True,
+        on_event=events.append,
+    )
+    assert [(e.kind, e.message) for e in events] == [
+        ("snapshot", f"Snapshot {SHA[:12]} created: /r/repo-123456789abc/trees/{SHA}")
+    ]
+
+
+def test_dry_run_data_uses_the_profile_snapshot_root(
+    fake_service: type[FakeService], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = MagicMock(snapshot_root="/data/snaps")
+    cm = MagicMock()
+    cm.return_value.get_profile.return_value = profile
+    monkeypatch.setattr("srunx.ssh.core.config.ConfigManager", cm)
+    data = ss.snapshot_dry_run_data(
+        _plan(), profile_name="p", extra_sbatch_args=["--output=/abs/%j.log"]
+    )
+    assert data["commit"] == SHA
+    assert data["repo_id"] == "repo-123456789abc"
+    assert data["snapshot_root"] == "/data/snaps"
+    assert data["snapshot_path"] == f"/data/snaps/repo-123456789abc/trees/{SHA}"
+    assert data["script_in_commit"] == "scripts/job.sbatch"
+    assert data["job_cwd"] == "sub/dir"
+    # relative --chdir is missing and the output is absolute: no warning
+    assert data["warnings"] == []
+
+
+def test_dry_run_data_defaults_and_warns_about_writes_into_the_snapshot(
+    fake_service: type[FakeService], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cm = MagicMock()
+    cm.return_value.get_profile.return_value = MagicMock(snapshot_root=None)
+    monkeypatch.setattr("srunx.ssh.core.config.ConfigManager", cm)
+    data = ss.snapshot_dry_run_data(_plan(cwd_rel=None), profile_name="p")
+    assert data["snapshot_root"].endswith("(default)")
+    assert data["job_cwd"] == "<snapshot top>"
+    assert len(data["warnings"]) == 1

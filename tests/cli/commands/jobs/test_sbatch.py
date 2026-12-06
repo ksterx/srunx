@@ -405,7 +405,7 @@ def snapshot_env(monkeypatch, tmp_path):
     """Fake plan + service + profile so snapshot mode runs without git or SSH."""
     from contextlib import contextmanager as cm
 
-    from srunx.cli._helpers import snapshot_submit as ss
+    from srunx.runtime.sbatch import snapshot as ss
     from srunx.snapshot import PreparedSnapshot
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
@@ -665,7 +665,7 @@ def test_snapshot_rejects_clusters_directive_in_the_committed_script(
 
 
 def test_clusters_passthrough_is_still_accepted_without_snapshot(runner, tmp_path):
-    from srunx.cli._helpers.snapshot_submit import validate_snapshot_options
+    from srunx.runtime.sbatch.snapshot import validate_snapshot_options
 
     assert (
         validate_snapshot_options(
