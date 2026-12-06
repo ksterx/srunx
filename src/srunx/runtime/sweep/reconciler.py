@@ -26,6 +26,12 @@ from srunx.runtime.rendering import SubmissionRenderContext
 from srunx.runtime.sweep import CellSpec, SweepSpec
 from srunx.runtime.sweep.aggregator import evaluate_and_fire_sweep_status_event
 from srunx.runtime.sweep.orchestrator import SweepOrchestrator
+from srunx.runtime.workflow.run_lock import (
+    RunCreationLockTimeout,
+    RunLock,
+    run_creation_lock,
+    try_acquire_run_lock,
+)
 from srunx.slurm.protocols import WorkflowJobExecutorFactory
 
 logger = get_logger(__name__)
@@ -116,23 +122,18 @@ class SweepReconciler:
         behaviour and is the expected value for the synchronous entry
         point.
         """
-        sweeps = cls._load_incomplete_sweeps()
-
-        for sweep in sweeps:
-            if sweep.id is None:
-                continue
-            if sweep.status == "draining":
-                # Cancel/drain already in flight. Let running cells finish
-                # and let the aggregator finalize; never re-spawn.
-                logger.info(
-                    f"reconciler: sweep {sweep.id} is draining, skipping resume"
-                )
-                continue
-
-            cls._reconcile_one(
-                sweep,
-                executor_factory_provider=executor_factory_provider,
-            )
+        claimed = cls._claim_incomplete_sweeps()
+        try:
+            for sweep, lock in claimed:
+                try:
+                    cls._reconcile_one(
+                        sweep,
+                        executor_factory_provider=executor_factory_provider,
+                    )
+                finally:
+                    lock.release()
+        finally:
+            _release_all(claimed)  # an interrupted pass frees the rest too
 
     @classmethod
     async def scan_and_resume_async(
@@ -154,21 +155,59 @@ class SweepReconciler:
         instead of the local ``Slurm`` singleton. See
         :class:`ExecutorFactoryBundle` for the wiring contract.
         """
-        sweeps = cls._load_incomplete_sweeps()
+        claimed = await anyio.to_thread.run_sync(cls._claim_incomplete_sweeps)
+        try:
+            for sweep, lock in claimed:
+                try:
+                    await cls._reconcile_one_async(
+                        sweep,
+                        executor_factory_provider=executor_factory_provider,
+                    )
+                finally:
+                    lock.release()
+        finally:
+            _release_all(claimed)  # a cancelled pass frees the rest too
 
-        for sweep in sweeps:
-            if sweep.id is None:
-                continue
-            if sweep.status == "draining":
-                logger.info(
-                    f"reconciler: sweep {sweep.id} is draining, skipping resume"
-                )
-                continue
+    @classmethod
+    def _claim_incomplete_sweeps(cls) -> list[tuple[SweepRun, RunLock]]:
+        """Incomplete sweeps this pass may resume, each with its run lock held.
 
-            await cls._reconcile_one_async(
-                sweep,
-                executor_factory_provider=executor_factory_provider,
-            )
+        Loaded and locked under the creation lock, so a sweep whose creator
+        has committed its rows but not yet taken its run lock is never seen
+        unowned. A sweep whose lock is held belongs to a live run (in this
+        or another process) and is skipped. Draining sweeps are skipped
+        without a lock, as before: their running cells finish and the
+        aggregator finalizes them.
+
+        The caller releases each lock when that sweep's resume ends.
+        """
+        claimed: list[tuple[SweepRun, RunLock]] = []
+        try:
+            with run_creation_lock():
+                for sweep in cls._load_incomplete_sweeps():
+                    if sweep.id is None:
+                        continue
+                    if sweep.status == "draining":
+                        logger.info(
+                            "reconciler: sweep {} is draining, skipping resume",
+                            sweep.id,
+                        )
+                        continue
+                    lock = try_acquire_run_lock("sweep", sweep.id)
+                    if lock is None:
+                        logger.info(
+                            "reconciler: sweep {} is owned by a live run, "
+                            "skipping resume",
+                            sweep.id,
+                        )
+                        continue
+                    claimed.append((sweep, lock))
+        except RunCreationLockTimeout as exc:
+            logger.warning("reconciler: no resume pass this time: {}", exc)
+        except BaseException:
+            _release_all(claimed)
+            raise
+        return claimed
 
     @classmethod
     def _load_incomplete_sweeps(cls) -> list[SweepRun]:
@@ -458,6 +497,11 @@ class SweepReconciler:
             executor_factory=executor_factory,
             submission_context=submission_context,
         )
+
+
+def _release_all(claimed: list[tuple[SweepRun, RunLock]]) -> None:
+    for _, lock in claimed:
+        lock.release()  # idempotent
 
 
 def _count_cells(conn: sqlite3.Connection, sweep_run_id: int, status: str) -> int:

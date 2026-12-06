@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import anyio
 import pytest
 import yaml  # type: ignore
 
@@ -637,3 +638,174 @@ class TestReconcilerExecutorFactoryProvider:
         # Orchestrator still instantiated — with ``None`` factory.
         assert captured_kwargs.get("executor_factory") is None
         assert captured_kwargs.get("submission_source") == "web"
+
+
+# ---------------------------------------------------------------------------
+# Run lock (Phase 7): resume only sweeps whose lock this pass holds
+# ---------------------------------------------------------------------------
+
+
+def _run_scan(mode: str) -> None:
+    if mode == "sync":
+        SweepReconciler.scan_and_resume()
+    else:
+        anyio.run(SweepReconciler.scan_and_resume_async)
+
+
+def _resumable_sweep(tmp_path: Path) -> int:
+    sweep_id = _seed_sweep(
+        yaml_path=str(_write_yaml(tmp_path)),
+        status="running",
+        cell_count=2,
+        cells_pending=2,
+        cells_running=0,
+        max_parallel=2,
+    )
+    _seed_cells(sweep_id, ["pending", "pending"])
+    return sweep_id
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+class TestReconcilerRunLock:
+    def test_skips_sweep_whose_run_lock_is_held(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import acquire_run_lock
+
+        sweep_id = _resumable_sweep(tmp_path)
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        owner = acquire_run_lock("sweep", sweep_id)  # another live run owns it
+        try:
+            _run_scan(mode)
+        finally:
+            owner.release()
+        assert resumed == []
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_holds_lock_for_the_resumed_run_lifetime(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+        fails: bool,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import (
+            is_run_lock_held,
+            try_acquire_run_lock,
+        )
+
+        sweep_id = _resumable_sweep(tmp_path)
+        during: list[bool | None] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            during.append(is_run_lock_held("sweep", sweep_run_id))
+            # Nobody else can claim the sweep while it resumes.
+            assert try_acquire_run_lock("sweep", sweep_run_id) is None
+            if fails:
+                raise RuntimeError("resume crashed")
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        _run_scan(mode)
+        assert during == [True]
+        assert is_run_lock_held("sweep", sweep_id) is False
+
+    def test_acquires_under_creation_lock(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        """A sweep a creator is still setting up is never picked up."""
+        import contextlib
+        import threading
+        from collections.abc import Iterator
+
+        from srunx.runtime.sweep import reconciler as reconciler_mod
+        from srunx.runtime.workflow import run_lock as run_lock_mod
+
+        real_creation_lock = run_lock_mod.run_creation_lock
+        reconciler_waiting = threading.Event()
+
+        @contextlib.contextmanager
+        def spying_creation_lock(*a: Any, **kw: Any) -> Iterator[None]:
+            reconciler_waiting.set()
+            with real_creation_lock(*a, **kw):
+                yield
+
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        monkeypatch.setattr(reconciler_mod, "run_creation_lock", spying_creation_lock)
+
+        errors: list[BaseException] = []
+
+        def scan() -> None:
+            try:
+                _run_scan(mode)
+            except BaseException as exc:  # noqa: BLE001 — surfaced below
+                errors.append(exc)
+
+        with real_creation_lock():
+            # The creator's rows are already committed (visible) but its run
+            # lock is not taken yet: the window the creation lock covers.
+            sweep_id = _resumable_sweep(tmp_path)
+            thread = threading.Thread(target=scan)
+            thread.start()
+            assert reconciler_waiting.wait(5), "reconciler never took the lock"
+            owner = run_lock_mod.acquire_run_lock("sweep", sweep_id)
+        try:
+            thread.join(10)
+            assert not thread.is_alive()
+        finally:
+            owner.release()
+        assert errors == []
+        assert resumed == []
+
+    def test_draining_sweep_takes_no_lock(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        sweep_id = _seed_sweep(
+            yaml_path=str(_write_yaml(tmp_path)),
+            status="draining",
+            cell_count=2,
+            cells_pending=2,
+            cells_running=0,
+        )
+        _seed_cells(sweep_id, ["pending", "pending"])
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        _run_scan(mode)
+        assert resumed == []
+        assert is_run_lock_held("sweep", sweep_id) is None
