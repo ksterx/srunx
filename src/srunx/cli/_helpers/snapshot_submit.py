@@ -243,7 +243,7 @@ def submit_via_snapshot(
             )
             # submit_remote_sbatch always returns the job with its id set.
             assert submitted.job_id is not None
-            handle.bind(int(submitted.job_id))
+            handle.bind(submitted.job_id)
     except SnapshotValidationError as exc:
         raise typer.BadParameter(str(exc)) from exc
     except (SnapshotError, SbatchSubmitError, TransportError) as exc:

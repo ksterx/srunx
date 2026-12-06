@@ -11,6 +11,7 @@ from typing import Any, Literal, Protocol
 from loguru import logger
 
 from srunx.common.exceptions import SbatchRejectedError
+from srunx.domain.job_ids import base_job_id
 from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
 from srunx.snapshot.job_states import SlurmExecute, query_job_cluster
 from srunx.snapshot.lease import Lease
@@ -94,12 +95,17 @@ class LeaseHandle:
             }
         }
 
-    def bind(self, job_id: int) -> None:
-        """Record the job id in the lease. Never raises: the job already exists."""
+    def bind(self, job_id: str) -> None:
+        """Record the job id in the lease. Never raises: the job already exists.
+
+        Lease files store an integer. ``sbatch`` prints the parent id even for
+        arrays, so an array task id (``123_4``) binds its integer base id.
+        """
+        base_id = int(base_job_id(job_id))
         # One bounded attempt that never raises; a missing cluster only makes
         # prune keep this lease.
-        cluster = query_job_cluster(job_id, self._slurm_execute)
-        bound = self.lease.bound(job_id, cluster=cluster)
+        cluster = query_job_cluster(base_id, self._slurm_execute)
+        bound = self.lease.bound(base_id, cluster=cluster)
         try:
             present = self._store.bind(repo_dir=self.prepared.repo_dir, lease=bound)
         except Exception as exc:

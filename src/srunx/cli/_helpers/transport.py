@@ -131,11 +131,11 @@ def resolve_cluster_name(
         raise _as_bad_parameter(exc) from exc
 
 
-def cluster_for_job(job_id: int, cluster: str | None) -> str:
+def cluster_for_job(job_id: str, cluster: str | None) -> str:
     return job_target(job_id, cluster)[0]
 
 
-def job_target(job_id: int, cluster: str | None) -> tuple[str, TransportSource | None]:
+def job_target(job_id: str, cluster: str | None) -> tuple[str, TransportSource | None]:
     """``(cluster, banner source)`` for a job-specific command.
 
     The source is ``"history"`` when the cluster came from srunx's job
@@ -146,7 +146,7 @@ def job_target(job_id: int, cluster: str | None) -> tuple[str, TransportSource |
     return _cluster_from_history(job_id), "history"
 
 
-def _cluster_from_history(job_id: int) -> str:
+def _cluster_from_history(job_id: str) -> str:
     """Pick the cluster a job-specific command targets (design §8).
 
     An explicit ``--cluster`` always wins. Otherwise the job is looked up

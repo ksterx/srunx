@@ -6,6 +6,7 @@ from typing import Annotated, Any
 import typer
 
 import srunx.slurm.local as _slurm_local  # noqa: E402,I001 — kept so ``patch("srunx.slurm.local.Slurm")`` intercepts all call sites
+from srunx.cli._helpers.job_id_args import parse_job_id
 from srunx.cli._helpers.transport import job_target, resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.exceptions import JobNotFoundError, TransportError
@@ -14,7 +15,7 @@ from srunx.common.exceptions import JobNotFoundError, TransportError
 def _run_tail_follow_ssh(
     job_ops: Any,
     *,
-    job_id: int,
+    job_id: str,
     last: int | None,
     interval: float,
 ) -> None:
@@ -92,7 +93,10 @@ def _run_tail_follow_ssh(
 
 
 def tail(
-    job_id: Annotated[int, typer.Argument(help="Job ID to show logs for")],
+    job_id: Annotated[
+        str,
+        typer.Argument(help="Job ID to show logs for", callback=parse_job_id),
+    ],
     follow: Annotated[
         bool,
         typer.Option("--follow", "-f", help="Stream logs in real-time (like tail -f)"),

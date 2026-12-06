@@ -71,7 +71,7 @@ class TestTailFollowSsh:
         call_args: list[tuple[int, int]] = []
 
         def fake_tail(
-            job_id: int,
+            job_id: str,
             out_off: int,
             err_off: int,
             *,
@@ -124,7 +124,7 @@ class TestTailFollowSsh:
         seen_last_n: list[int | None] = []
 
         def fake_tail(
-            job_id: int,
+            job_id: str,
             out_off: int,
             err_off: int,
             *,
@@ -188,7 +188,7 @@ class TestTailFollowSsh:
                 ["tail", "12345", "--cluster", "dgx", "--last", "50"],
             )
         assert result.exit_code == 0
-        job_ops.tail_log_incremental.assert_called_once_with(12345, 0, 0, last_n=50)
+        job_ops.tail_log_incremental.assert_called_once_with("12345", 0, 0, last_n=50)
 
     def test_default_last_is_ten_not_full_log(self, runner: CliRunner) -> None:
         """``srunx tail <id> --profile X`` with no ``--last`` and no
@@ -203,7 +203,7 @@ class TestTailFollowSsh:
         ):
             result = runner.invoke(app, ["tail", "12345", "--cluster", "dgx"])
         assert result.exit_code == 0
-        job_ops.tail_log_incremental.assert_called_once_with(12345, 0, 0, last_n=10)
+        job_ops.tail_log_incremental.assert_called_once_with("12345", 0, 0, last_n=10)
 
     def test_all_flag_dumps_full_log(self, runner: CliRunner) -> None:
         """``--all`` overrides ``--last`` and passes ``last_n=None`` to
@@ -218,7 +218,7 @@ class TestTailFollowSsh:
         ):
             result = runner.invoke(app, ["tail", "12345", "--cluster", "dgx", "--all"])
         assert result.exit_code == 0
-        job_ops.tail_log_incremental.assert_called_once_with(12345, 0, 0, last_n=None)
+        job_ops.tail_log_incremental.assert_called_once_with("12345", 0, 0, last_n=None)
 
     def test_zero_last_rejected_unless_all(self, runner: CliRunner) -> None:
         result = runner.invoke(app, ["tail", "12345", "--last", "0"])
@@ -268,3 +268,35 @@ class TestTailFollowSsh:
         # Both pre-error and post-error chunks reach stdout.
         assert "hello" in result.stdout
         assert "world" in result.stdout
+
+
+class TestStringJobIds:
+    """Array task ids reach the job ops as strings (REQ-F1, AC-F6)."""
+
+    def _handle(self, job_ops: MagicMock):
+        from srunx.transport.registry import TransportHandle
+
+        return TransportHandle(
+            scheduler_key="ssh:dgx",
+            profile_name="dgx",
+            transport_type="ssh",
+            job_ops=job_ops,
+            queue_client=job_ops,
+            executor_factory=MagicMock(),
+            submission_context=None,
+        )
+
+    def test_tail_passes_array_task_id(self, runner: CliRunner) -> None:
+        job_ops = MagicMock()
+        job_ops.tail_log_incremental.return_value = _chunk("", "", out_off=0, err_off=0)
+        with patch(
+            "srunx.transport.registry._build_ssh_handle",
+            return_value=(self._handle(job_ops), None),
+        ):
+            result = runner.invoke(app, ["tail", "123_4", "--cluster", "dgx"])
+        assert result.exit_code == 0, result.stdout + (result.stderr or "")
+        job_ops.tail_log_incremental.assert_called_once_with("123_4", 0, 0, last_n=10)
+
+    def test_malformed_id_exits_2(self, runner: CliRunner) -> None:
+        result = runner.invoke(app, ["tail", "12a"])
+        assert result.exit_code == 2

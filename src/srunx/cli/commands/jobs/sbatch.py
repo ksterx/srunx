@@ -903,7 +903,7 @@ def _sbatch_with_config(
             from srunx.cli._helpers.notification_setup import attach_notification_watch
 
             attach_notification_watch(
-                job_id=int(submitted_job.job_id),
+                job_id=submitted_job.job_id,
                 endpoint_name=effective_endpoint,
                 preset=effective_preset,
                 scheduler_key=rt.scheduler_key,

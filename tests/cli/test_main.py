@@ -321,7 +321,7 @@ class TestTyperCLI:
 
         assert result.exit_code == 0
         assert "Job 12345 cancelled successfully" in result.stdout
-        mock_slurm.cancel.assert_called_once_with(12345)
+        mock_slurm.cancel.assert_called_once_with("12345")
 
     @patch("srunx.slurm.local.Slurm")
     def test_squeue_command_empty(self, mock_slurm_class):

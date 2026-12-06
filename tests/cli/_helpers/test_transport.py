@@ -56,7 +56,7 @@ class TestHappyPathPassThrough:
 class TestClusterForJob:
     """Job-specific commands find the cluster from history (design §8)."""
 
-    def _record(self, job_id: int, scheduler_key: str) -> None:
+    def _record(self, job_id: int | str, scheduler_key: str) -> None:
         from srunx.observability.storage.connection import initialized_connection
 
         transport = "local" if scheduler_key == "local" else "ssh"
@@ -90,6 +90,23 @@ class TestClusterForJob:
         self._record(13, "ssh:foo")
         with pytest.raises(typer.BadParameter, match="several clusters"):
             cluster_for_job(13, None)
+
+
+class TestStringJobIds:
+    def test_history_lookup_distinguishes_array_task_from_mangled_int(self):
+        helper = TestClusterForJob()
+        helper._record("123_4", "ssh:dgx")
+        helper._record("1234", "ssh:foo")
+        assert cluster_for_job("123_4", None) == "dgx"
+        assert cluster_for_job("1234", None) == "foo"
+
+    def test_unknown_array_task_needs_cluster(self):
+        TestClusterForJob()._record("1234", "ssh:foo")
+        with pytest.raises(typer.BadParameter, match="not in srunx history"):
+            cluster_for_job("123_4", None)
+
+    def test_explicit_cluster_wins_for_array_task(self):
+        assert cluster_for_job("123_4", "dgx") == "dgx"
 
 
 def test_job_target_reports_history_source():
