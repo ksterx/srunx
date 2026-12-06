@@ -10,6 +10,7 @@ makes the parsing rules independently reviewable and testable.
 
 from __future__ import annotations
 
+import re
 import shlex
 from typing import TYPE_CHECKING, Any
 
@@ -21,11 +22,16 @@ from srunx.domain.job_ids import (
     try_parse_job_id,
 )
 from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd, _validate_identifier
-from srunx.slurm.parsing import GPU_TRES_RE
+from srunx.slurm.parsing import (
+    GPU_TRES_RE,
+    SACCT_STATUS_FORMAT,
+    SQUEUE_STATUS_FORMAT,
+    parse_slurm_datetime,
+    sacct_status_snapshot,
+    squeue_status_snapshot,
+)
 from srunx.slurm.protocols import (
     JobSnapshot,
-    parse_slurm_datetime,
-    parse_slurm_duration,
 )
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
@@ -261,7 +267,7 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
         squeue_out = _run_slurm_cmd(
             client,
             f"squeue --jobs {shlex.quote(','.join(ids))} "
-            '--format "%i|%T|%S|%M|%N" --noheader',
+            f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
         )
     except RuntimeError:
         # squeue may fail if NO job IDs are currently in the queue;
@@ -276,18 +282,7 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
         jid = try_parse_job_id(parts[0].strip())
         if jid is None:
             continue
-        squeue_rows.append(
-            (
-                jid,
-                JobSnapshot(
-                    status=parts[1].strip(),
-                    started_at=parse_slurm_datetime(parts[2]),
-                    duration_secs=parse_slurm_duration(parts[3]),
-                    nodelist=(parts[4].strip() or None),
-                    is_array_range=is_array_range(jid),
-                ),
-            )
-        )
+        squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
 
     def fetch_accounting(missing: list[str]) -> list[tuple[str, JobSnapshot]] | None:
         # sacct: terminal jobs. ``None`` means accounting is unavailable.
@@ -295,7 +290,7 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
             sacct_out = _run_slurm_cmd(
                 client,
                 f"sacct --jobs {shlex.quote(','.join(missing))} "
-                f"--format=JobID,State,Start,End,Elapsed,NodeList "
+                f"--format={SACCT_STATUS_FORMAT} "
                 f"--noheader --parsable2",
             )
         except RuntimeError:
@@ -312,21 +307,7 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
             jid = try_parse_job_id(raw_id)
             if jid is None:
                 continue
-            raw_state = parts[1].strip()
-            status = raw_state.split()[0] if raw_state else "UNKNOWN"
-            rows.append(
-                (
-                    jid,
-                    JobSnapshot(
-                        status=status,
-                        started_at=parse_slurm_datetime(parts[2]),
-                        completed_at=parse_slurm_datetime(parts[3]),
-                        duration_secs=parse_slurm_duration(parts[4]),
-                        nodelist=(parts[5].strip() or None),
-                        is_array_range=is_array_range(jid),
-                    ),
-                )
-            )
+            rows.append((jid, sacct_status_snapshot(jid, parts)))
         return rows
 
     # --- scontrol fallback: pyxis clusters where sacct is unreachable ---
@@ -369,12 +350,70 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
     )
 
 
+_STATE_RE = re.compile(r"^[A-Z_]+$")
+
+
+def _get_job_from_squeue(client: SlurmSSHClient, job_id: str) -> dict[str, Any] | None:
+    """Active-job detail from ``squeue``; ``None`` when it has no valid row."""
+    fmt = "%i|%T|%S|%M|%N|%r|%P|%D|%b|%j"
+    try:
+        out = _run_slurm_cmd(
+            client,
+            f'squeue --jobs {shlex.quote(job_id)} --format "{fmt}" --noheader',
+        )
+    except RuntimeError:
+        return None
+    for line in out.strip().splitlines():
+        parts = line.split("|")
+        # Name is last and may itself contain ``|``.
+        if len(parts) < 10 or parts[0].strip() != job_id:
+            continue
+        state = parts[1].strip()
+        if not _STATE_RE.match(state):
+            continue
+        gpu_match = GPU_TRES_RE.search(parts[8])
+        gpus_per_node = int(gpu_match.group(1)) if gpu_match else 0
+        nodes = int(parts[7]) if parts[7].strip().isdigit() else 1
+        partition = parts[6].strip()
+        return {
+            "name": "|".join(parts[9:]).strip(),
+            "job_id": job_id,
+            "status": state,
+            "depends_on": [],
+            "command": [],
+            "resources": {
+                "nodes": nodes,
+                "gpus_per_node": gpus_per_node,
+                "partition": partition,
+            },
+            "partition": partition,
+            "nodes": nodes,
+            "gpus": gpus_per_node * nodes,
+            "nodelist": parts[4].strip() or None,
+            "elapsed_time": parts[3].strip() or None,
+            "reason": parts[5].strip() or None,
+            "exit_code": None,
+            "started_at": parse_slurm_datetime(parts[2]),
+            "completed_at": None,
+        }
+    return None
+
+
 def get_job(client: SlurmSSHClient, job_id: str) -> dict[str, Any]:
-    """Get detailed job info via sacct."""
+    """Get detailed job info: ``squeue`` for active jobs, else ``sacct``.
+
+    Returns the real job name, state, reason, exit code, start / end times
+    and elapsed time. Raises :class:`ValueError` when neither knows the job.
+    """
     job_id = normalize_job_id(job_id)
+    active = _get_job_from_squeue(client, job_id)
+    if active is not None:
+        return active
+
     cmd = (
         f"sacct -j {shlex.quote(job_id)} "
-        "--format=JobID,JobName,State,Partition,NNodes,NCPUS,Elapsed,TimelimitRaw,AllocTRES "
+        "--format=JobID,JobName,State,Partition,NNodes,NCPUS,Elapsed,TimelimitRaw,"
+        "AllocTRES,ExitCode,Start,End "
         "--noheader --parsable2"
     )
     output = _run_slurm_cmd(client, cmd)
@@ -394,10 +433,11 @@ def get_job(client: SlurmSSHClient, job_id: str) -> dict[str, Any]:
             if gpu_match:
                 gpus = int(gpu_match.group(1))
 
+        state_words = parts[2].split()
         return {
             "name": parts[1].strip(),
             "job_id": job_id,
-            "status": parts[2].strip(),
+            "status": state_words[0] if state_words else parts[2].strip(),
             "depends_on": [],
             "command": [],
             "resources": {
@@ -409,6 +449,12 @@ def get_job(client: SlurmSSHClient, job_id: str) -> dict[str, Any]:
             "nodes": int(parts[4]) if parts[4].strip().isdigit() else None,
             "gpus": gpus,
             "elapsed_time": parts[6].strip() if len(parts) > 6 else None,
+            "reason": " ".join(state_words[1:]) or None,
+            "exit_code": (parts[9].strip() or None) if len(parts) > 9 else None,
+            "started_at": parse_slurm_datetime(parts[10]) if len(parts) > 10 else None,
+            "completed_at": (
+                parse_slurm_datetime(parts[11]) if len(parts) > 11 else None
+            ),
         }
 
     raise ValueError(f"No job information found for job {job_id}")

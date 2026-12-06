@@ -920,8 +920,10 @@ class SlurmSSHClient:
         except ValueError:
             status_enum = JobStatus.UNKNOWN
 
+        # Only pass the name when SLURM told us: the BaseJob default stands in
+        # otherwise (never a made-up ``job_<id>``).
         job = BaseJob(
-            name=f"job_{job_id}",
+            **({"name": info.name} if info.name else {}),
             job_id=job_id,
             nodelist=info.nodelist,
         )

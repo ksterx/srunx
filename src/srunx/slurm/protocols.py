@@ -27,6 +27,9 @@ class JobSnapshot(BaseModel):
     """
 
     status: str  # may be ``"UNKNOWN"`` (non-terminal) when state cannot be read
+    name: str | None = None
+    exit_code: str | None = None  # ``"<code>:<signal>"`` from sacct
+    reason: str | None = None  # squeue ``%r`` (pending / failure reason)
     started_at: datetime | None = None
     completed_at: datetime | None = None
     duration_secs: int | None = None

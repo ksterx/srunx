@@ -919,3 +919,81 @@ class TestArrayParentState:
             monkeypatch, squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
         )
         assert adapter.queue_by_ids(["123"])["123"].status == "RUNNING"
+
+
+# ── Status fields (REQ-E1) ────────────────────────
+
+
+class TestStatusFields:
+    """SSH status carries the real name, exit code, reason and times."""
+
+    SQUEUE_Q = "777|RUNNING|2026-01-02T03:04:05|1:00:00|n1|None|my|pipe|name\n"
+    SACCT_Q = (
+        "888|FAILED|2026-01-02T03:00:00|2026-01-02T04:00:00|01:00:00|n2|"
+        "3:0|done job\n"
+        "888.batch|FAILED|2026-01-02T03:00:00|2026-01-02T04:00:00|01:00:00|n2|3:0|batch\n"
+    )
+
+    @staticmethod
+    def _patch(monkeypatch: pytest.MonkeyPatch, *, squeue: str, sacct: str) -> None:
+        def fake(_a: object, cmd: str) -> str:
+            if cmd.startswith("squeue"):
+                return squeue
+            if cmd.startswith("sacct"):
+                return sacct
+            return ""
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+
+    def test_queue_by_ids_squeue_row_has_name_and_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._patch(monkeypatch, squeue=self.SQUEUE_Q, sacct="")
+        snap = object.__new__(SlurmSSHClient).queue_by_ids(["777"])["777"]
+        assert snap.name == "my|pipe|name"
+        assert snap.reason == "None"
+        assert snap.started_at is not None
+        assert snap.duration_secs == 3600
+
+    def test_queue_by_ids_sacct_row_has_exit_code_and_end(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._patch(monkeypatch, squeue="", sacct=self.SACCT_Q)
+        snap = object.__new__(SlurmSSHClient).queue_by_ids(["888"])["888"]
+        assert snap.name == "done job"
+        assert snap.exit_code == "3:0"
+        assert snap.completed_at is not None
+
+    def test_status_never_returns_placeholder_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._patch(monkeypatch, squeue=self.SQUEUE_Q, sacct="")
+        job = object.__new__(SlurmSSHClient).status("777")
+        assert job.name == "my|pipe|name"
+        assert job.name != "job_777"
+
+    def test_get_job_prefers_squeue(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        squeue = "777|RUNNING|2026-01-02T03:04:05|1:00:00|n1|None|gpu|2|gpu:4|train\n"
+        self._patch(monkeypatch, squeue=squeue, sacct="")
+        job = object.__new__(SlurmSSHClient).get_job("777")
+        assert job["name"] == "train"
+        assert job["status"] == "RUNNING"
+        assert job["reason"] == "None"
+        assert job["elapsed_time"] == "1:00:00"
+        assert job["started_at"].isoformat() == "2026-01-02T03:04:05"
+        assert job["partition"] == "gpu"
+        assert job["gpus"] == 8
+
+    def test_get_job_falls_back_to_sacct_with_exit_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sacct = (
+            "888|done|FAILED|defq|1|8|01:00:00|60|gres/gpu=2|3:0|"
+            "2026-01-02T03:00:00|2026-01-02T04:00:00\n"
+        )
+        self._patch(monkeypatch, squeue="", sacct=sacct)
+        job = object.__new__(SlurmSSHClient).get_job("888")
+        assert job["name"] == "done"
+        assert job["exit_code"] == "3:0"
+        assert job["completed_at"].isoformat() == "2026-01-02T04:00:00"
+        assert job["started_at"].isoformat() == "2026-01-02T03:00:00"

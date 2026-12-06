@@ -25,7 +25,6 @@ from srunx.domain import (
 )
 from srunx.domain.job_ids import (
     array_task,
-    is_array_range,
     normalize_job_id,
     try_parse_job_id,
 )
@@ -615,10 +614,11 @@ class LocalClient:
         """
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
-        from srunx.slurm.protocols import (
-            JobSnapshot,
-            parse_slurm_datetime,
-            parse_slurm_duration,
+        from srunx.slurm.parsing import (
+            SACCT_STATUS_FORMAT,
+            SQUEUE_STATUS_FORMAT,
+            sacct_status_snapshot,
+            squeue_status_snapshot,
         )
 
         if not job_ids:
@@ -632,7 +632,7 @@ class LocalClient:
             "--jobs",
             ",".join(ids),
             "--format",
-            "%i|%T|%S|%M|%N",
+            SQUEUE_STATUS_FORMAT,
             "--noheader",
         ]
         try:
@@ -651,18 +651,7 @@ class LocalClient:
                 jid = try_parse_job_id(parts[0].strip())
                 if jid is None:
                     continue
-                squeue_rows.append(
-                    (
-                        jid,
-                        JobSnapshot(
-                            status=parts[1].strip(),
-                            started_at=parse_slurm_datetime(parts[2]),
-                            duration_secs=parse_slurm_duration(parts[3]),
-                            nodelist=(parts[4].strip() or None),
-                            is_array_range=is_array_range(jid),
-                        ),
-                    )
-                )
+                squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
 
         def fetch_accounting(
             missing: list[str],
@@ -672,7 +661,7 @@ class LocalClient:
                 "sacct",
                 "--jobs",
                 ",".join(missing),
-                "--format=JobID,State,Start,End,Elapsed,NodeList",
+                f"--format={SACCT_STATUS_FORMAT}",
                 "--noheader",
                 "--parsable2",
             ]
@@ -697,21 +686,7 @@ class LocalClient:
                 jid = try_parse_job_id(raw_id)
                 if jid is None:
                     continue
-                raw_state = parts[1].strip()
-                status = raw_state.split()[0] if raw_state else "UNKNOWN"
-                rows.append(
-                    (
-                        jid,
-                        JobSnapshot(
-                            status=status,
-                            started_at=parse_slurm_datetime(parts[2]),
-                            completed_at=parse_slurm_datetime(parts[3]),
-                            duration_secs=parse_slurm_duration(parts[4]),
-                            nodelist=(parts[5].strip() or None),
-                            is_array_range=is_array_range(jid),
-                        ),
-                    )
-                )
+                rows.append((jid, sacct_status_snapshot(jid, parts)))
             return rows
 
         recorded = recorded_array_ids(
