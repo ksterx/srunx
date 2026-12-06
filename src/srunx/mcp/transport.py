@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
-from srunx.common.config import project_scope
+from srunx.common.config import no_project, project_scope
 from srunx.common.logging import get_logger
 from srunx.transport import (
     ResolvedTransport,
@@ -63,15 +63,19 @@ def mcp_transport(
             # CLI gets away with it because its process exits). resolve_transport's
             # own finally only closes the executor pool, not the singleton
             # adapter that backs ``job_ops``, so disconnect it here.
-            if resolved.transport_type == "ssh":
-                disconnect = getattr(resolved.job_ops, "disconnect", None)
-                if callable(disconnect):
-                    try:
-                        disconnect()
-                    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-                        logger.debug(
-                            "MCP SSH adapter disconnect failed (non-fatal): {}", exc
-                        )
+            _disconnect_ssh(resolved)
+
+
+def _disconnect_ssh(resolved: ResolvedTransport) -> None:
+    """Best-effort disconnect of the SSH adapter behind ``job_ops``."""
+    if resolved.transport_type != "ssh":
+        return
+    disconnect = getattr(resolved.job_ops, "disconnect", None)
+    if callable(disconnect):
+        try:
+            disconnect()
+        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+            logger.debug("MCP SSH adapter disconnect failed (non-fatal): {}", exc)
 
 
 def open_mcp_transport(
@@ -86,9 +90,26 @@ def open_mcp_transport(
     also disconnects the SSH adapter. Blocks while connecting: call it from a
     worker thread.
     """
-    return open_transport(
-        cluster=cluster,
-        banner=False,
-        submission_source="mcp",
-        policy=MCP_POLICY,
-    )
+    # Built under no_project() so the server's cwd project config is never
+    # read; only the build needs the scope, the result is scope-free.
+    with no_project():
+        resolved, pool_close = open_transport(
+            cluster=cluster,
+            banner=False,
+            submission_source="mcp",
+            policy=MCP_POLICY,
+        )
+
+    closed = False
+
+    def close() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            pool_close()
+        finally:
+            _disconnect_ssh(resolved)
+
+    return resolved, close
