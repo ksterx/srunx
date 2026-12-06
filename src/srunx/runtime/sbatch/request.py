@@ -23,6 +23,25 @@ if TYPE_CHECKING:
     from srunx.snapshot import SnapshotPlan
 
 
+REDACTED = "***"
+
+
+def redact_container_env(job: Job | ShellJob) -> Job | ShellJob:
+    """*job* with container env values replaced (names kept); *job* is untouched.
+
+    For anything that is shown to a caller (dry-run plan and script); the
+    script that is really submitted is rendered from the original job.
+    """
+    container = job.environment.container
+    if container is None or not container.env:
+        return job
+    hidden = container.model_copy(
+        update={"env": dict.fromkeys(container.env, REDACTED)}
+    )
+    environment = job.environment.model_copy(update={"container": hidden})
+    return job.model_copy(update={"environment": environment})
+
+
 @dataclass(frozen=True)
 class SbatchRequest:
     """A submission request; ``None`` always means "not provided by the caller"."""
@@ -141,8 +160,9 @@ class SbatchPlan:
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-able view. Environment values are not included (names only)."""
-        job = self.job.model_dump(mode="json", exclude={"environment"})
-        environment = self.job.environment
+        shown = redact_container_env(self.job)
+        job = shown.model_dump(mode="json", exclude={"environment"})
+        environment = shown.environment
         job["environment"] = {
             **environment.model_dump(mode="json", exclude={"env_vars"}),
             "env_var_names": sorted(environment.env_vars),

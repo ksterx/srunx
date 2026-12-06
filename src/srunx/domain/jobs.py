@@ -216,6 +216,22 @@ class ContainerResource(BaseModel):
         return self
 
 
+def validate_env_var_key(key: str) -> None:
+    """Raise ``ValueError`` (naming only the key) for an unusable env var name."""
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+        raise ValueError(
+            f"Invalid environment variable name: '{key}'. "
+            "Must be a valid identifier (letters, digits, underscores; "
+            "no leading digit, no whitespace/newline/NUL)."
+        )
+    if key.startswith(("SLURM_", "SBATCH_")):
+        raise ValueError(
+            f"Invalid environment variable name: '{key}'. "
+            "The 'SLURM_' and 'SBATCH_' prefixes are reserved by the "
+            "scheduler and cannot be set via env_vars."
+        )
+
+
 class JobEnvironment(BaseModel):
     """Job environment configuration."""
 
@@ -238,18 +254,7 @@ class JobEnvironment(BaseModel):
         empty keys and keys containing newline/NUL.
         """
         for key in v:
-            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
-                raise ValueError(
-                    f"Invalid environment variable name: '{key}'. "
-                    "Must be a valid identifier (letters, digits, underscores; "
-                    "no leading digit, no whitespace/newline/NUL)."
-                )
-            if key.startswith(("SLURM_", "SBATCH_")):
-                raise ValueError(
-                    f"Invalid environment variable name: '{key}'. "
-                    "The 'SLURM_' and 'SBATCH_' prefixes are reserved by the "
-                    "scheduler and cannot be set via env_vars."
-                )
+            validate_env_var_key(key)
         return v
 
     @model_validator(mode="before")

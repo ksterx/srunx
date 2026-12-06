@@ -41,6 +41,7 @@ from srunx.runtime.sbatch.request import (
     ResolvedValue,
     SbatchPlan,
     SbatchRequest,
+    redact_container_env,
 )
 from srunx.runtime.sbatch.resolve import (
     CODE_DIR_ENV,
@@ -504,7 +505,7 @@ def render_plan_script(plan: SbatchPlan) -> str | None:
     from srunx.runtime.rendering import render_job_script
     from srunx.runtime.templates import get_template_path
 
-    job = plan.job
+    job = redact_container_env(plan.job)
     if isinstance(job, Job):
         template = plan.template or "base"
         path = (

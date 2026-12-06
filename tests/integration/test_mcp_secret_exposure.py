@@ -149,3 +149,78 @@ def test_show_cluster_reports_env_var_names_only(planted: Path) -> None:
     out = show_cluster(cluster="ssh1")
     assert out["defaults"]["environment"]["env_var_names"] == ["API_KEY"]
     assert ENV_VAR_VALUE not in json.dumps(out, default=str)
+
+
+CONTAINER_ENV_VALUE = "SENTINEL-container-env-91ac3d"
+BAD_KEY_VALUE = "SENT-bad-4e7b10"
+
+
+def _dry_run_with(**kwargs: Any) -> dict[str, Any]:
+    with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport):
+        return submit_job(
+            cluster="ssh1",
+            command="echo hi",
+            work_dir="/remote/w",
+            dry_run=True,
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "pyxis"])
+def test_dry_run_redacts_container_env_values(planted: Path, runtime: str) -> None:
+    spec = f"image=/img.sif,runtime={runtime},env=TOKEN={CONTAINER_ENV_VALUE}"
+    if runtime == "pyxis":
+        spec = f"image=img,runtime=pyxis,env=TOKEN={CONTAINER_ENV_VALUE}"
+    out = _dry_run_with(container=spec)
+    text = json.dumps(out, default=str) + repr(out)
+    if out.get("success"):
+        assert CONTAINER_ENV_VALUE not in text
+        if runtime == "apptainer":
+            assert "TOKEN" in text
+    else:
+        assert CONTAINER_ENV_VALUE not in text
+
+
+def test_submit_does_not_redact_the_real_script(planted: Path) -> None:
+    from srunx.domain import Job, JobEnvironment, JobResource
+    from srunx.domain.jobs import ContainerResource
+    from srunx.runtime.rendering import render_job_script
+    from srunx.runtime.templates import get_template_path
+
+    job = Job(
+        name="j",
+        command=["echo"],
+        resources=JobResource(),
+        environment=JobEnvironment(
+            container=ContainerResource(
+                runtime="apptainer",
+                image="/img.sif",
+                env={"TOKEN": CONTAINER_ENV_VALUE},
+            )
+        ),
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = render_job_script(Path(get_template_path("base")), job, output_dir=tmp)
+        assert CONTAINER_ENV_VALUE in Path(path).read_text()
+    assert job.environment.container is not None
+    assert job.environment.container.env["TOKEN"] == CONTAINER_ENV_VALUE
+
+
+@pytest.mark.parametrize("bad_key", ["1BAD", "has space", "SLURM_X", "A\nB"])
+def test_bad_env_key_error_reports_only_the_key(planted: Path, bad_key: str) -> None:
+    out = _dry_run_with(env_vars={"OK_KEY": BAD_KEY_VALUE, bad_key: BAD_KEY_VALUE})
+    assert out["success"] is False
+    assert out["error_code"] == "usage_error"
+    text = json.dumps(out, default=str) + repr(out)
+    assert BAD_KEY_VALUE not in text
+    assert bad_key in out["error"]
+
+
+def test_bad_container_env_error_carries_no_values(planted: Path) -> None:
+    out = _dry_run_with(
+        container=f"image=/i.sif,runtime=pyxis,nv=true,env=TOKEN={CONTAINER_ENV_VALUE}"
+    )
+    assert out["success"] is False
+    assert CONTAINER_ENV_VALUE not in json.dumps(out, default=str) + repr(out)

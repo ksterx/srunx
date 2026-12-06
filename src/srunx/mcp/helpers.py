@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from pydantic import ValidationError
+
 from srunx.domain.job_ids import normalize_job_id
 
 _SAFE_PARTITION = re.compile(r"^[a-zA-Z0-9_\-]+$")
@@ -54,6 +56,17 @@ def unavailable(message: str, detail: str) -> dict[str, Any]:
     return err(message, code="unavailable", detail=detail)
 
 
+def _validation_message(exc: ValidationError) -> str:
+    """Pydantic errors as ``loc: msg`` lines, never the offending input."""
+    lines = []
+    for item in exc.errors(
+        include_input=False, include_url=False, include_context=False
+    ):
+        loc = ".".join(str(part) for part in item["loc"])
+        lines.append(f"{loc}: {item['msg']}" if loc else item["msg"])
+    return f"{exc.title}: " + "; ".join(lines)
+
+
 def error_from_exception(exc: BaseException) -> dict[str, Any]:
     """Map an exception to a structured ``err`` payload.
 
@@ -82,6 +95,9 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     from srunx.sync.lock import SyncLockTimeoutError
     from srunx.sync.service import SyncAbortedError
 
+    if isinstance(exc, ValidationError):
+        # ``str()`` would echo ``input_value`` (env values, container env, ...).
+        return err(_validation_message(exc), code="usage_error")
     message = str(exc)
     hint = getattr(exc, "param_hint", None)
     if isinstance(exc, PythonPrefixError):

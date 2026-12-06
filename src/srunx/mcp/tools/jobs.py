@@ -17,6 +17,7 @@ from typing import Any
 from srunx.common.config import SrunxConfig, apply_unset, load_settings
 from srunx.common.logging import get_logger
 from srunx.domain import Job
+from srunx.domain.jobs import validate_env_var_key
 from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     err,
@@ -251,9 +252,10 @@ def _require_sync_approval(
 def _validated_env(env_vars: dict[str, str] | None) -> dict[str, str] | None:
     if env_vars is None:
         return None
+    # Same rule as JobEnvironment, applied up front: pydantic's own error
+    # would echo the whole mapping (values included) as ``input_value``.
     for key in env_vars:
-        if not key or "=" in key:
-            raise ValueError(f"Invalid environment variable name: {key!r}")
+        validate_env_var_key(key)
     return dict(env_vars)
 
 
