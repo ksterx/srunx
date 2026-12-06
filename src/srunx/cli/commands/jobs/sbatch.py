@@ -17,15 +17,7 @@ from srunx.cli._helpers.sbatch_helpers import (
     _parse_container_args,
     _parse_env_vars,
     _print_in_place_sync_preview,
-    _resolve_job_name,
     _submit_via_transport,
-)
-from srunx.cli._helpers.sbatch_resolve import (
-    has_clusters_option,
-    merge_script_defaults,
-    option_names,
-    parse_directives,
-    script_options,
 )
 from srunx.cli._helpers.snapshot_submit import (
     build_snapshot_plan,
@@ -58,6 +50,18 @@ from srunx.runtime.sbatch.options import (
     SBATCH_ARG_OPT,
     SCRIPT_ARG_OPT,
     validate_passthrough_args,
+)
+from srunx.runtime.sbatch.resolve import (
+    CODE_DIR_ENV,
+    code_dir_for,
+    has_clusters_option,
+    merge_script_defaults,
+    option_names,
+    parse_directives,
+    resolve_job_name,
+    script_options,
+    script_sbatch_tokens,
+    translate_local_paths,
 )
 
 logger = get_logger(__name__)
@@ -523,8 +527,6 @@ def _sbatch_with_config(
             except OSError:
                 script_text = None
         directives = parse_directives(script_text or "")
-        from srunx.cli._helpers.sbatch_helpers import script_sbatch_tokens
-
         raw_tokens = [
             t for line in script_sbatch_tokens(script_text or "") for t in line
         ]
@@ -570,8 +572,6 @@ def _sbatch_with_config(
     # $SRUNX_CODE_DIR: the project's code location on the target, so a script
     # can use the same paths from a mount or a snapshot (snapshot submission
     # overrides it with the snapshot path). srunx's value wins over --env.
-    from srunx.cli._helpers.sbatch_resolve import CODE_DIR_ENV, code_dir_for
-
     code_dir = None if snapshot_plan is not None else code_dir_for(cluster_name, script)
     if env_vars or code_dir:
         env_config["env_vars"] = {
@@ -649,7 +649,7 @@ def _sbatch_with_config(
         # -J > script's #SBATCH --job-name > script basename) so srunx's
         # display / history match the scheduler without a post-submit
         # query; ``inject_job_name`` rides along from the same resolution.
-        effective_name, inject_job_name = _resolve_job_name(
+        effective_name, inject_job_name = resolve_job_name(
             script,
             name,
             cli_name_explicit=name_explicit,
@@ -765,7 +765,6 @@ def _sbatch_with_config(
         )
         inherited = merge.args
         if load_settings().cluster(cluster_name).transport == "ssh":
-            from srunx.cli._helpers.sbatch_resolve import translate_local_paths
             from srunx.ssh.core.config import ConfigManager
 
             profile = ConfigManager().get_profile(cluster_name)

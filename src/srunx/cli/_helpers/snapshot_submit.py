@@ -14,14 +14,14 @@ from typing import Any
 import typer
 from rich.console import Console
 
-from srunx.cli._helpers.sbatch_helpers import (
-    last_option_value,
-    script_sbatch_tokens,
-)
-from srunx.cli._helpers.sbatch_resolve import has_clusters_option
 from srunx.cli._helpers.snapshot_gc import slurm_runner
 from srunx.common.exceptions import SbatchSubmitError, TransportError
 from srunx.common.logging import get_logger
+from srunx.runtime.sbatch.resolve import (
+    has_clusters_option,
+    last_option_value,
+    script_sbatch_tokens,
+)
 from srunx.snapshot import (
     SnapshotError,
     SnapshotPlan,
