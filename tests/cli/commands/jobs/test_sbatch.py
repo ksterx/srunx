@@ -779,7 +779,9 @@ class TestServiceErrorsMapToCliExits:
     ):
         from srunx.runtime.sbatch.errors import SbatchSubmissionError
 
-        result = self._invoke(runner, tmp_path, SbatchSubmissionError("remote exploded"))
+        result = self._invoke(
+            runner, tmp_path, SbatchSubmissionError("remote exploded")
+        )
         assert result.exit_code == 1
         assert "Error: remote exploded" in result.output
 

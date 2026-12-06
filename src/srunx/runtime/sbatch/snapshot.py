@@ -11,8 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-from srunx.common.exceptions import SbatchSubmitError
-from srunx.common.exceptions import TransportError
+from srunx.common.exceptions import SbatchSubmitError, TransportError
 from srunx.common.logging import get_logger
 from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
 from srunx.runtime.sbatch.request import SbatchEvent
