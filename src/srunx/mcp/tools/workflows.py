@@ -413,12 +413,9 @@ def _run_workflow_impl(
                 if pool is not None:
                     pool.close()
 
-        # Non-sweep path — mount-aware branch routes submission through a
-        # small SSH executor pool so WorkflowRunner's parallel execution
-        # (``ThreadPoolExecutor(max_workers=8)``) can submit concurrently
-        # against the remote cluster. The pool is closed in ``finally``.
-        pool = None
-        executor_factory = None
+        # Non-sweep path. The script-root guard runs first; a dry run then
+        # returns its preview before any SSH pool exists (no executor, no
+        # connection), loading the workflow without an executor factory.
         if adapter is not None and profile is not None:
             try:
                 guard_runner = WorkflowRunner.from_yaml(
@@ -428,6 +425,42 @@ def _run_workflow_impl(
                 _enforce_shell_script_roots(guard_runner.workflow, profile)
             except ValueError as exc:
                 return err(str(exc))
+
+        if dry_run:
+            runner = WorkflowRunner.from_yaml(
+                yaml_path,
+                args_override=args or None,
+                submission_context=submission_context,
+            )
+            jobs_to_execute = runner._get_jobs_to_execute(from_job, to_job, single_job)
+            jobs_info = []
+            for job in jobs_to_execute:
+                info: dict[str, Any] = {
+                    "name": job.name,
+                    "depends_on": job.depends_on,
+                }
+                if hasattr(job, "command"):
+                    cmd = job.command
+                    info["command"] = (
+                        cmd if isinstance(cmd, str) else " ".join(cmd or [])
+                    )
+                if hasattr(job, "script_path"):
+                    info["script_path"] = job.script_path
+                jobs_info.append(info)
+            return ok(
+                dry_run=True,
+                workflow=runner.workflow.name,
+                jobs_to_execute=jobs_info,
+                count=len(jobs_info),
+            )
+
+        # Mount-aware branch routes submission through a small SSH executor
+        # pool so WorkflowRunner's parallel execution
+        # (``ThreadPoolExecutor(max_workers=8)``) can submit concurrently
+        # against the remote cluster. The pool is closed in ``finally``.
+        pool = None
+        executor_factory = None
+        if adapter is not None and profile is not None:
             pool = SlurmSSHExecutorPool(
                 adapter.connection_spec,
                 callbacks=[],
@@ -443,31 +476,6 @@ def _run_workflow_impl(
                 executor_factory=executor_factory,
                 submission_context=submission_context,
             )
-
-            if dry_run:
-                jobs_to_execute = runner._get_jobs_to_execute(
-                    from_job, to_job, single_job
-                )
-                jobs_info = []
-                for job in jobs_to_execute:
-                    info: dict[str, Any] = {
-                        "name": job.name,
-                        "depends_on": job.depends_on,
-                    }
-                    if hasattr(job, "command"):
-                        cmd = job.command
-                        info["command"] = (
-                            cmd if isinstance(cmd, str) else " ".join(cmd or [])
-                        )
-                    if hasattr(job, "script_path"):
-                        info["script_path"] = job.script_path
-                    jobs_info.append(info)
-                return ok(
-                    dry_run=True,
-                    workflow=runner.workflow.name,
-                    jobs_to_execute=jobs_info,
-                    count=len(jobs_info),
-                )
 
             results = runner.run(
                 from_job=from_job, to_job=to_job, single_job=single_job

@@ -384,6 +384,115 @@ class TestRunWorkflowSweep:
         assert "python:" in result["error"]
 
 
+class TestRunWorkflowDryRunIsInert:
+    """``dry_run=True`` previews only: no rows, no pool, no run, no scheduler."""
+
+    @staticmethod
+    def _row_counts() -> tuple[int, int]:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            runs = conn.execute("SELECT COUNT(*) FROM workflow_runs").fetchone()[0]
+            sweeps = conn.execute("SELECT COUNT(*) FROM sweep_runs").fetchone()[0]
+        finally:
+            conn.close()
+        return runs, sweeps
+
+    def test_plain_local_dry_run_creates_nothing(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        with (
+            patch("srunx.runtime.workflow.runner.WorkflowRunner.run") as run,
+            patch("srunx.slurm.ssh_executor.SlurmSSHExecutorPool") as pool_cls,
+            patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls,
+        ):
+            result = run_workflow(str(yaml_path), dry_run=True, cluster="local")
+
+        assert result["success"] is True, result
+        assert result["dry_run"] is True
+        run.assert_not_called()
+        pool_cls.assert_not_called()
+        orch_cls.assert_not_called()
+        assert self._row_counts() == (0, 0)
+
+    def test_plain_ssh_dry_run_builds_no_pool(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        _write_user_config()
+        root = _write_project(tmp_path)
+        yaml_path = _write_workflow(tmp_path)
+
+        with (
+            patch("srunx.slurm.clients.ssh.SlurmSSHClient.__init__", return_value=None),
+            patch(
+                "srunx.slurm.clients.ssh.SlurmSSHClient.connection_spec",
+                new=MagicMock(),
+            ),
+            patch("srunx.slurm.ssh_executor.SlurmSSHExecutorPool") as pool_cls,
+            patch("srunx.runtime.workflow.runner.WorkflowRunner.run") as run,
+        ):
+            result = run_workflow(
+                str(yaml_path),
+                dry_run=True,
+                cluster="pyxis",
+                project=str(root),
+                mount="cookbook2",
+            )
+
+        assert result["success"] is True, result
+        assert result["dry_run"] is True
+        pool_cls.assert_not_called()
+        run.assert_not_called()
+        assert self._row_counts() == (0, 0)
+
+    def test_plain_ssh_dry_run_still_runs_script_root_guard(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        _write_user_config()
+        root = _write_project(tmp_path)
+        escape = tmp_path / "escape.sh"
+        escape.write_text("#!/bin/bash\necho hi\n")
+        wf = {
+            "name": "shell_wf",
+            "jobs": [{"name": "bad", "template": "shell", "script_path": str(escape)}],
+        }
+        yaml_path = tmp_path / "shell_wf.yaml"
+        yaml_path.write_text(yaml.dump(wf))
+
+        with (
+            patch("srunx.slurm.clients.ssh.SlurmSSHClient.__init__", return_value=None),
+            patch("srunx.slurm.ssh_executor.SlurmSSHExecutorPool") as pool_cls,
+        ):
+            result = run_workflow(
+                str(yaml_path),
+                dry_run=True,
+                cluster="pyxis",
+                project=str(root),
+                mount="cookbook2",
+            )
+
+        assert result["success"] is False
+        pool_cls.assert_not_called()
+
+    def test_sweep_dry_run_creates_nothing(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            result = run_workflow(
+                str(yaml_path),
+                sweep={"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2},
+                dry_run=True,
+                cluster="local",
+            )
+
+        assert result["success"] is True, result
+        orch_cls.assert_not_called()
+        assert self._row_counts() == (0, 0)
+
+
 class TestRunWorkflowBackwardCompat:
     def test_positional_only_call_still_works(
         self, tmp_path: Path, isolated_db: Path
