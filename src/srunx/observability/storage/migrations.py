@@ -873,6 +873,11 @@ def _split_sql_statements(sql: str) -> list[str]:
     return statements
 
 
+def _foreign_key_violations(conn: sqlite3.Connection) -> set[tuple[Any, ...]]:
+    """Return ``PRAGMA foreign_key_check`` rows as comparable tuples."""
+    return {tuple(r) for r in conn.execute("PRAGMA foreign_key_check").fetchall()}
+
+
 def _apply_fk_off_migration(conn: sqlite3.Connection, mig: Migration) -> bool:
     """Apply a table-rebuild migration atomically with foreign_keys OFF.
 
@@ -913,6 +918,16 @@ def _apply_fk_off_migration(conn: sqlite3.Connection, mig: Migration) -> bool:
                 if mig.name in _applied_names(conn):
                     conn.rollback()
                     return False
+                # Violations that already exist must not block an upgrade;
+                # only ones the migration itself introduces abort it.
+                before = _foreign_key_violations(conn)
+                if before:
+                    logger.warning(
+                        "Migration {}: {} pre-existing foreign key violation(s) "
+                        "left untouched",
+                        mig.name,
+                        len(before),
+                    )
                 for statement in _split_sql_statements(mig.sql):
                     conn.execute(statement)
                 conn.execute(
@@ -920,11 +935,10 @@ def _apply_fk_off_migration(conn: sqlite3.Connection, mig: Migration) -> bool:
                     "VALUES (?, ?, ?)",
                     (mig.version, mig.name, _now_iso()),
                 )
-                # A rebuild that left dangling references must not commit.
-                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
-                if violations:
+                introduced = _foreign_key_violations(conn) - before
+                if introduced:
                     raise sqlite3.IntegrityError(
-                        f"Migration {mig.name} left {len(violations)} "
+                        f"Migration {mig.name} introduced {len(introduced)} "
                         "foreign key violation(s)"
                     )
                 conn.commit()

@@ -204,22 +204,57 @@ class TestV7JobIdText:
         finally:
             conn.close()
 
-    def test_dangling_reference_aborts_migration(self, tmp_path: Path) -> None:
+    @staticmethod
+    def _insert_dangling_transition(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "INSERT INTO job_state_transitions (jobs_row_id, to_status, "
+            "observed_at, source) VALUES (999, 'RUNNING', "
+            "'2026-06-22T00:00:01Z', 'poller')"
+        )
+
+    def test_preexisting_dangling_reference_does_not_block_migration(
+        self, tmp_path: Path
+    ) -> None:
         conn = _v6_db(tmp_path / "v.db")
         try:
+            _insert_job(conn, 5)
             conn.execute("PRAGMA foreign_keys = OFF")
-            conn.execute(
-                "INSERT INTO job_state_transitions (jobs_row_id, to_status, "
-                "observed_at, source) VALUES (999, 'RUNNING', "
-                "'2026-06-22T00:00:01Z', 'poller')"
-            )
+            self._insert_dangling_transition(conn)
             conn.commit()
             conn.execute("PRAGMA foreign_keys = ON")
+            before = conn.execute("PRAGMA foreign_key_check").fetchall()
+            assert len(before) == 1
+
             v7 = next(m for m in MIGRATIONS if m.version == 7)
+            assert _apply_fk_off_migration(conn, v7) is True
+
+            cols = {r[1]: r[2] for r in conn.execute("PRAGMA table_info(jobs)")}
+            assert cols["job_id"] == "TEXT"
+            assert len(conn.execute("PRAGMA foreign_key_check").fetchall()) == 1
+        finally:
+            conn.close()
+
+    def test_introduced_violation_rolls_back(self, tmp_path: Path) -> None:
+        conn = _v6_db(tmp_path / "v.db")
+        try:
+            _insert_job(conn, 5)
+            conn.commit()
+            bad = Migration(
+                version=7,
+                name="v7_jobs_job_id_text",
+                sql=SCHEMA_V7
+                + "\nINSERT INTO job_state_transitions (jobs_row_id, to_status, "
+                "observed_at, source) VALUES (999, 'RUNNING', "
+                "'2026-06-22T00:00:01Z', 'poller');\n",
+                requires_fk_off=True,
+            )
             with pytest.raises(sqlite3.IntegrityError):
-                _apply_fk_off_migration(conn, v7)
+                _apply_fk_off_migration(conn, bad)
             cols = {r[1]: r[2] for r in conn.execute("PRAGMA table_info(jobs)")}
             assert cols["job_id"] == "INTEGER"
+            assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            names = {r[0] for r in conn.execute("SELECT name FROM schema_version")}
+            assert "v7_jobs_job_id_text" not in names
         finally:
             conn.close()
 
