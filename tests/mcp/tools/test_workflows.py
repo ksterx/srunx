@@ -1176,6 +1176,29 @@ class TestRunWorkflowParity:
         assert ctx.locked_mount_names == ("ml", "other")
         assert ssh.built[0]["pool_size"] == 2
 
+    def test_mount_held_by_another_run_is_busy_before_any_lock(self, ssh):
+        from srunx.runtime.workflow.background import REGISTRY, MountOwner
+
+        release = REGISTRY.claim_mount(
+            "pyxis",
+            "ml",
+            owner=MountOwner(tool="run_workflow", kind="workflow", run_id=4),
+        )
+        try:
+            result = self._call(ssh, sync=False)
+        finally:
+            release()
+        assert result["success"] is False
+        assert result["error_code"] == "mount_busy"
+        assert result["held_by"] == {
+            "tool": "run_workflow",
+            "kind": "workflow",
+            "run_id": 4,
+        }
+        assert ssh.sessions == []
+        ssh.executor.run.assert_not_called()
+        assert _rows("SELECT id FROM workflow_runs") == []
+
     def test_dry_run_takes_no_lock_and_opens_no_transport(self, ssh):
         result = self._call(ssh, dry_run=True)
         assert result["success"] is True, result

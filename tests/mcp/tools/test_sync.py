@@ -1236,3 +1236,180 @@ class TestRealProjectMounts:
         missing = inspect_mount(cluster="prod", project=PROJECT, mount="nope")
         assert missing["success"] is False
         assert "proj" in missing["error"]
+
+
+class TestSyncHeldMount:
+    """``sync_files`` on a mount a background ``run_workflow`` holds fails at once.
+
+    The holder is a real ``run_workflow`` (real transport, scopes and sync
+    session; SSH / SLURM I/O faked) so the claim's lifetime is the one the
+    tool really produces.
+    """
+
+    @pytest.fixture
+    def holder(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import contextlib
+        import functools
+        import threading
+        from types import SimpleNamespace
+
+        import anyio
+        import yaml
+
+        from srunx.domain import JobStatus
+        from srunx.mcp.tools.workflows import run_workflow
+        from srunx.observability.storage.connection import init_db
+        from tests.mcp.tools.test_workflows import _write_project, _write_user_config
+
+        init_db()
+        _write_user_config("[sync]\nowner_check = false\n")
+        root = _write_project(tmp_path, name="cookbook2")
+        script = root / "step.sbatch"
+        script.write_text("#!/bin/bash\necho hi\n")
+        wf = tmp_path / "shell.yaml"
+        wf.write_text(
+            yaml.dump(
+                {"name": "shell_wf", "jobs": [{"name": "a", "path": str(script)}]}
+            )
+        )
+
+        state = SimpleNamespace(
+            in_rsync=threading.Event(),
+            release_rsync=threading.Event(),
+            rsync_error=None,
+            in_job=threading.Event(),
+            release_job=threading.Event(),
+        )
+        state.release_job.set()  # jobs finish at once unless a test blocks them
+
+        def fake_rsync(profile: object, name: str, **_kw: object) -> None:
+            state.in_rsync.set()
+            assert state.release_rsync.wait(10), "rsync never released"
+            if state.rsync_error is not None:
+                raise state.rsync_error
+
+        for target in ("build_rsync_client", "snapshot_local", "record_upload"):
+            monkeypatch.setattr(f"srunx.sync.service.{target}", MagicMock())
+        monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", fake_rsync)
+
+        def fake_job_run(job, **_kw):
+            state.in_job.set()
+            assert state.release_job.wait(10), "job never released"
+            job.job_id = 3
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = MagicMock(name="executor")
+        executor.run.side_effect = fake_job_run
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            patch("srunx.slurm.clients.ssh.SlurmSSHClient.__init__", return_value=None)
+        )
+        stack.enter_context(
+            patch(
+                "srunx.slurm.clients.ssh.SlurmSSHClient.connection_spec",
+                new=MagicMock(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "srunx.slurm.clients.ssh.SlurmSSHClient.disconnect", new=lambda s: None
+            )
+        )
+        pool_cls = stack.enter_context(
+            patch("srunx.slurm.ssh_executor.SlurmSSHExecutorPool")
+        )
+        pool_cls.return_value.lease.side_effect = lambda: contextlib.nullcontext(
+            executor
+        )
+
+        def start(**kw: object) -> dict:
+            return anyio.run(
+                functools.partial(
+                    run_workflow, str(wf), cluster="pyxis", project=str(root), **kw
+                )
+            )
+
+        state.start = start
+        state.root = str(root)
+        with stack:
+            yield state
+            state.release_rsync.set()
+            state.release_job.set()
+
+    @staticmethod
+    def _sync(holder) -> dict:
+        rsync = _rsync_returning()
+        with patch("srunx.sync.mount_helpers.build_rsync_client", return_value=rsync):
+            return sync_files(
+                cluster="pyxis", project=holder.root, mount="cookbook2", dry_run=True
+            )
+
+    @staticmethod
+    def _done(run_id: int) -> None:
+        from srunx.runtime.workflow.background import REGISTRY
+
+        run = REGISTRY.get("workflow", run_id)
+        assert run is not None and run.done.wait(10)
+
+    def test_busy_while_holder_is_still_syncing(self, holder) -> None:
+        import threading
+
+        results: list[dict] = []
+        thread = threading.Thread(
+            target=lambda: results.append(
+                holder.start(sync=True, approve_new_target=True)
+            )
+        )
+        thread.start()
+        try:
+            assert holder.in_rsync.wait(10)
+            result = self._sync(holder)  # the holder is blocked inside rsync
+        finally:
+            holder.release_rsync.set()
+            thread.join(10)
+        assert result["success"] is False
+        assert result["error_code"] == "mount_busy"
+        assert result["held_by"] == {
+            "tool": "run_workflow",
+            "kind": None,
+            "run_id": None,
+        }
+        assert results and results[0]["success"] is True, results
+        self._done(results[0]["run_id"])
+
+    def test_busy_while_run_is_executing(self, holder) -> None:
+        holder.release_job.clear()
+        started = holder.start(sync=False, wait_seconds=0)
+        assert started["success"] is True, started
+        try:
+            assert holder.in_job.wait(10)
+            result = self._sync(holder)
+        finally:
+            holder.release_job.set()
+        self._done(started["run_id"])
+        assert result["error_code"] == "mount_busy"
+        assert result["held_by"] == {
+            "tool": "run_workflow",
+            "kind": "workflow",
+            "run_id": started["run_id"],
+        }
+        assert started["held_mounts"] == ["cookbook2"]
+
+    def test_free_after_run_ends(self, holder) -> None:
+        started = holder.start(sync=False, wait_seconds=10)
+        assert started["finished"] is True, started
+        result = self._sync(holder)
+        assert result["success"] is True, result
+
+    @pytest.mark.parametrize("where", ["rsync", "after_lock"])
+    def test_free_after_holder_preflight_failure(self, holder, where: str) -> None:
+        if where == "rsync":
+            holder.rsync_error = RuntimeError("rsync exited 23")
+            holder.release_rsync.set()
+            failed = holder.start(sync=True, approve_new_target=True)
+        else:
+            failed = holder.start(sync=False, from_job="no_such_job")
+        assert failed["success"] is False, failed
+        result = self._sync(holder)
+        assert result["success"] is True, result

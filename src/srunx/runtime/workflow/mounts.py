@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -117,6 +118,7 @@ def hold_workflow_mounts(
     explicit_mounts: list[MountConfig] | None = None,
     assume_yes: bool = False,
     on_event: Callable[[MountEvent], None] | None = None,
+    on_locked: Callable[[str], Callable[[], None]] | None = None,
 ) -> Iterator[tuple[str, ...]]:
     """Lock every mount the workflow touches for the whole ``with`` body.
 
@@ -127,6 +129,9 @@ def hold_workflow_mounts(
 
     Sweep callers pass ``explicit_mounts`` (the union across cells) instead of
     having the single workflow scanned.
+
+    ``on_locked(mount_name)`` runs as each lock is acquired, before its
+    rsync; the callable it returns runs just before that lock is released.
 
     Raises:
         SyncNotApprovedError: a first sync target needs approval and none was
@@ -153,6 +158,9 @@ def hold_workflow_mounts(
         # ``yield`` must surface its own failures verbatim.
         try:
             for mount in mounts:
+                hook: dict[str, Any] = {}
+                if on_locked is not None:
+                    hook["on_locked"] = functools.partial(on_locked, mount.name)
                 outcome = stack.enter_context(
                     mount_sync_session(
                         profile_name=rt.profile_name,
@@ -161,6 +169,7 @@ def hold_workflow_mounts(
                         config=config.sync,
                         sync_required=sync_required,
                         assume_yes=assume_yes,
+                        **hook,
                     )
                 )
                 if on_event is not None:

@@ -132,6 +132,32 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     return err(message, code="internal_error")
 
 
+def mount_busy(profile: str, mount: str) -> dict[str, Any] | None:
+    """``mount_busy`` error when a background run in this server holds the mount.
+
+    Checked before the per-mount flock is tried, so the caller fails at once
+    instead of waiting for the lock timeout. ``held_by`` names the holder
+    (``kind`` / ``run_id`` are ``null`` while it is still in its sync /
+    pre-flight phase).
+    """
+    from srunx.runtime.workflow.background import REGISTRY
+
+    owner = REGISTRY.holder_of(profile, mount)
+    if owner is None:
+        return None
+    what = (
+        f"{owner.kind} run {owner.run_id}"
+        if owner.run_id is not None
+        else f"a {owner.tool} call that is still syncing"
+    )
+    return err(
+        f"Mount {mount!r} on {profile} is held by {what}. Wait for it to "
+        "finish (get_workflow_run) or cancel it (cancel_workflow_run).",
+        code="mount_busy",
+        held_by=owner.to_dict(),
+    )
+
+
 def validate_job_id(job_id: str) -> str:
     """Validate a SLURM job ID: ``12345``, array task ``12345_1`` or range ``12345_[1-5]``."""
     try:

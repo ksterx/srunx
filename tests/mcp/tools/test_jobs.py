@@ -1576,3 +1576,69 @@ class TestWaitForJob:
         with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
             result = self._call(job_id="9", cluster="prod", timeout_seconds=1)
         assert result["error_code"] == "submit_failed"
+
+
+class TestSubmitJobHeldMount:
+    """A background run holding the script's mount → ``mount_busy`` at once."""
+
+    @staticmethod
+    def _claim(owner):
+        from srunx.runtime.workflow.background import REGISTRY
+
+        return REGISTRY.claim_mount("gold", "ml", owner=owner)
+
+    def test_busy_mount_fails_fast_without_touching_the_lock(self, ssh, monkeypatch):
+        from srunx.runtime.workflow.background import MountOwner
+
+        flock = MagicMock(side_effect=AssertionError("flock must not be tried"))
+        monkeypatch.setattr("srunx.sync.service.acquire_sync_lock", flock)
+        release = self._claim(MountOwner(tool="run_workflow", kind="sweep", run_id=12))
+        try:
+            result = ssh.call(sync=False)
+        finally:
+            release()
+        assert result["success"] is False
+        assert result["error_code"] == "mount_busy"
+        assert result["held_by"] == {
+            "tool": "run_workflow",
+            "kind": "sweep",
+            "run_id": 12,
+        }
+        flock.assert_not_called()
+        ssh.rt.job_ops.submit_remote_sbatch.assert_not_called()
+        assert ssh.rsync == []
+
+    def test_other_mounts_and_temp_uploads_are_not_affected(self, ssh, tmp_path):
+        from srunx.runtime.workflow.background import REGISTRY, MountOwner
+
+        release = REGISTRY.claim_mount(
+            "gold", "other", owner=MountOwner(tool="run_workflow")
+        )
+        try:
+            in_place = ssh.call(sync=False)
+        finally:
+            release()
+        assert in_place["success"] is True, in_place
+
+        release = self._claim(MountOwner(tool="run_workflow"))
+        try:
+            outside = _script(tmp_path / "elsewhere", name="o.sh")
+            ssh.rt.job_ops.submit.side_effect = lambda job, **kw: (
+                setattr(job, "job_id", "9") or job
+            )
+            result = _call(ssh.rt, cluster="gold", script_path=str(outside))
+        finally:
+            release()
+        assert result["success"] is True, result
+        assert result["route"] == "temp_upload"
+
+    def test_dry_run_is_not_blocked(self, ssh):
+        from srunx.runtime.workflow.background import MountOwner
+
+        release = self._claim(MountOwner(tool="run_workflow"))
+        try:
+            result = ssh.call(sync=False, dry_run=True)
+        finally:
+            release()
+        assert result["success"] is True, result
+        assert result["dry_run"] is True

@@ -22,6 +22,7 @@ from srunx.mcp.helpers import (
     err,
     error_from_exception,
     job_to_dict,
+    mount_busy,
     ok,
     validate_job_id,
 )
@@ -180,6 +181,9 @@ def submit_job(
             plan, config = _plan_request(request, rt, cluster=cluster, unset=unset)
             if dry_run:
                 return _dry_run_response(plan, rt)
+            busy = _held_mount(plan, rt)
+            if busy is not None:
+                return busy
             _require_sync_approval(plan, rt, approve_new_target=approve_new_target)
             result = submit_sbatch(plan, rt, assume_yes=approve_new_target)
             response = ok(
@@ -286,6 +290,14 @@ def _plan_request(
             param_hint="work_dir",
         )
     return plan, config
+
+
+def _held_mount(plan: SbatchPlan, rt: Any) -> dict[str, Any] | None:
+    """``mount_busy`` when the in-place mount is held by a background run."""
+    mount = plan.in_place_mount
+    if plan.transport != "ssh" or plan.snapshot_plan is not None or mount is None:
+        return None
+    return mount_busy(rt.profile_name or plan.cluster_name, mount.name)
 
 
 def _sync_needed(plan: SbatchPlan) -> bool:

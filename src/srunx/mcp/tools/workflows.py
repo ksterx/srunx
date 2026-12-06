@@ -24,6 +24,7 @@ from srunx.mcp.app import mcp
 from srunx.mcp.helpers import (
     err,
     error_from_exception,
+    mount_busy,
     ok,
     reject_python_in_workflow,
     reject_python_prefix,
@@ -723,6 +724,7 @@ def _prepare_launch(
     import dataclasses
 
     from srunx.mcp.transport import MCP_POLICY
+    from srunx.runtime.workflow.background import REGISTRY, MountOwner
     from srunx.runtime.workflow.mounts import (
         hold_workflow_mounts,
         in_place_context,
@@ -824,11 +826,20 @@ def _prepare_launch(
         submission_context = rt.submission_context
 
     locked_names: tuple[str, ...] = ()
+    # Registered as each mount lock is taken (before its rsync) and removed
+    # just before that lock is released, so other tool calls on the mount
+    # fail fast with ``mount_busy``; kind / run_id are filled in once the
+    # rows exist.
+    owner = MountOwner(tool="run_workflow")
     if rt is not None:
         if sweep_spec is not None:
             mounts_for_hold = sweep_locked_mounts(rt, prepared.cell_args, yaml_file)
         else:
             mounts_for_hold = touched_mounts(rt, guard_workflow)
+        for held_mount in mounts_for_hold:
+            busy = mount_busy(cluster_name, held_mount.name)
+            if busy is not None:
+                return busy
         sync_flag = resolve_sync_flag(sync)
         _require_workflow_sync_approval(
             rt,
@@ -843,6 +854,9 @@ def _prepare_launch(
                 sync_required=sync_flag,
                 explicit_mounts=mounts_for_hold if sweep_spec is not None else None,
                 assume_yes=approve_new_target,
+                on_locked=lambda name: REGISTRY.claim_mount(
+                    cluster_name, name, owner=owner
+                ),
             )
         )
     held = tuple((cluster_name, name) for name in locked_names)
@@ -877,6 +891,7 @@ def _prepare_launch(
             sweep_run_id = orchestrator.materialize()
             state.created = ("sweep", sweep_run_id)
             stack.callback(acquire_run_lock("sweep", sweep_run_id).release)
+        owner.kind, owner.run_id = "sweep", sweep_run_id
         _record_target(
             "sweep",
             sweep_run_id,
@@ -923,6 +938,7 @@ def _prepare_launch(
         )
         state.created = ("workflow", run_id)
         stack.callback(acquire_run_lock("workflow", run_id).release)
+    owner.kind, owner.run_id = "workflow", run_id
     _record_target(
         "workflow",
         run_id,

@@ -184,3 +184,68 @@ class TestEnsureMountSynced:
                     mount=profile.mounts[0],
                     config=SyncDefaults(owner_check=False),
                 )
+
+
+class TestMountSyncSessionOnLocked:
+    """``on_locked`` runs once the lock is held, before rsync; its release
+    runs before the lock is released, on success and on rsync failure."""
+
+    @staticmethod
+    def _lock_free() -> bool:
+        from srunx.sync.lock import SyncLockTimeoutError, acquire_sync_lock
+
+        try:
+            with acquire_sync_lock("p", "ml", timeout=0.05):
+                return True
+        except SyncLockTimeoutError:
+            return False
+
+    @pytest.mark.parametrize("rsync_fails", [False, True])
+    def test_claim_spans_the_lock(self, tmp_path: Path, rsync_fails: bool) -> None:
+        from srunx.sync.service import mount_sync_session
+
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+        events: list[tuple[str, bool]] = []
+
+        def on_locked():
+            events.append(("claimed", self._lock_free()))
+
+            def release() -> None:
+                events.append(("released", self._lock_free()))
+
+            return release
+
+        def rsync(*_a: object, **_kw: object) -> None:
+            events.append(("rsync", self._lock_free()))
+            if rsync_fails:
+                raise RuntimeError("rsync exited 23")
+
+        with (
+            patch("srunx.sync.service.sync_mount_by_name", side_effect=rsync),
+            patch("srunx.sync.service.build_rsync_client"),
+            patch("srunx.sync.service.snapshot_local"),
+            patch("srunx.sync.service.record_upload"),
+        ):
+            session = mount_sync_session(
+                profile_name="p",
+                profile=profile,
+                mount=profile.mounts[0],
+                config=SyncDefaults(owner_check=False, warn_dirty=False),
+                sync_required=True,
+                assume_yes=True,
+                on_locked=on_locked,
+            )
+            if rsync_fails:
+                with pytest.raises(RuntimeError), session:
+                    pass
+            else:
+                with session:
+                    events.append(("body", self._lock_free()))
+
+        expected = [("claimed", False), ("rsync", False)]
+        if not rsync_fails:
+            expected.append(("body", False))
+        assert events == [*expected, ("released", False)]
+        assert self._lock_free()

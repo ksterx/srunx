@@ -39,7 +39,7 @@ from dataclasses import replace
 from typing import Any
 
 from srunx.mcp.app import blocking_tool
-from srunx.mcp.helpers import err, ok
+from srunx.mcp.helpers import err, mount_busy, ok
 from srunx.sync.rsync import unescape_rsync_path
 
 # rsync's ``--itemize-changes`` marks a removal with the literal pseudo-flag
@@ -535,6 +535,9 @@ def sync_files(
         extra_excludes = _check_excludes(exclude)
 
         pname, profile, mount_cfg = _resolve_mount(cluster, mount, project)
+        busy = mount_busy(pname, mount_cfg.name)
+        if busy is not None:
+            return busy
         if not dry_run and not pull:
             from srunx.sync.approval import ensure_approved
 

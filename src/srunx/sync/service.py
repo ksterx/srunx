@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,6 +110,7 @@ def mount_sync_session(
     verbose: bool = False,
     verify_paths: list[str] | None = None,
     assume_yes: bool = False,
+    on_locked: Callable[[], Callable[[], None]] | None = None,
 ) -> Iterator[SyncOutcome]:
     """Acquire the per-mount lock, optionally rsync, hold lock until exit.
 
@@ -129,6 +130,9 @@ def mount_sync_session(
     per-machine ownership marker check (#137 part 4) so the user can
     intentionally take over a mount that another workstation
     previously synced.
+    ``on_locked`` is called right after the lock is taken, before any rsync;
+    the callable it returns is called just before the lock is released, on
+    every exit path (the MCP server registers the mount as busy with it).
     ``verbose=True`` forwards into the underlying rsync call so
     per-file progress streams to stderr (#137 part 3).
 
@@ -180,9 +184,14 @@ def mount_sync_session(
                     logger.warning(msg)
                     warnings.append(msg)
 
-    with acquire_sync_lock(
-        profile_name, mount.name, timeout=config.lock_timeout_seconds
+    with (
+        acquire_sync_lock(
+            profile_name, mount.name, timeout=config.lock_timeout_seconds
+        ),
+        contextlib.ExitStack() as held,
     ):
+        if on_locked is not None:
+            held.callback(on_locked())
         if sync_required:
             # Owner-marker check runs INSIDE the lock so two racing
             # workstations can't both pass the check and then both
