@@ -227,7 +227,7 @@ def gc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         return state["store"]
 
     monkeypatch.setattr("srunx.cli.commands.snapshot.resolve_transport", fake_rt)
-    monkeypatch.setattr("srunx.cli.commands.snapshot.query_job_states", fake_query)
+    monkeypatch.setattr("srunx.snapshot.gc.query_job_states", fake_query)
     monkeypatch.setattr(
         "srunx.cli.commands.snapshot._build_inventory_store", fake_build
     )

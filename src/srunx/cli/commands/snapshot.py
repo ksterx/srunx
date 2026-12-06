@@ -12,7 +12,6 @@ from srunx.cli._helpers.snapshot_gc import (
     list_as_json,
     render_list_table,
     render_plan,
-    slurm_runner,
 )
 from srunx.cli._helpers.transport import resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
@@ -28,16 +27,12 @@ from srunx.snapshot import (
     parse_duration,
     plan_snapshot,
 )
-from srunx.snapshot.inventory import Inventory
-from srunx.snapshot.job_states import JobStateReport, query_job_states
+from srunx.snapshot.gc import build_inventory_store, job_report
 from srunx.snapshot.prune import (
     DEFAULT_OLDER_THAN,
     PrunePolicy,
-    job_ids_to_query,
-    needs_scheduler,
     targets_for,
 )
-from srunx.snapshot.remote import RemoteSnapshotStore, literal_root_conflict
 
 if TYPE_CHECKING:
     from srunx.ssh.core.config import ServerProfile
@@ -66,30 +61,10 @@ def _require_ssh_profile(rt: Any, command: str) -> tuple[str, "ServerProfile"]:
 
 def _build_inventory_store(profile: "ServerProfile") -> InventoryStore:
     """Literal root/mount conflicts exit 2 before any remote call."""
-    mounts = [m.remote for m in profile.mounts]
-    conflict = literal_root_conflict(profile.snapshot_root, mounts)
-    if conflict:
-        raise typer.BadParameter(conflict)
-    from srunx.sync.mount_helpers import build_rsync_client
-
-    return InventoryStore(
-        RemoteSnapshotStore(
-            build_rsync_client(profile),
-            snapshot_root=profile.snapshot_root,
-            mounts=mounts,
-        )
-    )
-
-
-def _empty_report() -> JobStateReport:
-    return JobStateReport(now=None, min_job_age=None, queue=(), states={}, error=None)
-
-
-def _job_report(rt: Any, inventory: Inventory) -> JobStateReport:
-    """Ask the scheduler whenever there is a snapshot or lease to judge."""
-    if not needs_scheduler(inventory):
-        return _empty_report()
-    return query_job_states(job_ids_to_query(inventory), slurm_runner(rt))
+    try:
+        return build_inventory_store(profile)
+    except SnapshotValidationError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @snapshot_app.command("create")
@@ -166,7 +141,7 @@ def snapshot_list(
         store = _build_inventory_store(server_profile)
         try:
             inventory = store.read(with_size=size)
-            jobs = _job_report(rt, inventory)
+            jobs = job_report(rt, inventory)
         except SnapshotValidationError as exc:
             raise typer.BadParameter(str(exc)) from exc
         except (SnapshotError, TransportError) as exc:
@@ -235,7 +210,7 @@ def snapshot_prune(
         store = _build_inventory_store(server_profile)
         try:
             inventory = store.read()
-            jobs = _job_report(rt, inventory)
+            jobs = job_report(rt, inventory)
             check_min_job_age(older_seconds, jobs.min_job_age)
         except SnapshotValidationError as exc:
             raise typer.BadParameter(str(exc), param_hint="--older-than") from exc

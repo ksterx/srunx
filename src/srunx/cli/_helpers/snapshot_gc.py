@@ -8,22 +8,27 @@ Pure presentation plus the per-repo deletion loop; all decisions come from
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Protocol
+from typing import Protocol
 
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
 from srunx.snapshot.errors import SnapshotError, SnapshotRemoteError
+from srunx.snapshot.gc import (  # noqa: F401 - list_as_json / slurm_runner re-exported for callers
+    last_requested,
+    leases_for,
+    list_as_json,
+    slurm_runner,
+    snapshot_state,
+)
 from srunx.snapshot.inventory import (
     Inventory,
     LeaseRecord,
     PruneRepoResult,
     PruneTarget,
-    RepoInventory,
-    SnapshotRecord,
 )
-from srunx.snapshot.job_states import JobState, JobStateReport, SlurmExecute
+from srunx.snapshot.job_states import JobState, JobStateReport
 from srunx.snapshot.prune import (
     PrunePlan,
     PrunePolicy,
@@ -41,23 +46,6 @@ class Pruner(Protocol):
     ) -> PruneRepoResult: ...
 
 
-def slurm_runner(rt: Any) -> SlurmExecute | None:
-    """The SSH client's SLURM command runner, or None when the transport has none."""
-    return getattr(rt.job_ops, "run_slurm_command", None)
-
-
-def _state_of(snap: SnapshotRecord) -> str:
-    if snap.has_tree and snap.has_marker and snap.intact:
-        return "complete"
-    if snap.has_tree:
-        return "incomplete"
-    return "missing"
-
-
-def _last_requested(snap: SnapshotRecord) -> int | None:
-    return snap.marker_mtime if snap.has_marker else snap.tree_mtime
-
-
 def _age_text(now: int | None, then: int | None) -> str:
     if now is None or then is None:
         return "-"
@@ -70,10 +58,6 @@ def _job_text(job: JobState | None) -> str:
     if job.kind == "terminal":
         return f"{job.state} (finished)"
     return str(job.state)
-
-
-def _leases_for(repo: RepoInventory, sha: str) -> list[LeaseRecord]:
-    return [r for r in repo.leases if r.lease is not None and r.lease.sha == sha]
 
 
 def _lease_text(rec: LeaseRecord, jobs: JobStateReport) -> str:
@@ -119,13 +103,13 @@ def render_list_table(
         table.add_column("Referenced by job")
         for snap in repo.snapshots:
             leases = "\n".join(
-                escape(_lease_text(r, jobs)) for r in _leases_for(repo, snap.sha)
+                escape(_lease_text(r, jobs)) for r in leases_for(repo, snap.sha)
             )
             refs = referencing_jobs(repo.repo_id, snap.sha, jobs.queue)
             row = [
                 snap.sha[:12],
-                _state_of(snap),
-                _age_text(inventory.now, _last_requested(snap)),
+                snapshot_state(snap),
+                _age_text(inventory.now, last_requested(snap)),
             ]
             if show_size:
                 row.append("-" if snap.size_kb is None else str(snap.size_kb))
@@ -144,86 +128,6 @@ def render_list_table(
             console.print(escape(f"  unrecognised entry: {name}"), style="dim")
     for name in inventory.stray:
         console.print(escape(f"unrecognised entry in the root: {name}"), style="dim")
-
-
-def _job_json(job: JobState | None) -> dict[str, Any] | None:
-    if job is None:
-        return None
-    return {
-        "kind": job.kind,
-        "state": job.state,
-        "ended_at": job.ended_at,
-        "cluster": job.cluster,
-        "source": job.source,
-    }
-
-
-def list_as_json(inventory: Inventory, jobs: JobStateReport) -> dict[str, Any]:
-    """Every field, whatever the table shows."""
-    repos: list[dict[str, Any]] = []
-    for repo in inventory.repos:
-        snaps: list[dict[str, Any]] = []
-        for snap in repo.snapshots:
-            leases = []
-            for rec in _leases_for(repo, snap.sha):
-                lease = rec.lease
-                assert lease is not None
-                leases.append(
-                    {
-                        "lease_id": lease.lease_id,
-                        "state": lease.state,
-                        "job_id": lease.job_id,
-                        "profile": lease.profile,
-                        "cluster": lease.cluster,
-                        "created_at": lease.created_at,
-                        "bound_at": lease.bound_at,
-                        "mtime": rec.mtime,
-                        "job": _job_json(
-                            jobs.states.get(lease.job_id)
-                            if lease.job_id is not None
-                            else None
-                        ),
-                    }
-                )
-            snaps.append(
-                {
-                    "sha": snap.sha,
-                    "state": _state_of(snap),
-                    "last_requested": _last_requested(snap),
-                    "marker_mtime": snap.marker_mtime,
-                    "tree_mtime": snap.tree_mtime,
-                    "size_kb": snap.size_kb,
-                    "leases": leases,
-                    "referenced_by": list(
-                        referencing_jobs(repo.repo_id, snap.sha, jobs.queue)
-                    ),
-                }
-            )
-        repos.append(
-            {
-                "repo_id": repo.repo_id,
-                "repo_dir": repo.repo_dir,
-                "skipped": repo.skipped,
-                "locked_since": repo.locked_since,
-                "snapshots": snaps,
-                "unreadable_leases": [
-                    {"filename": r.filename, "error": r.error, "mtime": r.mtime}
-                    for r in repo.leases
-                    if r.lease is None
-                ],
-                "trash": list(repo.trash),
-                "stray": list(repo.stray),
-            }
-        )
-    return {
-        "root": inventory.root,
-        "exists": inventory.exists,
-        "now": inventory.now,
-        "scheduler_error": jobs.error,
-        "min_job_age": jobs.min_job_age,
-        "repos": repos,
-        "stray": list(inventory.stray),
-    }
 
 
 def render_plan(console: Console, plan: PrunePlan, policy: PrunePolicy) -> None:
