@@ -566,7 +566,7 @@ def get_job_logs(
                     offset=offsets[name],
                     max_bytes=max_bytes,
                     tail_lines=tail_lines if offsets[name] == 0 else None,
-                    follow_symlinks=rt.transport_type != "local",
+                    local=rt.transport_type == "local",
                 )
                 result[name] = {
                     "path": path,

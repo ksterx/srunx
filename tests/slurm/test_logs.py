@@ -332,14 +332,66 @@ class TestLocalRunnerQuoting:
         assert not (tmp_path / "pwned2").exists()
         assert not (tmp_path / "x").exists()
 
-    def test_symlink_refused_when_not_following(self, tmp_path):
+
+class TestReadLogLocalInProcess:
+    """local=True reads in-process with O_NOFOLLOW (no argv, no check gap)."""
+
+    @staticmethod
+    def _no_run(argv):
+        raise AssertionError(f"local read must not run commands: {argv}")
+
+    def test_symlink_refused(self, tmp_path):
         from srunx.slurm.logs import LogUnreadableError, read_log
 
         target = tmp_path / "secret"
         target.write_text("secret")
         link = tmp_path / "job_1.log"
         link.symlink_to(target)
-        run = self._local_runner()
-        assert read_log(str(link), run).content == "secret"
         with pytest.raises(LogUnreadableError, match="symlink"):
-            read_log(str(link), run, follow_symlinks=False)
+            read_log(str(link), self._no_run, local=True)
+
+    def test_regular_file_with_odd_name_is_read(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "we ird; $(touch pwned).out"
+        f.write_text("payload")
+        r = read_log(str(f), self._no_run, local=True)
+        assert (r.content, r.next_offset, r.truncated, r.size) == (
+            "payload",
+            7,
+            False,
+            7,
+        )
+        assert not (tmp_path / "pwned").exists()
+
+    def test_forward_bounds(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("0123456789")
+        r = read_log(str(f), self._no_run, local=True, offset=2, max_bytes=3)
+        assert (r.content, r.next_offset, r.truncated) == ("234", 5, True)
+        r = read_log(str(f), self._no_run, local=True, offset=50)
+        assert (r.content, r.next_offset, r.truncated) == ("", 10, False)
+
+    def test_tail_lines_and_byte_cap(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("".join(f"line{i}\n" for i in range(10)))
+        r = read_log(str(f), self._no_run, local=True, tail_lines=3)
+        assert r.content == "line7\nline8\nline9\n"
+        assert (r.truncated, r.next_offset) == (True, r.size)
+        r = read_log(str(f), self._no_run, local=True, tail_lines=100, max_bytes=12)
+        assert r.content == "line8\nline9\n"[-len(r.content) :]
+        assert len(r.content) <= 12 and r.truncated
+
+    def test_empty_and_missing(self, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        f = tmp_path / "e.out"
+        f.write_text("")
+        r = read_log(str(f), self._no_run, local=True)
+        assert (r.content, r.size) == ("", 0)
+        with pytest.raises(LogUnreadableError):
+            read_log(str(tmp_path / "nope"), self._no_run, local=True)

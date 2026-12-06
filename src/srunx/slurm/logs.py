@@ -14,6 +14,8 @@ interpreted by a shell.
 
 from __future__ import annotations
 
+import errno
+import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -349,6 +351,42 @@ def _checked(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, str, int]:
         return "", str(exc), 1
 
 
+def _read_local(
+    path: str, *, offset: int, max_bytes: int, tail_lines: int | None
+) -> LogRead:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        # ELOOP is what O_NOFOLLOW reports for a symlink.
+        if exc.errno == errno.ELOOP:
+            raise LogUnreadableError(path, "refusing to follow a symlink") from exc
+        raise LogUnreadableError(path, exc.strerror or str(exc)) from exc
+    try:
+        with os.fdopen(fd, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size == 0:
+                return LogRead("", 0, False, 0)
+            if tail_lines is not None:
+                f.seek(max(0, size - max_bytes))
+                data = f.read(max_bytes)
+                cut = size > max_bytes
+                lines = data.splitlines(keepends=True)
+                if len(lines) > tail_lines:
+                    data = b"".join(lines[-tail_lines:])
+                    cut = True
+                return LogRead(data.decode("utf-8", "replace"), size, cut, size)
+            if offset >= size:
+                return LogRead("", size, False, size)
+            f.seek(offset)
+            data = f.read(max_bytes)
+            next_offset = offset + len(data)
+            return LogRead(
+                data.decode("utf-8", "replace"), next_offset, next_offset < size, size
+            )
+    except OSError as exc:
+        raise LogUnreadableError(path, exc.strerror or str(exc)) from exc
+
+
 def read_log(
     path: str,
     run_cmd: RunCmd,
@@ -356,7 +394,7 @@ def read_log(
     offset: int = 0,
     max_bytes: int = 65536,
     tail_lines: int | None = None,
-    follow_symlinks: bool = True,
+    local: bool = False,
 ) -> LogRead:
     """Read at most *max_bytes* of *path*, capped where the file lives.
 
@@ -366,9 +404,10 @@ def read_log(
     *offset* onward are returned. ``truncated`` is true when more data
     remains (forward read) or was dropped (tail read).
 
-    ``follow_symlinks=False`` refuses a path whose final component is a
-    symlink (the local reader's equivalent of ``O_NOFOLLOW``; the check and
-    the read are separate commands, so it is not race-free).
+    ``local=True`` reads the file in this process with ``O_NOFOLLOW`` (a
+    symlink as the final component is refused, with no gap between check and
+    open) and applies the bounds in Python; *run_cmd* is not used. Otherwise
+    the bounds are applied by argv commands run through *run_cmd*.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -377,10 +416,10 @@ def read_log(
     if tail_lines is not None and tail_lines <= 0:
         raise ValueError("tail_lines must be positive")
 
-    if not follow_symlinks:
-        _, _, link_rc = _checked(run_cmd, ["test", "-L", path])
-        if link_rc == 0:
-            raise LogUnreadableError(path, "refusing to follow a symlink")
+    if local:
+        return _read_local(
+            path, offset=offset, max_bytes=max_bytes, tail_lines=tail_lines
+        )
 
     out, err, rc = _checked(run_cmd, ["wc", "-c", "--", path])
     if rc != 0:
