@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from srunx.mcp.tools.snapshots import snapshot_create, snapshot_list
+from srunx.mcp.tools.snapshots import (
+    plan_snapshot_prune,
+    prune_snapshots,
+    snapshot_create,
+    snapshot_list,
+)
 from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
+from srunx.snapshot.inventory import PruneRepoResult
 from tests.snapshot.test_prune import SHA, inv, repo, report, snap
 
 
@@ -199,3 +206,150 @@ class TestSnapshotList:
 
     def test_cluster_required(self):
         assert snapshot_list(cluster=None)["error_code"] == "usage_error"
+
+
+class _PruneEnv:
+    """Patches the transport, profile and the three snapshot I/O seams."""
+
+    def __init__(self, store, jobs, rt=None):
+        self.store = store
+        self.jobs = jobs
+        self.rt = rt or _ssh_rt()
+
+    def call(self, tool, **kw):
+        with (
+            patch("srunx.mcp.tools.snapshots.mcp_transport", _fake_transport(self.rt)),
+            patch("srunx.mcp.tools.snapshots.ConfigManager") as cm,
+            patch(
+                "srunx.mcp.tools.snapshots.build_inventory_store",
+                return_value=self.store,
+            ),
+            patch("srunx.mcp.tools.snapshots.job_report", return_value=self.jobs),
+        ):
+            cm.return_value.get_profile.return_value = MagicMock()
+            return tool(**kw)
+
+
+def _store(*snaps, result=None):
+    store = MagicMock()
+    store.read.return_value = inv(repo(list(snaps)))
+    store.prune_repo.return_value = result or PruneRepoResult((SHA,), (), (), 0, ())
+    return store
+
+
+class TestPlanSnapshotPrune:
+    def test_returns_removals_kept_and_a_token_without_deleting(self):
+        from tests.snapshot.test_prune import SHA2
+
+        store = _store(snap(SHA), snap(SHA2, marker_age=60))
+        out = _PruneEnv(store, report()).call(plan_snapshot_prune, cluster="c")
+        assert out["success"] is True and out["scheduler_ok"] is True
+        assert [r["sha"] for r in out["removals"]] == [SHA]
+        assert [k["sha"] for k in out["kept"]] == [SHA2]
+        assert out["removals"][0]["repo_id"] and out["removals"][0]["reason"]
+        assert isinstance(out["plan_token"], str) and out["plan_token"]
+        store.read.assert_called_once()
+        store.prune_repo.assert_not_called()
+
+    def test_token_is_stable_between_calls(self):
+        env = _PruneEnv(_store(snap(SHA)), report())
+        a = env.call(plan_snapshot_prune, cluster="c")
+        b = env.call(plan_snapshot_prune, cluster="c")
+        assert a["plan_token"] == b["plan_token"]
+
+    def test_scheduler_unavailable_plans_nothing_to_remove(self):
+        env = _PruneEnv(_store(snap(SHA)), report(error="squeue failed"))
+        out = env.call(plan_snapshot_prune, cluster="c")
+        assert out["success"] is True and out["scheduler_ok"] is False
+        assert out["removals"] == []
+        assert any("squeue failed" in w for w in out["warnings"])
+
+    def test_older_than_floor(self):
+        env = _PruneEnv(_store(snap(SHA)), report())
+        out = env.call(plan_snapshot_prune, cluster="c", older_than="30m")
+        assert out["error_code"] == "usage_error"
+
+    def test_min_job_age_check(self):
+        env = _PruneEnv(_store(snap(SHA)), replace(report(), min_job_age=7200))
+        out = env.call(plan_snapshot_prune, cluster="c", older_than="2h")
+        assert out["error_code"] == "usage_error" and "MinJobAge" in out["error"]
+
+    def test_cluster_required_and_ssh_only(self):
+        assert plan_snapshot_prune(cluster="")["error_code"] == "usage_error"
+        rt = MagicMock()
+        rt.transport_type = "local"
+        out = _PruneEnv(_store(), report(), rt).call(plan_snapshot_prune, cluster="c")
+        assert out["error_code"] == "usage_error"
+
+    def test_no_include_unbound_parameter(self):
+        import inspect
+
+        assert (
+            "include_unbound" not in inspect.signature(plan_snapshot_prune).parameters
+        )
+
+
+class TestPruneSnapshotsTokenGuard:
+    def _token(self, env):
+        return env.call(plan_snapshot_prune, cluster="c")["plan_token"]
+
+    def test_matching_token_prunes(self):
+        env = _PruneEnv(_store(snap(SHA)), report())
+        out = env.call(prune_snapshots, cluster="c", plan_token=self._token(env))
+        assert out["success"] is True
+        assert out["removed"] == [{"repo_id": "proj-0123456789ab", "sha": SHA}]
+        env.store.prune_repo.assert_called_once()
+
+    def test_mismatch_refuses_with_zero_prune_calls(self):
+        env = _PruneEnv(_store(snap(SHA)), report())
+        token = self._token(env)
+        env.store.read.return_value = inv(repo([snap(SHA, marker_age=11 * 86400)]))
+        out = env.call(prune_snapshots, cluster="c", plan_token=token)
+        assert out["error_code"] == "plan_token_mismatch"
+        assert out["current_plan_token"] != token
+        env.store.prune_repo.assert_not_called()
+
+    def test_wrong_token_and_empty_token(self):
+        env = _PruneEnv(_store(snap(SHA)), report())
+        for bad in ("deadbeef", ""):
+            out = env.call(prune_snapshots, cluster="c", plan_token=bad)
+            assert out["success"] is False
+        env.store.prune_repo.assert_not_called()
+
+    def test_token_is_bound_to_older_than(self):
+        env = _PruneEnv(_store(snap(SHA)), report())
+        token = env.call(plan_snapshot_prune, cluster="c", older_than="2h")[
+            "plan_token"
+        ]
+        out = env.call(prune_snapshots, cluster="c", plan_token=token)
+        assert out["error_code"] == "plan_token_mismatch"
+        env.store.prune_repo.assert_not_called()
+
+    def test_scheduler_unavailable_deletes_nothing(self):
+        env = _PruneEnv(_store(snap(SHA)), report(error="squeue failed"))
+        token = self._token(env)
+        out = env.call(prune_snapshots, cluster="c", plan_token=token)
+        assert out["error_code"] == "unavailable"
+        assert "squeue failed" in out["detail"]
+        env.store.prune_repo.assert_not_called()
+
+    def test_failed_sha_is_an_error_with_details(self):
+        failed = PruneRepoResult((), (), ((SHA, "tree"),), 0, ())
+        env = _PruneEnv(_store(snap(SHA), result=failed), report())
+        out = env.call(prune_snapshots, cluster="c", plan_token=self._token(env))
+        assert out["success"] is False and out["error_code"] == "snapshot_failed"
+        assert out["failed"] == [
+            {"repo_id": "proj-0123456789ab", "sha": SHA, "reason": "tree"}
+        ]
+
+    def test_changed_is_reported_and_not_an_error(self):
+        changed = PruneRepoResult((), (SHA,), (), 0, ())
+        env = _PruneEnv(_store(snap(SHA), result=changed), report())
+        out = env.call(prune_snapshots, cluster="c", plan_token=self._token(env))
+        assert out["success"] is True and out["removed"] == []
+        assert out["changed"] == [{"repo_id": "proj-0123456789ab", "sha": SHA}]
+
+    def test_no_include_unbound_parameter(self):
+        import inspect
+
+        assert "include_unbound" not in inspect.signature(prune_snapshots).parameters
