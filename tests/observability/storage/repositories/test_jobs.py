@@ -416,3 +416,41 @@ class TestStringJobIds:
     def test_malformed_id_rejected(self, repo: JobRepository) -> None:
         with pytest.raises(ValueError):
             self._record(repo, "12a")
+
+
+def test_merge_metadata_adds_keys_and_keeps_existing(repo: JobRepository) -> None:
+    repo.record_submission(
+        job_id="7",
+        name="a",
+        status="PENDING",
+        submission_source="cli",
+        metadata={"snapshot": {"sha": "x"}},
+    )
+    assert repo.merge_metadata("7", {"array": True}, scheduler_key="local") is True
+    job = repo.get("7", scheduler_key="local")
+    assert job is not None
+    assert job.metadata == {"snapshot": {"sha": "x"}, "array": True}
+
+
+def test_merge_metadata_on_row_without_metadata(repo: JobRepository) -> None:
+    repo.record_submission(
+        job_id="8", name="a", status="PENDING", submission_source="cli"
+    )
+    assert repo.merge_metadata("8", {"array": True}, scheduler_key="local") is True
+    job = repo.get("8", scheduler_key="local")
+    assert job is not None
+    assert job.metadata == {"array": True}
+
+
+def test_merge_metadata_missing_row_returns_false(repo: JobRepository) -> None:
+    assert repo.merge_metadata("404", {"array": True}, scheduler_key="local") is False
+
+
+def test_merge_metadata_is_scoped_by_scheduler_key(repo: JobRepository) -> None:
+    repo.record_submission(
+        job_id="9", name="a", status="PENDING", submission_source="cli"
+    )
+    assert repo.merge_metadata("9", {"array": True}, scheduler_key="ssh:x") is False
+    job = repo.get("9", scheduler_key="local")
+    assert job is not None
+    assert job.metadata is None

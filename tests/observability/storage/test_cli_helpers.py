@@ -13,7 +13,9 @@ from srunx.domain import Job, JobEnvironment, JobResource
 from srunx.observability.storage.cli_helpers import (
     create_cli_workflow_run,
     list_recent_jobs,
+    record_job_metadata,
     record_submission_from_job,
+    recorded_array_ids,
 )
 
 
@@ -193,3 +195,22 @@ class TestRecordedArrayIds:
             "123"
         }
         assert recorded_array_ids(["123"], scheduler_key="ssh:dgx") == set()
+
+
+class TestRecordJobMetadata:
+    def test_array_flag_is_read_back(self) -> None:
+        job = Job(name="a", command=["x"], environment=JobEnvironment(conda="c"))
+        job.job_id = "123"
+        _record_ssh_job(job, profile="gold")
+        record_job_metadata("123", {"array": True}, scheduler_key="ssh:gold")
+        assert recorded_array_ids(["123"], scheduler_key="ssh:gold") == {"123"}
+        assert recorded_array_ids(["123"], scheduler_key="local") == set()
+
+    def test_failure_is_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(
+            "srunx.observability.storage.connection.initialized_connection", boom
+        )
+        record_job_metadata("1", {"array": True}, scheduler_key="local")  # no raise

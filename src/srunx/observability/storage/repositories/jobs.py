@@ -12,7 +12,11 @@ from typing import Any
 
 from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.storage.models import Job, SubmissionSource, TransportType
-from srunx.observability.storage.repositories.base import BaseRepository, now_iso
+from srunx.observability.storage.repositories.base import (
+    BaseRepository,
+    _maybe_json_load,
+    now_iso,
+)
 
 # Validate that the (transport_type, profile_name, scheduler_key) triple
 # matches the V5 CHECK constraint on the ``jobs`` table. Raising here
@@ -280,6 +284,32 @@ class JobRepository(BaseRepository):
             completed_at=completed_at,
             duration_secs=duration,
         )
+
+    def merge_metadata(
+        self,
+        job_id: str,
+        patch: dict[str, Any],
+        *,
+        scheduler_key: str,
+    ) -> bool:
+        """Merge ``patch`` into the row's ``metadata`` JSON object.
+
+        Existing keys not in ``patch`` are kept. Returns False when no row
+        exists for ``(scheduler_key, job_id)``.
+        """
+        row = self.conn.execute(
+            "SELECT metadata FROM jobs WHERE scheduler_key = ? AND job_id = ?",
+            (scheduler_key, normalize_job_id(job_id)),
+        ).fetchone()
+        if row is None:
+            return False
+        current = _maybe_json_load(row["metadata"])
+        merged = {**(current if isinstance(current, dict) else {}), **patch}
+        cur = self.conn.execute(
+            "UPDATE jobs SET metadata = ? WHERE scheduler_key = ? AND job_id = ?",
+            (self._encode_json(merged), scheduler_key, normalize_job_id(job_id)),
+        )
+        return cur.rowcount > 0
 
     def get(self, job_id: str, *, scheduler_key: str) -> Job | None:
         """Return the jobs row for ``(scheduler_key, job_id)``.

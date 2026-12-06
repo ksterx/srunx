@@ -24,6 +24,7 @@ import srunx.slurm.local as _slurm_local  # module-level so ``patch("srunx.slurm
 from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
 from srunx.domain import ShellJob
+from srunx.observability.storage.cli_helpers import record_job_metadata
 from srunx.runtime.sbatch.errors import SbatchSubmissionError
 from srunx.runtime.sbatch.request import SbatchEvent, SbatchPlan, SubmitResult
 from srunx.runtime.sbatch.snapshot import submit_via_snapshot
@@ -41,6 +42,16 @@ logger = get_logger(__name__)
 # ``jobs.metadata`` entry recorded for ``--array`` submissions (the clients
 # read it to recognise an array parent without asking the scheduler).
 ARRAY_METADATA = {"array": True}
+
+
+def _record_array(
+    plan: SbatchPlan, result: SubmitResult, rt: ResolvedTransport
+) -> None:
+    """Mark the submitted job as an array parent (all routes, best-effort)."""
+    if plan.is_array:
+        record_job_metadata(
+            result.job_id, dict(ARRAY_METADATA), scheduler_key=rt.scheduler_key
+        )
 
 
 def submit_sbatch(
@@ -64,9 +75,29 @@ def submit_sbatch(
             (propagates unchanged so callers can ask for it).
         TransportError: the transport cannot submit in place.
     """
+    result = _submit(
+        plan,
+        rt,
+        callbacks=callbacks,
+        assume_yes=assume_yes,
+        verbose=verbose,
+        on_event=on_event,
+    )
+    _record_array(plan, result, rt)
+    return result
+
+
+def _submit(
+    plan: SbatchPlan,
+    rt: ResolvedTransport,
+    *,
+    callbacks: Sequence[Callback],
+    assume_yes: bool,
+    verbose: bool,
+    on_event: Callable[[SbatchEvent], None] | None,
+) -> SubmitResult:
     extra = list(plan.extra_sbatch_args) or None
     job = plan.job
-    metadata = dict(ARRAY_METADATA) if plan.is_array else None
 
     if rt.transport_type == "local":
         client = _slurm_local.Slurm(callbacks=list(callbacks))
@@ -92,7 +123,6 @@ def submit_sbatch(
             extra_sbatch_args=extra,
             inject_job_name=plan.inject_job_name,
             on_event=on_event,
-            metadata=metadata,
         )
         return _result(submitted, "snapshot")
 
@@ -177,7 +207,6 @@ def submit_sbatch(
                     mount=submission.mount.name,
                 )
             )
-        extra_kwargs: dict[str, Any] = {"metadata": metadata} if metadata else {}
         try:
             submitted = rt.job_ops.submit_remote_sbatch(
                 submission.remote_script_path,
@@ -185,7 +214,6 @@ def submit_sbatch(
                 job_name=job.name if plan.inject_job_name else None,
                 extra_sbatch_args=extra,
                 callbacks_job=job,
-                **extra_kwargs,
             )
         except RuntimeError as exc:
             # In-place sbatch failure: surface the underlying message verbatim,

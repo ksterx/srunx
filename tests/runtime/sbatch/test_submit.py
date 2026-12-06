@@ -66,9 +66,32 @@ def _plan(tmp_path: Path, cluster: str = CLUSTER, **request: Any) -> SbatchPlan:
     )
 
 
+def _db_row(job: Any, scheduler_key: str, metadata: Any = None) -> None:
+    """Record the ``jobs`` row the way the real clients do on submission."""
+    from srunx.observability.storage.cli_helpers import record_submission_from_job
+
+    if scheduler_key == "local":
+        record_submission_from_job(job, metadata=metadata)
+    else:
+        record_submission_from_job(
+            job,
+            transport_type="ssh",
+            profile_name=scheduler_key.removeprefix("ssh:"),
+            scheduler_key=scheduler_key,
+            metadata=metadata,
+        )
+
+
+def _is_array(job_id: str, scheduler_key: str) -> bool:
+    from srunx.observability.storage.cli_helpers import recorded_array_ids
+
+    return job_id in recorded_array_ids([job_id], scheduler_key=scheduler_key)
+
+
 def _rt(transport: str = "ssh") -> MagicMock:
     rt = MagicMock(name="rt")
     rt.transport_type = transport
+    rt.scheduler_key = f"ssh:{CLUSTER}" if transport == "ssh" else "local"
     rt.profile_name = CLUSTER if transport == "ssh" else None
     rt.submission_context = SubmissionRenderContext(
         mount_name=None, mounts=(), default_work_dir=None
@@ -76,11 +99,13 @@ def _rt(transport: str = "ssh") -> MagicMock:
 
     def _submit(job: Any, **_kw: Any) -> Any:
         job.job_id = "99"
+        _db_row(job, rt.scheduler_key)
         return job
 
     def _remote(remote_path: str, *, callbacks_job: Any, **_kw: Any) -> Any:
         callbacks_job.job_id = "42_7"  # array task ids are strings
         callbacks_job.status = JobStatus.PENDING
+        _db_row(callbacks_job, rt.scheduler_key, _kw.get("metadata"))
         return callbacks_job
 
     rt.job_ops.submit.side_effect = _submit
@@ -276,10 +301,48 @@ class TestSubmitRoutes:
     ) -> None:
         rt = _rt()
         script = _script(tmp_path / "proj", "#SBATCH --array=1-3\necho\n")
+        result = submit_sbatch(_plan(tmp_path, script=script), rt)
+        assert result.route == "in_place"
+        assert _is_array("42_7", f"ssh:{CLUSTER}")
+
+    def test_non_array_is_not_recorded_as_array(
+        self, tmp_path: Path, rsync: list[tuple[Any, ...]]
+    ) -> None:
+        rt = _rt()
+        script = _script(tmp_path / "proj")
         submit_sbatch(_plan(tmp_path, script=script), rt)
-        assert rt.job_ops.submit_remote_sbatch.call_args.kwargs["metadata"] == {
-            "array": True
-        }
+        assert not _is_array("42_7", f"ssh:{CLUSTER}")
+
+    def test_array_is_recorded_local(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class FakeSlurm:
+            def __init__(self, callbacks: Any = None) -> None: ...
+
+            def submit(self, job: Any, **kw: Any) -> Any:
+                job.job_id = "5"
+                _db_row(job, "local")
+                return job
+
+        monkeypatch.setattr("srunx.slurm.local.Slurm", FakeSlurm)
+        plan = _plan(tmp_path, "local", wrap="x", sbatch_args=("--array=1-3",))
+        assert plan.is_array
+        submit_sbatch(plan, _rt("local"))
+        assert _is_array("5", "local")
+
+    def test_array_is_recorded_temp_upload(self, tmp_path: Path) -> None:
+        rt = _rt()
+        plan = _plan(tmp_path, wrap="x", sbatch_args=("-a1-3",))
+        result = submit_sbatch(plan, rt)
+        assert result.route == "temp_upload"
+        assert _is_array("99", f"ssh:{CLUSTER}")
+
+    def test_array_from_template_directive_is_recorded(self, tmp_path: Path) -> None:
+        rt = _rt()
+        script = _script(tmp_path, "#SBATCH --array=1-3\necho\n", "outside.sh")
+        result = submit_sbatch(_plan(tmp_path, script=script), rt)
+        assert result.route == "temp_upload"
+        assert _is_array("99", f"ssh:{CLUSTER}")
 
     def test_snapshot_route(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -333,7 +396,15 @@ class TestSubmitRoutes:
         assert [e.kind for e in events] == ["snapshot"]
         rt.job_ops.submit.assert_not_called()
         kwargs = rt.job_ops.submit_remote_sbatch.call_args.kwargs
-        assert kwargs["metadata"] == {"snapshot": {"sha": sha}, "array": True}
+        assert kwargs["metadata"] == {"snapshot": {"sha": sha}}
+        assert _is_array("42_7", f"ssh:{CLUSTER}")
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+
+        with initialized_connection() as conn:
+            row = JobRepository(conn).get("42_7", scheduler_key=f"ssh:{CLUSTER}")
+        assert row is not None
+        assert row.metadata == {"snapshot": {"sha": sha}, "array": True}
         assert kwargs["submit_cwd"] == "/snap"
 
 

@@ -216,6 +216,30 @@ def record_completion(
         logger.debug(f"record_completion failed: {exc}")
 
 
+def record_job_metadata(
+    job_id: str, patch: dict[str, Any], *, scheduler_key: str
+) -> None:
+    """Merge ``patch`` into an already-recorded job's ``metadata``.
+
+    Best-effort like the other recorders: a missing row or any DB problem is
+    logged at debug and ignored, so it never fails a submission that already
+    succeeded.
+    """
+    try:
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+
+        with initialized_connection() as conn:
+            if not JobRepository(conn).merge_metadata(
+                job_id, patch, scheduler_key=scheduler_key
+            ):
+                logger.debug(
+                    f"record_job_metadata: no row for {scheduler_key}/{job_id}"
+                )
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug(f"record_job_metadata failed: {exc}")
+
+
 def recorded_array_ids(job_ids: list[str], *, scheduler_key: str) -> set[str]:
     """Return the subset of ``job_ids`` srunx recorded as ``--array`` submissions.
 
