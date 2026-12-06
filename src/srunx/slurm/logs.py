@@ -62,6 +62,14 @@ class LogLocation:
 
 
 @dataclass(frozen=True)
+class LogRead:
+    content: str
+    next_offset: int
+    truncated: bool
+    size: int | None
+
+
+@dataclass(frozen=True)
 class _JobFacts:
     """What a source told us about the job (all optional)."""
 
@@ -325,3 +333,73 @@ def resolve_log_paths(
         tried.append("pattern: no search directories")
 
     raise LogNotFoundError(job_id, tried)
+
+
+# --- bounded reading ------------------------------------------------------
+
+# Fixed script; the offset, path and cap travel as positional parameters so
+# the path is never parsed by the shell.
+_WINDOW_SCRIPT = 'tail -c "+$1" -- "$2" | head -c "$3"'
+
+
+def _checked(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, str, int]:
+    try:
+        return run_cmd(argv)
+    except Exception as exc:  # noqa: BLE001 - surfaced as unreadable by the caller
+        return "", str(exc), 1
+
+
+def read_log(
+    path: str,
+    run_cmd: RunCmd,
+    *,
+    offset: int = 0,
+    max_bytes: int = 65536,
+    tail_lines: int | None = None,
+) -> LogRead:
+    """Read at most *max_bytes* of *path*, capped where the file lives.
+
+    With *tail_lines* the last that many lines are returned (``offset`` is
+    ignored) and ``next_offset`` is the file size, so a follow-up call with
+    ``offset=next_offset`` continues from the end. Otherwise bytes from
+    *offset* onward are returned. ``truncated`` is true when more data
+    remains (forward read) or was dropped (tail read).
+    """
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if offset < 0:
+        raise ValueError("offset must not be negative")
+    if tail_lines is not None and tail_lines <= 0:
+        raise ValueError("tail_lines must be positive")
+
+    out, err, rc = _checked(run_cmd, ["wc", "-c", "--", path])
+    if rc != 0:
+        raise LogUnreadableError(path, err.strip())
+    first = out.split()
+    if not first or not first[0].isdigit():
+        raise LogUnreadableError(path, "could not determine file size")
+    size = int(first[0])
+    if size == 0:
+        return LogRead("", 0, False, 0)
+
+    if tail_lines is not None:
+        content, err, rc = _checked(run_cmd, ["tail", "-c", str(max_bytes), "--", path])
+        if rc != 0:
+            raise LogUnreadableError(path, err.strip())
+        truncated = size > max_bytes
+        lines = content.splitlines(keepends=True)
+        if len(lines) > tail_lines:
+            content = "".join(lines[-tail_lines:])
+            truncated = True
+        return LogRead(content, size, truncated, size)
+
+    if offset >= size:
+        return LogRead("", size, False, size)
+    content, err, rc = _checked(
+        run_cmd,
+        ["sh", "-c", _WINDOW_SCRIPT, "sh", str(offset + 1), path, str(max_bytes)],
+    )
+    if rc != 0:
+        raise LogUnreadableError(path, err.strip())
+    next_offset = offset + min(max_bytes, size - offset)
+    return LogRead(content, next_offset, next_offset < size, size)

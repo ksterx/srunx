@@ -169,3 +169,140 @@ class TestResolveArrayLogPaths:
         out = "   StdOut=/w/%j.out\n   WorkDir=/w\n"
         loc = resolve_log_paths("123_4", FakeRunner((_is("scontrol"), out, 0)))
         assert loc.stdout == "/w/%j.out"
+
+
+class TestReadLog:
+    """read_log against a real local runner over a temp file."""
+
+    @staticmethod
+    def _runner():
+        import subprocess
+
+        calls: list[list[str]] = []
+
+        def run(argv):
+            calls.append(list(argv))
+            # Popen: the autouse conftest fixture replaces subprocess.run.
+            p = subprocess.Popen(
+                list(argv),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            out, err = p.communicate()
+            return out, err, p.returncode
+
+        return run, calls
+
+    def test_forward_read_caps_bytes_and_advances(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("0123456789" * 10)
+        run, calls = self._runner()
+        r = read_log(str(f), run, max_bytes=30)
+        assert r.content == "0123456789" * 3
+        assert (r.next_offset, r.truncated, r.size) == (30, True, 100)
+        # The cap is part of the command that runs next to the file.
+        assert any("head -c" in tok for c in calls for tok in c)
+
+    def test_offset_continues_and_reaches_eof(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("abcdefghij")
+        run, _ = self._runner()
+        r = read_log(str(f), run, offset=4, max_bytes=100)
+        assert r.content == "efghij"
+        assert (r.next_offset, r.truncated) == (10, False)
+
+    def test_offset_past_eof_is_empty(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("abc")
+        run, _ = self._runner()
+        r = read_log(str(f), run, offset=50)
+        assert (r.content, r.next_offset, r.truncated) == ("", 3, False)
+
+    def test_tail_lines(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("".join(f"line{i}\n" for i in range(10)))
+        run, calls = self._runner()
+        r = read_log(str(f), run, tail_lines=3)
+        assert r.content == "line7\nline8\nline9\n"
+        assert r.truncated is True
+        assert r.next_offset == r.size == f.stat().st_size
+        assert ["tail", "-c"] == next(c for c in calls if c[0] == "tail")[:2]
+
+    def test_tail_lines_whole_file_not_truncated(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("a\nb\n")
+        run, _ = self._runner()
+        r = read_log(str(f), run, tail_lines=5)
+        assert (r.content, r.truncated) == ("a\nb\n", False)
+
+    def test_tail_lines_byte_cap_applies(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("x" * 1000 + "\nend\n")
+        run, _ = self._runner()
+        r = read_log(str(f), run, tail_lines=10, max_bytes=20)
+        assert r.truncated is True
+        assert len(r.content) <= 20
+        assert r.content.endswith("end\n")
+
+    def test_empty_file(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("")
+        run, _ = self._runner()
+        r = read_log(str(f), run)
+        assert (r.content, r.next_offset, r.truncated, r.size) == ("", 0, False, 0)
+
+    def test_unreadable_missing_file(self, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        run, _ = self._runner()
+        with pytest.raises(LogUnreadableError) as ei:
+            read_log(str(tmp_path / "missing.out"), run)
+        assert ei.value.path.endswith("missing.out")
+
+    def test_runner_exception_is_unreadable(self):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        def boom(argv):
+            raise OSError("down")
+
+        with pytest.raises(LogUnreadableError):
+            read_log("/x", boom)
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"max_bytes": 0}, {"offset": -1}, {"tail_lines": 0}]
+    )
+    def test_bad_arguments(self, kwargs):
+        from srunx.slurm.logs import read_log
+
+        with pytest.raises(ValueError):
+            read_log("/x", lambda a: ("", "", 0), **kwargs)
+
+    def test_path_never_reaches_a_shell_string(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "-weird $(touch pwned); 'x'.out"
+        f.write_text("hello")
+        run, calls = self._runner()
+        r = read_log(str(f), run)
+        assert r.content == "hello"
+        assert not (tmp_path / "pwned").exists()
+        for argv in calls:
+            if argv[0] == "sh":
+                # fixed script, path passed as a positional parameter
+                assert str(f) not in argv[2]
+                assert str(f) in argv
