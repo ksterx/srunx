@@ -325,3 +325,51 @@ def test_scheduler_key_ssh_writes_three_segment_target_ref(
         assert watch.target_ref == "job:ssh:staging:55"
     finally:
         conn.close()
+
+
+class TestStringJobIds:
+    def test_array_task_id_target_ref_and_baseline(self, isolated_db: Path) -> None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.observability.storage.repositories.watches import WatchRepository
+
+        endpoint_id, _ = _seed()
+        conn = open_connection()
+        try:
+            JobRepository(conn).record_submission(
+                job_id="123_4",
+                name="task",
+                status="PENDING",
+                submission_source="cli",
+            )
+            result = attach_job_notification(
+                conn=conn,
+                job_id="123_4",
+                endpoint_id=endpoint_id,
+                preset="terminal",
+            )
+            assert result.created is True
+            watches = WatchRepository(conn).list_open()
+            assert [w.target_ref for w in watches] == ["job:local:123_4"]
+            latest = JobStateTransitionRepository(conn).latest_for_job(
+                "123_4", scheduler_key="local"
+            )
+            assert latest is not None
+        finally:
+            conn.close()
+
+    def test_malformed_job_id_rejected(self, isolated_db: Path) -> None:
+        from srunx.observability.storage.connection import open_connection
+
+        endpoint_id, _ = _seed()
+        conn = open_connection()
+        try:
+            with pytest.raises(ValueError):
+                attach_job_notification(
+                    conn=conn, job_id="12a", endpoint_id=endpoint_id
+                )
+        finally:
+            conn.close()

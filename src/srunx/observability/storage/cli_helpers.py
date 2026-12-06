@@ -83,7 +83,7 @@ def record_submission_from_job(
 
             job_repo = JobRepository(conn)
             row_id = job_repo.record_submission(
-                job_id=int(job.job_id),
+                job_id=job.job_id,
                 name=job.name,
                 status=(job._status.value if hasattr(job, "_status") else "PENDING"),
                 submission_source=effective_source,
@@ -119,7 +119,7 @@ def record_submission_from_job(
             # noise in the transitions table.
             if row_id > 0:
                 JobStateTransitionRepository(conn).insert(
-                    job_id=int(job.job_id),
+                    job_id=job.job_id,
                     from_status=None,
                     to_status="PENDING",
                     source="webhook",
@@ -165,7 +165,7 @@ def create_cli_workflow_run(
 
 
 def record_completion(
-    job_id: int,
+    job_id: str,
     status: JobStatus,
     *,
     scheduler_key: str = "local",
@@ -219,7 +219,7 @@ def record_completion(
 def list_recent_jobs(
     limit: int = 100,
     *,
-    job_ids: list[int] | None = None,
+    job_ids: list[str] | None = None,
     scheduler_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the N most recent jobs as legacy-shaped dicts.

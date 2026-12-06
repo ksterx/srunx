@@ -203,7 +203,7 @@ class SlackNotificationFormatter:
 
     def job_status_change(
         self,
-        job_id: int,
+        job_id: str,
         name: str,
         old_status: str,
         new_status: str,

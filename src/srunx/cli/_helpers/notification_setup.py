@@ -29,7 +29,7 @@ DEFAULT_ENDPOINT_KIND = "slack_webhook"
 
 def attach_notification_watch(
     *,
-    job_id: int,
+    job_id: str,
     endpoint_name: str,
     preset: str = "terminal",
     endpoint_kind: str = DEFAULT_ENDPOINT_KIND,

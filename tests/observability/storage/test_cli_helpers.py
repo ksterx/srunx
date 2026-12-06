@@ -128,7 +128,7 @@ def _isolated_db(tmp_path, monkeypatch):
     srunx.common.config._config = None
 
 
-def _make_job(name: str, job_id: int, gpus: int = 0) -> Job:
+def _make_job(name: str, job_id: int | str, gpus: int = 0) -> Job:
     return Job(
         name=name,
         command=["echo", name],
@@ -158,3 +158,25 @@ class TestCreateCliWorkflowRun:
 
         monkeypatch.setattr(connection_mod, "init_db", boom)
         assert create_cli_workflow_run(workflow_name="pipeline") is None
+
+
+class TestStringJobIds:
+    """Array task ids (``123_4``) survive recording and queries (REQ-F1)."""
+
+    def test_list_recent_jobs_filters_by_array_task_id(self, _isolated_db):
+        record_submission_from_job(_make_job("task", "123_4"))
+        record_submission_from_job(_make_job("mangled", 1234))
+
+        jobs = list_recent_jobs(job_ids=["123_4"])
+        assert [j["job_id"] for j in jobs] == ["123_4"]
+        assert [j["job_name"] for j in jobs] == ["task"]
+
+    def test_record_completion_by_string_id(self, _isolated_db):
+        from srunx.domain import JobStatus
+        from srunx.observability.storage.cli_helpers import record_completion
+
+        record_submission_from_job(_make_job("task", "123_4"))
+        record_completion("123_4", JobStatus.COMPLETED)
+
+        jobs = list_recent_jobs(job_ids=["123_4"])
+        assert jobs[0]["status"] == "COMPLETED"

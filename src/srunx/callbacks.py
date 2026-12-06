@@ -140,7 +140,7 @@ class NotificationWatchCallback(Callback):
 
         try:
             attach_notification_watch(
-                job_id=int(job.job_id),
+                job_id=job.job_id,
                 endpoint_name=self.endpoint_name,
                 preset=self.preset,
                 endpoint_kind=self.endpoint_kind,

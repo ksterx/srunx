@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.notifications.presets import should_deliver
 from srunx.observability.storage.models import Event, Watch
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
@@ -109,7 +110,7 @@ class NotificationService:
 
     def create_watch_for_job(
         self,
-        job_id: int,
+        job_id: str,
         endpoint_id: int | None,
         preset: str,
         *,
@@ -132,6 +133,7 @@ class NotificationService:
         Returns:
             The newly-created ``watches.id``.
         """
+        job_id = normalize_job_id(job_id)
         target_ref = f"job:{scheduler_key}:{job_id}"
         watch_id = self.watch_repo.create(kind="job", target_ref=target_ref)
         if endpoint_id is not None:
