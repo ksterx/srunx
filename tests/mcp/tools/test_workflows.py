@@ -350,6 +350,7 @@ class TestRunWorkflowSweep:
             result = run_workflow(
                 str(yaml_path),
                 sweep={"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2},
+                args={"seed": 7},
                 dry_run=True,
                 cluster="local",
             )
@@ -357,7 +358,8 @@ class TestRunWorkflowSweep:
         assert result["success"] is True, result
         assert result["dry_run"] is True
         assert result["cell_count"] == 2
-        assert [c["lr"] for c in result["cells"]] == [0.1, 0.01]
+        # YAML args are the base, the ``args`` override wins, the matrix wins last.
+        assert result["cells"] == [{"lr": 0.1, "seed": 7}, {"lr": 0.01, "seed": 7}]
         orch_cls.return_value.run.assert_not_called()
 
     def test_python_prefix_rejected_in_sweep_matrix(
