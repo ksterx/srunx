@@ -73,7 +73,7 @@ def test_update_job_id_associates_slurm_id(
     assert repo.update_job_id(row_id, 101) is True
 
     rows = repo.list_by_run(run_id)
-    assert rows[0].job_id == 101
+    assert rows[0].job_id == "101"
 
 
 def test_update_job_id_returns_false_on_missing(
@@ -119,3 +119,16 @@ def test_cascade_delete_on_workflow_run(
     conn.commit()
 
     assert repo.list_by_run(run_id) == []
+
+
+def test_string_array_job_id_associates_with_membership(
+    conn: sqlite3.Connection, repo: WorkflowRunJobRepository, run_id: int
+) -> None:
+    from srunx.observability.storage.repositories.jobs import JobRepository
+
+    JobRepository(conn).record_submission(
+        job_id="123_4", name="a", status="PENDING", submission_source="workflow"
+    )
+    row_id = repo.create(run_id, "a")
+    assert repo.update_job_id(row_id, "123_4") is True
+    assert repo.list_by_run(run_id)[0].job_id == "123_4"

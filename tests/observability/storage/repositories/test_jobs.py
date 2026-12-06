@@ -48,7 +48,7 @@ def test_record_submission_roundtrip(repo: JobRepository) -> None:
 
     job = repo.get(101, scheduler_key="local")
     assert job is not None
-    assert job.job_id == 101
+    assert job.job_id == "101"
     assert job.name == "train"
     assert job.status == "PENDING"
     assert job.submission_source == "cli"
@@ -214,10 +214,10 @@ def test_list_all_orders_and_filters(repo: JobRepository) -> None:
 
     all_rows = repo.list_all(limit=10)
     ids = [j.job_id for j in all_rows]
-    assert ids == [504, 503, 502, 501]
+    assert ids == ["504", "503", "502", "501"]
 
     wf_rows = repo.list_all(workflow_run_id=42)
-    assert [j.job_id for j in wf_rows] == [504]
+    assert [j.job_id for j in wf_rows] == ["504"]
 
 
 def test_list_all_respects_limit_and_offset(repo: JobRepository) -> None:
@@ -353,3 +353,50 @@ def test_delete_existing_returns_true(repo: JobRepository) -> None:
 
 def test_delete_missing_returns_false(repo: JobRepository) -> None:
     assert repo.delete(99999, scheduler_key="local") is False
+
+
+class TestStringJobIds:
+    """Array task ids such as ``123_4`` round-trip as strings (REQ-F1)."""
+
+    def _record(self, repo: JobRepository, job_id: str, **kw: object) -> int:
+        return repo.record_submission(
+            job_id=job_id,
+            name="arr",
+            status="PENDING",
+            submission_source="cli",
+            **kw,  # type: ignore[arg-type]
+        )
+
+    def test_insert_get_by_array_task_id(self, repo: JobRepository) -> None:
+        self._record(repo, "123_4")
+        job = repo.get("123_4", scheduler_key="local")
+        assert job is not None
+        assert job.job_id == "123_4"
+        assert repo.get("1234", scheduler_key="local") is None
+
+    def test_array_id_and_mangled_int_are_distinct_rows(
+        self, repo: JobRepository
+    ) -> None:
+        self._record(repo, "1234")
+        self._record(repo, "123_4")
+        assert {j.job_id for j in repo.list_all(limit=10)} == {"1234", "123_4"}
+
+    def test_update_status_and_delete_by_string_id(self, repo: JobRepository) -> None:
+        self._record(repo, "123_4")
+        assert repo.update_status("123_4", "RUNNING", scheduler_key="local") is True
+        job = repo.get("123_4", scheduler_key="local")
+        assert job is not None and job.status == "RUNNING"
+        assert repo.delete("123_4", scheduler_key="local") is True
+        assert repo.get("123_4", scheduler_key="local") is None
+
+    def test_list_recent_as_dict_filters_by_string_ids(
+        self, repo: JobRepository
+    ) -> None:
+        self._record(repo, "123_4")
+        self._record(repo, "1234")
+        rows = repo.list_recent_as_dict(job_ids=["123_4"])
+        assert [r["job_id"] for r in rows] == ["123_4"]
+
+    def test_malformed_id_rejected(self, repo: JobRepository) -> None:
+        with pytest.raises(ValueError):
+            self._record(repo, "12a")

@@ -193,3 +193,22 @@ def test_job_delete_sets_jobs_row_id_null(
     ).fetchone()
     assert orphan["jobs_row_id"] is None
     assert orphan["to_status"] == "PENDING"
+
+
+def test_string_job_ids_resolve_array_task_rows(tmp_path: Path) -> None:
+    from srunx.observability.storage.repositories.jobs import JobRepository
+
+    conn = open_connection(tmp_path / "t.db")
+    apply_migrations(conn)
+    try:
+        JobRepository(conn).record_submission(
+            job_id="123_4", name="a", status="PENDING", submission_source="cli"
+        )
+        repo = JobStateTransitionRepository(conn)
+        repo.insert("123_4", None, "PENDING", "poller", scheduler_key="local")
+        last = repo.latest_for_job("123_4", scheduler_key="local")
+        assert last is not None
+        assert last.job_id == "123_4"
+        assert repo.latest_for_job("1234", scheduler_key="local") is None
+    finally:
+        conn.close()

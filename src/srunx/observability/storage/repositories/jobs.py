@@ -10,6 +10,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.storage.models import Job, SubmissionSource, TransportType
 from srunx.observability.storage.repositories.base import BaseRepository, now_iso
 
@@ -103,7 +104,7 @@ class JobRepository(BaseRepository):
     def record_submission(
         self,
         *,
-        job_id: int,
+        job_id: str,
         name: str,
         status: str,
         submission_source: SubmissionSource,
@@ -168,7 +169,7 @@ class JobRepository(BaseRepository):
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                job_id,
+                normalize_job_id(job_id),
                 transport_type,
                 profile_name,
                 scheduler_key,
@@ -202,7 +203,7 @@ class JobRepository(BaseRepository):
 
     def update_status(
         self,
-        job_id: int,
+        job_id: str,
         status: str,
         *,
         scheduler_key: str,
@@ -234,7 +235,7 @@ class JobRepository(BaseRepository):
         if nodelist is not None:
             sets.append("nodelist = ?")
             vals.append(nodelist)
-        vals.extend([scheduler_key, job_id])
+        vals.extend([scheduler_key, normalize_job_id(job_id)])
 
         cur = self.conn.execute(
             f"UPDATE jobs SET {', '.join(sets)} WHERE scheduler_key = ? AND job_id = ?",
@@ -244,7 +245,7 @@ class JobRepository(BaseRepository):
 
     def update_completion(
         self,
-        job_id: int,
+        job_id: str,
         status: str,
         completed_at: str | None = None,
         *,
@@ -261,7 +262,7 @@ class JobRepository(BaseRepository):
         completed_at = completed_at or now_iso()
         row = self.conn.execute(
             "SELECT submitted_at FROM jobs WHERE scheduler_key = ? AND job_id = ?",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         ).fetchone()
         duration: int | None = None
         if row is not None:
@@ -280,7 +281,7 @@ class JobRepository(BaseRepository):
             duration_secs=duration,
         )
 
-    def get(self, job_id: int, *, scheduler_key: str) -> Job | None:
+    def get(self, job_id: str, *, scheduler_key: str) -> Job | None:
         """Return the jobs row for ``(scheduler_key, job_id)``.
 
         ``scheduler_key`` is required (SF5). Bugs #1/#2/#3 all originated
@@ -292,7 +293,7 @@ class JobRepository(BaseRepository):
         row = self.conn.execute(
             f"SELECT {', '.join(self._COLUMNS)} FROM jobs "
             "WHERE scheduler_key = ? AND job_id = ?",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         ).fetchone()
         return self._row_to_model(row, Job)
 
@@ -378,7 +379,7 @@ class JobRepository(BaseRepository):
         rows = self.conn.execute(sql, params).fetchall()
         return {r["status"]: int(r["c"]) for r in rows}
 
-    def delete(self, job_id: int, *, scheduler_key: str) -> bool:
+    def delete(self, job_id: str, *, scheduler_key: str) -> bool:
         """Delete the jobs row for ``(scheduler_key, job_id)``.
 
         ``scheduler_key`` is required (SF5). Pass ``'local'`` explicitly
@@ -386,7 +387,7 @@ class JobRepository(BaseRepository):
         """
         cur = self.conn.execute(
             "DELETE FROM jobs WHERE scheduler_key = ? AND job_id = ?",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         )
         return cur.rowcount > 0
 
@@ -419,7 +420,7 @@ class JobRepository(BaseRepository):
         self,
         limit: int = 100,
         *,
-        job_ids: list[int] | None = None,
+        job_ids: list[str] | None = None,
         scheduler_key: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return the ``limit`` most recent jobs in the legacy dict shape.
@@ -474,7 +475,7 @@ class JobRepository(BaseRepository):
                 WHERE j.job_id IN ({placeholders}){scheduler_clause}
                 ORDER BY j.submitted_at DESC
                 """,
-                tuple(job_ids) + scheduler_param,
+                tuple(normalize_job_id(j) for j in job_ids) + scheduler_param,
             ).fetchall()
             return [dict(r) for r in rows]
 
