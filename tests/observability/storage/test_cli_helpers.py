@@ -162,6 +162,28 @@ class TestCreateCliWorkflowRun:
         assert create_cli_workflow_run(workflow_name="pipeline") is None
 
 
+class TestTriggeredBy:
+    @staticmethod
+    def _triggered_by(run_id: int) -> str:
+        from srunx.observability.storage.connection import initialized_connection
+
+        with initialized_connection() as conn:
+            row = conn.execute(
+                "SELECT triggered_by FROM workflow_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return row[0]
+
+    def test_default_is_cli(self, _isolated_db):
+        run_id = create_cli_workflow_run(workflow_name="pipeline")
+        assert run_id is not None
+        assert self._triggered_by(run_id) == "cli"
+
+    def test_mcp_is_recorded(self, _isolated_db):
+        run_id = create_cli_workflow_run(workflow_name="pipeline", triggered_by="mcp")
+        assert run_id is not None
+        assert self._triggered_by(run_id) == "mcp"
+
+
 class TestStringJobIds:
     """Array task ids (``123_4``) survive recording and queries (REQ-F1)."""
 

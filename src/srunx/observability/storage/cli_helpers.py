@@ -17,7 +17,11 @@ from srunx.common.logging import get_logger
 
 if TYPE_CHECKING:
     from srunx.domain import JobStatus, JobType
-    from srunx.observability.storage.models import SubmissionSource, TransportType
+    from srunx.observability.storage.models import (
+        SubmissionSource,
+        TransportType,
+        WorkflowRunTriggeredBy,
+    )
 
 logger = get_logger(__name__)
 
@@ -134,8 +138,11 @@ def create_cli_workflow_run(
     *,
     yaml_path: str | None = None,
     args: dict[str, Any] | None = None,
+    triggered_by: WorkflowRunTriggeredBy = "cli",
 ) -> int | None:
-    """Insert a ``workflow_runs`` row for a CLI-launched workflow.
+    """Insert a ``workflow_runs`` row for a runner-launched workflow.
+
+    ``triggered_by`` records the origin (``"cli"`` unless the caller is MCP etc.).
 
     Called at the start of :meth:`srunx.runtime.workflow.runner.WorkflowRunner.run` so
     CLI workflow submissions carry the same ``workflow_run_id`` that
@@ -157,7 +164,7 @@ def create_cli_workflow_run(
                 workflow_name=workflow_name,
                 yaml_path=yaml_path,
                 args=args,
-                triggered_by="cli",
+                triggered_by=triggered_by,
             )
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug(f"create_cli_workflow_run failed: {exc}")

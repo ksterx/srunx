@@ -1754,3 +1754,37 @@ class TestSafeEvalExec:
         assert _has_python_prefix("PYTHON: x")
         assert _has_python_prefix("  python: x")
         assert not _has_python_prefix("not python at all")
+
+
+class TestTriggeredBy:
+    """The runner creates its own ``workflow_runs`` row with the caller's origin."""
+
+    @staticmethod
+    def _run(**run_kwargs):
+        job = Job(name="a", command=["echo"], environment=JobEnvironment(conda="env"))
+        job._status = JobStatus.PENDING
+        runner = WorkflowRunner(Workflow(name="wf", jobs=[job]))
+
+        def fake_run(j, **_kw):
+            j.status = JobStatus.COMPLETED
+            return j
+
+        with (
+            patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls,
+            patch("srunx.runtime.workflow.runner._transition_workflow_run"),
+            patch(
+                "srunx.observability.storage.cli_helpers.create_cli_workflow_run",
+                return_value=5,
+            ) as create,
+        ):
+            slurm_cls.return_value.run.side_effect = fake_run
+            runner.run(**run_kwargs)
+        return create
+
+    def test_default_is_cli(self):
+        create = self._run()
+        assert create.call_args.kwargs.get("triggered_by", "cli") == "cli"
+
+    def test_mcp_reaches_row_creation(self):
+        create = self._run(triggered_by="mcp")
+        assert create.call_args.kwargs["triggered_by"] == "mcp"

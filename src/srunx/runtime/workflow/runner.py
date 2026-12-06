@@ -45,6 +45,7 @@ from srunx.slurm.protocols import (
 )
 
 if TYPE_CHECKING:
+    from srunx.observability.storage.models import WorkflowRunTriggeredBy
     from srunx.runtime.rendering import SubmissionRenderContext
 
 logger = get_logger(__name__)
@@ -378,6 +379,7 @@ class WorkflowRunner:
         single_job: str | None = None,
         *,
         workflow_run_id: int | None = None,
+        triggered_by: "WorkflowRunTriggeredBy" = "cli",
     ) -> dict[str, RunnableJobType]:
         """Run a workflow with dynamic job scheduling.
 
@@ -392,6 +394,8 @@ class WorkflowRunner:
                 creates one itself via ``create_cli_workflow_run``. The
                 sweep orchestrator passes a non-None id so all cells of
                 the sweep share materialised ``workflow_runs`` rows.
+            triggered_by: Origin recorded on the row the runner creates
+                itself (ignored when ``workflow_run_id`` is given).
 
         Returns:
             Dictionary mapping job names to completed Job instances.
@@ -410,6 +414,7 @@ class WorkflowRunner:
             workflow_run_id = create_cli_workflow_run(
                 workflow_name=self.workflow.name,
                 args=self.args or None,
+                triggered_by=triggered_by,
             )
         if workflow_run_id is not None:
             # Flip from the default ``pending`` to ``running`` up-front so
