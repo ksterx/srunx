@@ -14,8 +14,6 @@ from srunx.callbacks import Callback
 from srunx.cli._helpers.click_compat import is_commandline
 from srunx.cli._helpers.sbatch_helpers import (
     _build_extra_sbatch_args,
-    _parse_container_args,
-    _parse_env_vars,
     _print_in_place_sync_preview,
     _submit_via_transport,
 )
@@ -45,6 +43,7 @@ from srunx.runtime.sbatch.options import (
     SCRIPT_ARG_OPT,
     validate_passthrough_args,
 )
+from srunx.runtime.sbatch.plan import parse_container_args, parse_env_vars
 from srunx.runtime.sbatch.resolve import (
     CODE_DIR_ENV,
     code_dir_for,
@@ -552,7 +551,7 @@ def _sbatch_with_config(
             )
 
     # Parse environment variables
-    env_vars = _parse_env_vars(env)
+    env_vars = parse_env_vars(env)
 
     def typed(param: str) -> bool:
         return is_commandline(ctx.get_parameter_source(param))
@@ -602,7 +601,7 @@ def _sbatch_with_config(
     if no_container:
         env_config["container"] = None
     elif container is not None:
-        parsed = _parse_container_args(container)
+        parsed = parse_container_args(container)
         if parsed is not None:
             if container_runtime is not None:
                 # Explicit --container-runtime overrides
