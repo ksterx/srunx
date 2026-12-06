@@ -266,3 +266,103 @@ class TestExtraSbatchArgs:
             client.submit(job, extra_sbatch_args=["--export=NONE"])
 
         assert mock_logger.warning.called
+
+
+def _completed(stdout: str, returncode: int = 0) -> MagicMock:
+    res = MagicMock()
+    res.stdout = stdout
+    res.returncode = returncode
+    return res
+
+
+class TestArrayJobIds:
+    """Array task ids stay strings on the local client (REQ-F1, F3)."""
+
+    SQUEUE = (
+        "123_4|gpu|arr|alice|RUNNING|0:10|1:00:00|1|4|n1|n1|gpu:1\n"
+        "123_[5-7%2]|gpu|arr|alice|PENDING|0:00|1:00:00|1|4|(Priority)||gpu:1\n"
+        "124+0|gpu|het|alice|RUNNING|0:10|1:00:00|1|4|n2|n2|gpu:1\n"
+        "125|gpu|plain|alice|RUNNING|0:10|1:00:00|1|4|n3|n3|gpu:1\n"
+    )
+
+    def test_queue_keeps_task_and_range_ids_and_skips_hetjob(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed(self.SQUEUE),
+        ):
+            jobs = LocalClient().queue()
+
+        assert [j.job_id for j in jobs] == ["123_4", "123_[5-7%2]", "125"]
+
+    def test_queue_by_ids_keyed_by_task_id(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            calls.append(cmd)
+            if cmd[0] == "squeue":
+                return _completed("123_4|RUNNING|2026-01-01T00:00:00|0:10|n1\n")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["123_4"])
+
+        assert list(result) == ["123_4"]
+        assert result["123_4"].status == "RUNNING"
+        assert calls[0][calls[0].index("--jobs") + 1] == "123_4"
+
+    def test_range_row_never_answers_for_task_id(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("123_[4-6]|PENDING|N/A|0:00|\n")
+            return _completed("123_[4-6]|COMPLETED|N/A|N/A|0:00|\n")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            assert LocalClient().queue_by_ids(["123_4"]) == {}
+
+    def test_range_row_requested_by_own_id_is_flagged(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("123_[4-6]|PENDING|N/A|0:00|\n")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["123_[4-6]"])
+        assert result["123_[4-6]"].is_array_range is True
+
+    def test_sacct_task_row_kept_and_hetjob_row_skipped(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("")
+            return _completed(
+                "123_4|COMPLETED|N/A|N/A|0:10|n1\n"
+                "123_4.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+                "124+0|COMPLETED|N/A|N/A|0:10|n1\n"
+            )
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["123_4", "124"])
+        assert list(result) == ["123_4"]
+        assert result["123_4"].status == "COMPLETED"
+
+    def test_queue_by_ids_rejects_malformed_id(self) -> None:
+        with pytest.raises(ValueError):
+            LocalClient().queue_by_ids(["12a"])
+
+    def test_cancel_passes_array_task_id_to_scancel(self) -> None:
+        with patch("srunx.slurm.clients.local.subprocess.run") as run:
+            LocalClient().cancel("123_4")
+        run.assert_called_once_with(["scancel", "123_4"], check=True)
+
+    def test_submit_parses_parsable_output_as_string(self) -> None:
+        job = Job(
+            name="t",
+            command=["echo"],
+            environment=JobEnvironment(conda="env"),
+        )
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            patch("srunx.slurm.clients.local.render_job_script", return_value="/tmp/s"),
+        ):
+            run.return_value = _completed("123;cluster\n")
+            result = LocalClient().submit(job)
+        assert result.job_id == "123"

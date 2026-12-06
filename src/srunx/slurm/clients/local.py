@@ -23,6 +23,11 @@ from srunx.domain import (
     RunnableJobType,
     ShellJob,
 )
+from srunx.domain.job_ids import (
+    is_array_range,
+    normalize_job_id,
+    try_parse_job_id,
+)
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
 from srunx.slurm.parsing import GPU_TRES_RE
@@ -241,7 +246,7 @@ class LocalClient:
             )
 
         # --parsable outputs "job_id" or "job_id;cluster_name"
-        job_id = int(result.stdout.strip().split(";")[0])
+        job_id = normalize_job_id(result.stdout.strip().split(";")[0])
         job.job_id = job_id
         job.status = JobStatus.PENDING
 
@@ -276,7 +281,7 @@ class LocalClient:
         return job
 
     @staticmethod
-    def retrieve(job_id: int) -> BaseJob:
+    def retrieve(job_id: int | str) -> BaseJob:
         """Retrieve job information from SLURM.
 
         Args:
@@ -287,7 +292,7 @@ class LocalClient:
         """
         return get_job_status(job_id)
 
-    def status(self, job_id: int) -> BaseJob:
+    def status(self, job_id: str) -> BaseJob:
         """Return a :class:`BaseJob` snapshot of ``job_id``'s state.
 
         Thin alias for :meth:`retrieve` that satisfies
@@ -315,7 +320,7 @@ class LocalClient:
 
     def tail_log_incremental(
         self,
-        job_id: int,
+        job_id: str,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
@@ -356,7 +361,7 @@ class LocalClient:
 
     @staticmethod
     def _find_log_paths(
-        job_id: int, job_name: str | None = None
+        job_id: int | str, job_name: str | None = None
     ) -> tuple[str | None, str | None]:
         """Locate (stdout_path, stderr_path) for *job_id*.
 
@@ -440,7 +445,7 @@ class LocalClient:
             "mount concept. Use submit() with a Job/ShellJob instead."
         )
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: str) -> None:
         """Cancel a SLURM job.
 
         Args:
@@ -453,7 +458,7 @@ class LocalClient:
 
         try:
             subprocess.run(
-                ["scancel", str(job_id)],
+                ["scancel", normalize_job_id(job_id)],
                 check=True,
             )
             logger.info(f"Successfully cancelled job {job_id}")
@@ -498,9 +503,9 @@ class LocalClient:
             if len(parts) < 12:
                 continue
 
-            try:
-                job_id = int(parts[0].strip())
-            except ValueError:
+            # Unmodelled ids (e.g. heterogeneous ``123+0``) are skipped.
+            job_id = try_parse_job_id(parts[0].strip())
+            if job_id is None:
                 continue
 
             partition = parts[1].strip() or None
@@ -560,7 +565,7 @@ class LocalClient:
 
         return jobs
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for active jobs.
 
         Active jobs are read from ``squeue``. Jobs that have already left
@@ -582,8 +587,10 @@ class LocalClient:
         if not job_ids:
             return {}
 
-        results: dict[int, JobSnapshot] = {}
-        id_arg = ",".join(str(i) for i in job_ids)
+        ids = [normalize_job_id(j) for j in job_ids]
+        wanted = set(ids)
+        results: dict[str, JobSnapshot] = {}
+        id_arg = ",".join(ids)
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
         squeue_cmd = [
@@ -606,19 +613,21 @@ class LocalClient:
                 parts = line.split("|")
                 if len(parts) < 5:
                     continue
-                try:
-                    jid = int(parts[0].strip())
-                except ValueError:
+                # A task id is answered only by its own row; a range row
+                # (``123_[1-5]``) never stands in for it.
+                jid = try_parse_job_id(parts[0].strip())
+                if jid is None or jid not in wanted:
                     continue
                 results[jid] = JobSnapshot(
                     status=parts[1].strip(),
                     started_at=parse_slurm_datetime(parts[2]),
                     duration_secs=parse_slurm_duration(parts[3]),
                     nodelist=(parts[4].strip() or None),
+                    is_array_range=is_array_range(jid),
                 )
 
         # --- sacct fallback: terminal jobs ---
-        missing = [j for j in job_ids if j not in results]
+        missing = [j for j in ids if j not in results]
         if missing:
             sacct_cmd = [
                 "sacct",
@@ -644,11 +653,8 @@ class LocalClient:
                     raw_id = parts[0].strip()
                     if "." in raw_id:
                         continue
-                    try:
-                        jid = int(raw_id)
-                    except ValueError:
-                        continue
-                    if jid in results:
+                    jid = try_parse_job_id(raw_id)
+                    if jid is None or jid not in wanted or jid in results:
                         continue
                     raw_state = parts[1].strip()
                     status = raw_state.split()[0] if raw_state else "UNKNOWN"
@@ -658,13 +664,14 @@ class LocalClient:
                         completed_at=parse_slurm_datetime(parts[3]),
                         duration_secs=parse_slurm_duration(parts[4]),
                         nodelist=(parts[5].strip() or None),
+                        is_array_range=is_array_range(jid),
                     )
 
         return results
 
     def monitor(
         self,
-        job_obj_or_id: JobType | int,
+        job_obj_or_id: JobType | int | str,
         poll_interval: int = 5,
         sink: JobLifecycleSink | None = None,
     ) -> JobType:
@@ -682,7 +689,7 @@ class LocalClient:
         Raises:
             RuntimeError: If job fails.
         """
-        if isinstance(job_obj_or_id, int):
+        if isinstance(job_obj_or_id, int | str):
             job = self.retrieve(job_obj_or_id)
         else:
             job = job_obj_or_id
@@ -974,7 +981,7 @@ class LocalClient:
                             console.print(line, end="")
                         else:
                             # Check if job is still running
-                            job = self.retrieve(int(job_id))
+                            job = self.retrieve(normalize_job_id(job_id))
                             if job.status.value in [
                                 "COMPLETED",
                                 "FAILED",

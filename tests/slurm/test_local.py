@@ -76,7 +76,7 @@ class TestSlurm:
         client = Slurm()
         result = client.submit(sample_job)
 
-        assert result.job_id == 12345
+        assert result.job_id == "12345"
         assert (
             result._status == JobStatus.PENDING
         )  # Access private field to avoid refresh
@@ -138,7 +138,7 @@ class TestSlurm:
 
         result = client.submit(shell_job)
 
-        assert result.job_id == 12345
+        assert result.job_id == "12345"
         assert (
             result._status == JobStatus.PENDING
         )  # Access private field to avoid refresh
@@ -271,7 +271,7 @@ class TestSlurm:
         jobs = client.queue()
 
         assert len(jobs) == 2
-        assert jobs[0].job_id == 12345
+        assert jobs[0].job_id == "12345"
         assert jobs[0].name == "test_job1"
         # Use private _status field instead of status property to avoid refresh
         assert jobs[0]._status == JobStatus.RUNNING
@@ -279,7 +279,7 @@ class TestSlurm:
         assert jobs[0].gpus == 4  # gpu:4 per node * 1 node
         assert jobs[0].nodelist == "node1"
         assert jobs[0].requested_nodelist == "node1"
-        assert jobs[1].job_id == 12346
+        assert jobs[1].job_id == "12346"
         assert jobs[1].name == "test_job2"
         assert jobs[1]._status == JobStatus.PENDING
         assert jobs[1].nodelist == "(Priority)"

@@ -59,11 +59,11 @@ def submit_job(
     return client.submit(job, template_path=template_path, verbose=verbose)
 
 
-def retrieve_job(job_id: int) -> BaseJob:
+def retrieve_job(job_id: int | str) -> BaseJob:
     """Get job status (convenience function)."""
     return Slurm().retrieve(job_id)
 
 
-def cancel_job(job_id: int) -> None:
+def cancel_job(job_id: str) -> None:
     """Cancel a job (convenience function)."""
     Slurm().cancel(job_id)
