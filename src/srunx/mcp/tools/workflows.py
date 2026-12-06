@@ -347,6 +347,25 @@ def _run_workflow_impl(
             if not isinstance(raw, dict):
                 raw = {}
 
+            if dry_run:
+                # Preview only — mirrors ``srunx flow run --dry-run`` for a
+                # sweep. Must return before the orchestrator is built: a
+                # dry run that submits cells is the worst failure mode here.
+                from srunx.runtime.sweep.expand import expand_matrix
+
+                cells = expand_matrix(
+                    sweep_spec.matrix, {**(raw.get("args") or {}), **(args or {})}
+                )
+                return ok(
+                    dry_run=True,
+                    workflow=raw.get("name"),
+                    cell_count=len(cells),
+                    cells=cells,
+                    matrix=sweep_spec.matrix,
+                    max_parallel=sweep_spec.max_parallel,
+                    fail_fast=sweep_spec.fail_fast,
+                )
+
             # Mount-aware branch: apply the same ShellJob script-root guard
             # the Web sweep path runs, and submit every cell through a
             # bounded :class:`SlurmSSHExecutorPool` so concurrent cells

@@ -340,6 +340,26 @@ class TestRunWorkflowSweep:
         assert "submission_context" in kwargs
         assert kwargs["submission_context"] is None
 
+    def test_sweep_dry_run_never_submits(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        """A sweep with dry_run=True previews cells; it must not run them."""
+        yaml_path = _write_workflow(tmp_path)
+
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            result = run_workflow(
+                str(yaml_path),
+                sweep={"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2},
+                dry_run=True,
+                cluster="local",
+            )
+
+        assert result["success"] is True, result
+        assert result["dry_run"] is True
+        assert result["cell_count"] == 2
+        assert [c["lr"] for c in result["cells"]] == [0.1, 0.01]
+        orch_cls.return_value.run.assert_not_called()
+
     def test_python_prefix_rejected_in_sweep_matrix(
         self, tmp_path: Path, isolated_db: Path
     ) -> None:
