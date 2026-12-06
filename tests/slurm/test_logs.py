@@ -1,0 +1,171 @@
+"""Tests for srunx.slurm.logs."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+import pytest
+
+from srunx.slurm.logs import LogNotFoundError, resolve_log_paths
+
+
+class FakeRunner:
+    """Argv runner answering from a list of (predicate, stdout, exit code)."""
+
+    def __init__(self, *rules: tuple[Callable[[Sequence[str]], bool], str, int]):
+        self.rules = rules
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str]) -> tuple[str, str, int]:
+        self.calls.append(list(argv))
+        for pred, out, rc in self.rules:
+            if pred(argv):
+                return out, "", rc
+        return "", "", 1
+
+
+def _is(cmd: str) -> Callable[[Sequence[str]], bool]:
+    return lambda argv: argv[0] == cmd
+
+
+def _squeue_field(field: str) -> Callable[[Sequence[str]], bool]:
+    return lambda argv: argv[0] == "squeue" and f"{field}:2048" in argv
+
+
+SCONTROL_PLAIN = """JobId=55 JobName=train
+   UserId=alice(1000) GroupId=g(1)
+   WorkDir=/home/alice/proj
+   StdErr=/home/alice/proj/logs/train_55.err
+   StdIn=/dev/null
+   StdOut=/home/alice/proj/logs/train_55.out
+"""
+
+
+class TestResolveLogPaths:
+    def test_scontrol_first(self):
+        run = FakeRunner((_is("scontrol"), SCONTROL_PLAIN, 0))
+        loc = resolve_log_paths("55", run)
+        assert loc.source == "scontrol"
+        assert loc.stdout == "/home/alice/proj/logs/train_55.out"
+        assert loc.stderr == "/home/alice/proj/logs/train_55.err"
+        assert loc.workdir == "/home/alice/proj"
+        assert all(c[0] == "scontrol" for c in run.calls)
+
+    def test_relative_path_anchored_at_workdir_and_tokens_expanded(self):
+        out = SCONTROL_PLAIN.replace(
+            "/home/alice/proj/logs/train_55.out", "logs/%x_%j_%u.out"
+        )
+        loc = resolve_log_paths("55", FakeRunner((_is("scontrol"), out, 0)))
+        assert loc.stdout == "/home/alice/proj/logs/train_55_alice.out"
+
+    def test_squeue_when_scontrol_unavailable(self):
+        run = FakeRunner(
+            (_squeue_field("StdOut"), "/w/o.out\n", 0),
+            (_squeue_field("StdErr"), "/w/o.err\n", 0),
+        )
+        loc = resolve_log_paths("55", run)
+        assert (loc.source, loc.stdout, loc.stderr) == (
+            "squeue",
+            "/w/o.out",
+            "/w/o.err",
+        )
+
+    def test_squeue_null_is_not_a_path(self):
+        run = FakeRunner(
+            (_squeue_field("StdOut"), "(null)\n", 0),
+            (_squeue_field("StdErr"), "N/A\n", 0),
+        )
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run)
+
+    def test_sacct_with_stdout_fields(self):
+        row = "/w/%x-%j.out|/w/%x-%j.err|/w|job|bob|55|55\n"
+        run = FakeRunner((lambda a: a[0] == "sacct" and "StdOut" in a[-1], row, 0))
+        loc = resolve_log_paths("55", run)
+        assert loc.source == "sacct"
+        assert loc.stdout == "/w/job-55.out"
+        assert loc.stderr == "/w/job-55.err"
+
+    def test_workdir_search_when_sacct_lacks_stdout(self):
+        old_row = "/w|job|bob|55|55\n"
+        run = FakeRunner(
+            (lambda a: a[0] == "sacct" and a[-1].startswith("WorkDir"), old_row, 0),
+            (_is("find"), "/w/slurm-55.out\n/w/x_55.err\n", 0),
+        )
+        loc = resolve_log_paths("55", run)
+        assert loc.source == "workdir"
+        assert loc.stdout == "/w/slurm-55.out"
+        assert loc.stderr == "/w/x_55.err"
+        find = next(c for c in run.calls if c[0] == "find")
+        assert find[1] == "/w"
+
+    def test_pattern_search_last(self):
+        run = FakeRunner((_is("find"), "/logs/slurm-55.out\n", 0))
+        loc = resolve_log_paths("55", run, search_dirs=["/logs", "relative"])
+        assert loc.source == "pattern"
+        assert loc.stdout == "/logs/slurm-55.out"
+        finds = [c for c in run.calls if c[0] == "find"]
+        assert [c[1] for c in finds] == ["/logs"]
+
+    def test_not_found_lists_every_source(self):
+        with pytest.raises(LogNotFoundError) as ei:
+            resolve_log_paths("55", FakeRunner(), search_dirs=["/logs"])
+        tried = " | ".join(ei.value.tried)
+        for source in ("scontrol", "squeue", "sacct", "workdir", "pattern"):
+            assert source in tried
+        assert len(ei.value.tried) == 5
+
+    def test_runner_exception_is_a_failed_source(self):
+        def boom(argv: Sequence[str]) -> tuple[str, str, int]:
+            raise OSError("no scontrol")
+
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", boom)
+
+    def test_invalid_job_id_rejected(self):
+        with pytest.raises(ValueError):
+            resolve_log_paths("55; touch x", FakeRunner())
+
+    def test_unsafe_job_name_not_used_in_patterns(self):
+        run = FakeRunner()
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run, job_name="a b;c", search_dirs=["/logs"])
+        for call in run.calls:
+            assert not any("a b;c" in tok for tok in call)
+
+
+SCONTROL_ARRAY = """JobId=124 ArrayJobId=123 ArrayTaskId=4 JobName=arr
+   UserId=alice(1000) GroupId=g(1)
+   WorkDir=/w
+   StdErr=/w/slurm-%A_%a.out
+   StdOut=/w/slurm-%A_%a.out
+"""
+
+
+class TestResolveArrayLogPaths:
+    def test_scontrol_array_fields_expand_a_and_a(self):
+        run = FakeRunner((_is("scontrol"), SCONTROL_ARRAY, 0))
+        loc = resolve_log_paths("123_4", run)
+        assert loc.stdout == "/w/slurm-123_4.out"
+        assert run.calls[0] == ["scontrol", "show", "job", "123_4"]
+
+    def test_own_id_used_for_j(self):
+        out = SCONTROL_ARRAY.replace("slurm-%A_%a.out", "%x-%j.out", 1)
+        loc = resolve_log_paths("123_4", FakeRunner((_is("scontrol"), out, 0)))
+        assert loc.stderr == "/w/arr-124.out"
+
+    def test_sacct_array_row(self):
+        row = "/w/slurm-%A_%a.out||/w|arr|bob|123_4|124\n"
+        run = FakeRunner((lambda a: a[0] == "sacct" and "StdOut" in a[-1], row, 0))
+        loc = resolve_log_paths("123_4", run)
+        assert loc.stdout == "/w/slurm-123_4.out"
+
+    def test_requested_array_id_used_when_source_has_no_array_fields(self):
+        out = SCONTROL_ARRAY.replace("ArrayJobId=123 ArrayTaskId=4 ", "")
+        loc = resolve_log_paths("123_4", FakeRunner((_is("scontrol"), out, 0)))
+        assert loc.stdout == "/w/slurm-123_4.out"
+
+    def test_unknown_own_id_leaves_j_untouched(self):
+        out = "   StdOut=/w/%j.out\n   WorkDir=/w\n"
+        loc = resolve_log_paths("123_4", FakeRunner((_is("scontrol"), out, 0)))
+        assert loc.stdout == "/w/%j.out"

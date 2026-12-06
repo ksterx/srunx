@@ -1,0 +1,327 @@
+"""Transport-agnostic SLURM log discovery and bounded log reading.
+
+``resolve_log_paths`` finds a job's real ``StdOut`` / ``StdErr`` through
+scontrol, squeue, sacct, a search under the job's ``WorkDir`` and finally a
+filename-pattern search. ``read_log`` reads one file with a byte cap applied
+on the machine that holds the file, so a multi-GB log never crosses the wire.
+
+Both take a :data:`RunCmd`: a callable that runs an argv list and returns
+``(stdout, stderr, exit_code)``. The local runner passes the argv to
+``subprocess`` without a shell and the SSH runner joins it with
+``shlex.quote``, so a path that came from another user's job record is never
+interpreted by a shell.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from srunx.common.logging import get_logger
+from srunx.domain.job_ids import array_task, base_job_id, normalize_job_id
+from srunx.ssh.core.log_reader import expand_slurm_filename
+
+logger = get_logger(__name__)
+
+RunCmd = Callable[[Sequence[str]], tuple[str, str, int]]
+
+LogSource = Literal["scontrol", "squeue", "sacct", "workdir", "pattern"]
+
+_UNSET = {"", "N/A", "(null)", "None"}
+_SAFE_NAME = re.compile(r"[\w\-\.]+")
+
+
+class LogNotFoundError(Exception):
+    """No log path could be found; ``tried`` lists every source consulted."""
+
+    def __init__(self, job_id: str, tried: Sequence[str]) -> None:
+        self.job_id = job_id
+        self.tried = tuple(tried)
+        super().__init__(
+            f"No log files found for job {job_id}. Tried: " + "; ".join(self.tried)
+        )
+
+
+class LogUnreadableError(Exception):
+    """A log path is known but could not be read."""
+
+    def __init__(self, path: str, detail: str = "") -> None:
+        self.path = path
+        message = f"Cannot read log file {path}"
+        super().__init__(f"{message}: {detail}" if detail else message)
+
+
+@dataclass(frozen=True)
+class LogLocation:
+    stdout: str | None
+    stderr: str | None
+    source: LogSource
+    workdir: str | None
+
+
+@dataclass(frozen=True)
+class _JobFacts:
+    """What a source told us about the job (all optional)."""
+
+    stdout: str | None = None
+    stderr: str | None = None
+    workdir: str | None = None
+    name: str | None = None
+    user: str | None = None
+    own_id: str | None = None
+    array_job_id: str | None = None
+    array_task_id: str | None = None
+
+
+def _clean(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    return None if value in _UNSET else value
+
+
+def _run(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, int]:
+    """Run *argv*; a runner exception counts as a failed command."""
+    try:
+        out, _, rc = run_cmd(argv)
+    except Exception as exc:  # noqa: BLE001 - a broken runner must not abort the chain
+        logger.debug("log resolution command {} failed: {}", argv[0], exc)
+        return "", 1
+    return out, rc
+
+
+def _requested_array_ids(job_id: str) -> tuple[str | None, str | None]:
+    task = array_task(job_id)
+    if task is None or task.startswith("["):
+        return None, None
+    return base_job_id(job_id), task
+
+
+def _finalize(
+    raw: str | None, facts: _JobFacts, job_id: str, name_fallback: str | None
+) -> str | None:
+    """Expand filename tokens and anchor a relative path at the WorkDir."""
+    path = _clean(raw)
+    if path is None:
+        return None
+    req_array, req_task = _requested_array_ids(job_id)
+    array_job_id = facts.array_job_id or req_array
+    array_task_id = facts.array_task_id or req_task
+    own = facts.own_id
+    if own is None:
+        # An unknown own id for an array task leaves %j untouched rather
+        # than writing the "123_4" form where the numeric id belongs.
+        own = "%j" if req_array else job_id
+    path = expand_slurm_filename(
+        path,
+        job_id=own,
+        job_name=facts.name or name_fallback or "%x",
+        user=facts.user or "%u",
+        array_job_id=array_job_id,
+        array_task_id=array_task_id,
+    )
+    if not path.startswith("/") and facts.workdir and facts.workdir.startswith("/"):
+        path = f"{facts.workdir.rstrip('/')}/{path}"
+    return path
+
+
+# --- sources ---------------------------------------------------------------
+
+
+def _from_scontrol(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
+    out, rc = _run(run_cmd, ["scontrol", "show", "job", job_id])
+    if rc != 0 or not out.strip():
+        return None
+    # Several records come back for an array parent; the first is enough.
+    records = re.split(r"(?m)^(?=\s*JobId=)", out)
+    block = next((r for r in records if "JobId=" in r), out)
+    values: dict[str, str] = {}
+    for line in block.splitlines():
+        stripped = line.strip()
+        # Path-bearing fields sit alone on their line, so spaces are safe.
+        for key in ("StdOut", "StdErr", "WorkDir"):
+            if stripped.startswith(f"{key}="):
+                values[key] = stripped[len(key) + 1 :]
+        if stripped.startswith("JobId="):
+            for tok in re.finditer(r"(\w+)=(\S+)", stripped):
+                if tok.group(1) in {"JobId", "ArrayJobId", "ArrayTaskId"}:
+                    values[tok.group(1)] = tok.group(2)
+            m = re.search(r"JobName=(.*)$", stripped)
+            if m:
+                values["JobName"] = m.group(1)
+        m = re.search(r"UserId=([^(\s]+)", stripped)
+        if m:
+            values["UserId"] = m.group(1)
+    return _JobFacts(
+        stdout=_clean(values.get("StdOut")),
+        stderr=_clean(values.get("StdErr")),
+        workdir=_clean(values.get("WorkDir")),
+        name=_clean(values.get("JobName")),
+        user=_clean(values.get("UserId")),
+        own_id=_clean(values.get("JobId")),
+        array_job_id=_clean(values.get("ArrayJobId")),
+        array_task_id=_clean(values.get("ArrayTaskId")),
+    )
+
+
+def _squeue_field(run_cmd: RunCmd, job_id: str, field: str) -> str | None:
+    out, rc = _run(run_cmd, ["squeue", "-h", "-j", job_id, "-O", f"{field}:2048"])
+    if rc != 0:
+        return None
+    first = out.strip().splitlines()
+    return _clean(first[0]) if first else None
+
+
+def _from_squeue(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
+    # One call per field: a path containing spaces cannot blur the boundary
+    # between StdOut and StdErr.
+    stdout = _squeue_field(run_cmd, job_id, "StdOut")
+    stderr = _squeue_field(run_cmd, job_id, "StdErr")
+    if stdout is None and stderr is None:
+        return None
+    ids = _squeue_field(run_cmd, job_id, "JobID")
+    return _JobFacts(
+        stdout=stdout,
+        stderr=stderr,
+        workdir=_squeue_field(run_cmd, job_id, "WorkDir"),
+        name=_squeue_field(run_cmd, job_id, "Name"),
+        user=_squeue_field(run_cmd, job_id, "UserName"),
+        own_id=ids.split("_")[0] if ids and ids.split("_")[0].isdigit() else None,
+        array_job_id=_squeue_field(run_cmd, job_id, "ArrayJobID"),
+        array_task_id=_squeue_field(run_cmd, job_id, "ArrayTaskID"),
+    )
+
+
+def _first_row(out: str, rc: int) -> list[str]:
+    return out.strip().splitlines()[0].split("|") if rc == 0 and out.strip() else []
+
+
+def _from_sacct(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
+    base = ["sacct", "-j", job_id, "-X", "-n", "-P", "-o"]
+    out, rc = _run(
+        run_cmd, [*base, "StdOut,StdErr,WorkDir,JobName,User,JobID,JobIDRaw"]
+    )
+    row = _first_row(out, rc)
+    has_paths = len(row) == 7
+    if not has_paths:
+        # Older Slurm: sacct has no StdOut / StdErr fields.
+        out, rc = _run(run_cmd, [*base, "WorkDir,JobName,User,JobID,JobIDRaw"])
+        row = _first_row(out, rc)
+        if len(row) != 5:
+            return None
+        row = ["", "", *row]
+    stdout, stderr, workdir, name, user, jid, raw = (f.strip() for f in row)
+    array_job_id, array_task_id = _requested_array_ids(jid)
+    return _JobFacts(
+        stdout=_clean(stdout),
+        stderr=_clean(stderr),
+        workdir=_clean(workdir),
+        name=_clean(name),
+        user=_clean(user),
+        own_id=raw if raw.isdigit() else None,
+        array_job_id=array_job_id,
+        array_task_id=array_task_id,
+    )
+
+
+def _find_newest(
+    run_cmd: RunCmd, directory: str, names: Sequence[str], *, depth: int
+) -> list[str]:
+    """Files under *directory* matching any of *names*, newest first."""
+    argv: list[str] = ["find", directory, "-maxdepth", str(depth), "-type", "f", "("]
+    for i, name in enumerate(names):
+        if i:
+            argv.append("-o")
+        argv += ["-name", name]
+    argv += [")", "-exec", "ls", "-t", "{}", "+"]
+    out, rc = _run(run_cmd, argv)
+    if rc != 0:
+        return []
+    return [line for line in out.splitlines() if line.startswith("/")]
+
+
+def _id_names(job_id: str, own_id: str | None) -> list[str]:
+    ids = [job_id]
+    if own_id and own_id != job_id:
+        ids.append(own_id)
+    names: list[str] = []
+    for i in ids:
+        names += [f"*[!0-9]{i}.*", f"{i}.*", f"*[!0-9]{i}"]
+    return names
+
+
+def _is_stderr_name(path: str) -> bool:
+    return path.rsplit("/", 1)[-1].endswith((".err", ".error", ".stderr"))
+
+
+def _split_streams(files: list[str]) -> tuple[str | None, str | None]:
+    stdout = next((f for f in files if not _is_stderr_name(f)), None)
+    stderr = next((f for f in files if _is_stderr_name(f)), None)
+    return stdout, stderr
+
+
+def resolve_log_paths(
+    job_id: str,
+    run_cmd: RunCmd,
+    *,
+    job_name: str | None = None,
+    search_dirs: Sequence[str] = (),
+) -> LogLocation:
+    """Find the stdout / stderr paths of *job_id*.
+
+    Tries scontrol, squeue, sacct, a search under the job's ``WorkDir`` and
+    finally filename patterns in *search_dirs* (absolute directories only).
+    Raises :class:`LogNotFoundError` listing every source consulted.
+    """
+    job_id = normalize_job_id(job_id)
+    safe_name = job_name if job_name and _SAFE_NAME.fullmatch(job_name) else None
+    tried: list[str] = []
+    workdir: str | None = None
+    own_id: str | None = None
+
+    sources: list[tuple[LogSource, Callable[[str, RunCmd], _JobFacts | None]]] = [
+        ("scontrol", _from_scontrol),
+        ("squeue", _from_squeue),
+        ("sacct", _from_sacct),
+    ]
+    for source, fetch in sources:
+        facts = fetch(job_id, run_cmd)
+        if facts is None:
+            tried.append(f"{source}: no record or command unavailable")
+            continue
+        workdir = workdir or facts.workdir
+        own_id = own_id or facts.own_id
+        stdout = _finalize(facts.stdout, facts, job_id, safe_name)
+        stderr = _finalize(facts.stderr, facts, job_id, safe_name)
+        if stdout or stderr:
+            return LogLocation(stdout, stderr, source, facts.workdir or workdir)
+        tried.append(f"{source}: record has no StdOut/StdErr")
+
+    if workdir and workdir.startswith("/"):
+        files = _find_newest(run_cmd, workdir, _id_names(job_id, own_id), depth=3)
+        stdout, stderr = _split_streams(files)
+        if stdout or stderr:
+            return LogLocation(stdout, stderr, "workdir", workdir)
+        tried.append(f"workdir: nothing named after the job id under {workdir}")
+    else:
+        tried.append("workdir: unknown")
+
+    dirs = [d for d in search_dirs if d.startswith("/")]
+    if dirs:
+        ident = own_id or job_id
+        names = [f"*_{ident}.log", f"*_{ident}.out", f"slurm-{ident}.out"]
+        names += [f"slurm-{ident}.err", f"job_{ident}.log", f"{ident}.log"]
+        if safe_name:
+            names = [f"{safe_name}_{ident}.log", f"{safe_name}_{ident}.out", *names]
+        for directory in dirs:
+            files = _find_newest(run_cmd, directory, names, depth=1)
+            stdout, stderr = _split_streams(files)
+            if stdout or stderr:
+                return LogLocation(stdout, stderr, "pattern", workdir)
+        tried.append("pattern: no match in " + ", ".join(dirs))
+    else:
+        tried.append("pattern: no search directories")
+
+    raise LogNotFoundError(job_id, tried)
