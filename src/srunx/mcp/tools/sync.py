@@ -446,6 +446,11 @@ def sync_files(
     that exist only on the destination side are left untouched unless
     ``delete=True``.
 
+    WARNING: ``direction="pull"`` OVERWRITES local files that differ from the
+    cluster's copy (like ``srunx cluster sync --pull``), including local
+    edits that were never pushed. Run it with ``dry_run=True`` first to
+    preview the itemized changes.
+
     That means a file deleted locally stays on the cluster, where a job can
     still pick it up. This tool does not report those — call ``inspect_mount``
     to see them. It is read-only, so it is safe to call before or after a sync;
@@ -479,7 +484,8 @@ def sync_files(
             approval. Only pass True when the user confirmed the target.
             Pulls need none (they only write the mount's local directory).
         direction: ``"push"`` (local to cluster) or ``"pull"`` (cluster to
-            local). With ``delete=True`` a pull deletes LOCAL files that no
+            local). A pull overwrites modified local files; preview it with
+            ``dry_run=True`` first. With ``delete=True`` a pull deletes LOCAL files that no
             longer exist on the cluster, under the same ``max_delete`` cap
             and dry-run preflight as a push mirror.
         exclude: Extra rsync exclude patterns for this call, added to the
