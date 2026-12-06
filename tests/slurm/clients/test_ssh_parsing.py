@@ -370,7 +370,7 @@ class TestGetJobParsing:
         adapter = object.__new__(SlurmSSHClient)
 
         with pytest.raises(ValueError, match="No job information found"):
-            adapter.get_job(99999)  # type: ignore[arg-type]
+            adapter.get_job("99999")
 
 
 # ── sinfo/squeue Resource Parsing ─────────────────

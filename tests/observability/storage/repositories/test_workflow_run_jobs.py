@@ -70,7 +70,7 @@ def test_update_job_id_associates_slurm_id(
     conn.commit()
 
     row_id = repo.create(run_id, "train")
-    assert repo.update_job_id(row_id, 101) is True  # type: ignore[arg-type]
+    assert repo.update_job_id(row_id, "101") is True
 
     rows = repo.list_by_run(run_id)
     assert rows[0].job_id == "101"
@@ -79,7 +79,7 @@ def test_update_job_id_associates_slurm_id(
 def test_update_job_id_returns_false_on_missing(
     repo: WorkflowRunJobRepository,
 ) -> None:
-    assert repo.update_job_id(9999, 1) is False  # type: ignore[arg-type]
+    assert repo.update_job_id(9999, "1") is False
 
 
 def test_list_by_run_empty(repo: WorkflowRunJobRepository, run_id: int) -> None:

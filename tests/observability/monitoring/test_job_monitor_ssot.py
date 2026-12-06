@@ -42,7 +42,7 @@ def repo(db_conn: sqlite3.Connection) -> JobStateTransitionRepository:
     return JobStateTransitionRepository(db_conn)
 
 
-def _seed_job(conn: sqlite3.Connection, job_id: int) -> None:
+def _seed_job(conn: sqlite3.Connection, job_id: str) -> None:
     """Insert a minimal ``jobs`` row so the FK on transitions holds.
 
     The ``job_state_transitions.job_id`` column has a foreign key
@@ -90,7 +90,7 @@ def test_transitions_recorded_with_cli_monitor_source(
     db_conn: sqlite3.Connection, repo: JobStateTransitionRepository
 ) -> None:
     """PENDING -> RUNNING -> COMPLETED produces 2 transition rows."""
-    job_id = 4242
+    job_id = "4242"
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
@@ -102,7 +102,7 @@ def test_transitions_recorded_with_cli_monitor_source(
         iter([JobStatus.PENDING, JobStatus.RUNNING, JobStatus.COMPLETED]),
     )
 
-    history = repo.history_for_job(job_id, scheduler_key="local")  # type: ignore[arg-type]
+    history = repo.history_for_job(job_id, scheduler_key="local")
     # First observation (previous=None) is NOT recorded; only the real
     # transitions are persisted.
     assert [(t.from_status, t.to_status) for t in history] == [
@@ -116,7 +116,7 @@ def test_first_observation_is_not_recorded(
     db_conn: sqlite3.Connection, repo: JobStateTransitionRepository
 ) -> None:
     """Observing a single state produces zero DB rows."""
-    job_id = 4243
+    job_id = "4243"
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
@@ -124,14 +124,14 @@ def test_first_observation_is_not_recorded(
 
     _drive_states(monitor, client, iter([JobStatus.PENDING]))
 
-    assert repo.history_for_job(job_id, scheduler_key="local") == []  # type: ignore[arg-type]
+    assert repo.history_for_job(job_id, scheduler_key="local") == []
 
 
 def test_duplicate_status_does_not_produce_extra_rows(
     db_conn: sqlite3.Connection, repo: JobStateTransitionRepository
 ) -> None:
     """Seeing the same status twice in a row inserts only the real transitions."""
-    job_id = 4244
+    job_id = "4244"
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
@@ -151,7 +151,7 @@ def test_duplicate_status_does_not_produce_extra_rows(
         ),
     )
 
-    history = repo.history_for_job(job_id, scheduler_key="local")  # type: ignore[arg-type]
+    history = repo.history_for_job(job_id, scheduler_key="local")
     assert [(t.from_status, t.to_status) for t in history] == [
         ("PENDING", "RUNNING"),
         ("RUNNING", "COMPLETED"),
@@ -162,8 +162,8 @@ def test_multiple_jobs_tracked_independently(
     db_conn: sqlite3.Connection, repo: JobStateTransitionRepository
 ) -> None:
     """Each job's transitions are scoped to its own job_id."""
-    _seed_job(db_conn, 100)
-    _seed_job(db_conn, 200)
+    _seed_job(db_conn, "100")
+    _seed_job(db_conn, "200")
 
     client = MagicMock()
     monitor = JobMonitor(job_ids=[100, 200], client=client, transition_repo=repo)  # type: ignore[list-item]
@@ -183,8 +183,8 @@ def test_multiple_jobs_tracked_independently(
         )
         monitor._notify_callbacks("state_changed")
 
-    hist_100 = repo.history_for_job(100, scheduler_key="local")  # type: ignore[arg-type]
-    hist_200 = repo.history_for_job(200, scheduler_key="local")  # type: ignore[arg-type]
+    hist_100 = repo.history_for_job("100", scheduler_key="local")
+    hist_200 = repo.history_for_job("200", scheduler_key="local")
 
     assert [(t.from_status, t.to_status) for t in hist_100] == [
         ("PENDING", "RUNNING"),
@@ -212,7 +212,7 @@ def test_no_repo_injected_no_writes_no_errors(
     :class:`srunx.history.JobHistory.update_job_completion` — see the
     dual-write migration in :mod:`srunx.history`.
     """
-    job_id = 5555
+    job_id = "5555"
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
@@ -227,7 +227,7 @@ def test_no_repo_injected_no_writes_no_errors(
     )
 
     # Only the terminal transition is mirrored by the history dual-write.
-    history = repo.history_for_job(job_id, scheduler_key="local")  # type: ignore[arg-type]
+    history = repo.history_for_job(job_id, scheduler_key="local")
     assert [(t.from_status, t.to_status) for t in history] == [
         (None, "COMPLETED"),
     ]

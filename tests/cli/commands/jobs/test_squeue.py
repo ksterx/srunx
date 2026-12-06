@@ -26,7 +26,7 @@ def runner() -> CliRunner:
 
 def _make_job(
     *,
-    job_id: int,
+    job_id: str,
     name: str,
     user: str,
     partition: str,
@@ -58,7 +58,7 @@ def _make_job(
 def mock_jobs() -> list[BaseJob]:
     return [
         _make_job(
-            job_id=12345,
+            job_id="12345",
             name="gpu_job",
             user="alice",
             partition="gpu",
@@ -69,7 +69,7 @@ def mock_jobs() -> list[BaseJob]:
             nodelist="dgx-node[1-2]",
         ),
         _make_job(
-            job_id=12346,
+            job_id="12346",
             name="cpu_job",
             user="bob",
             partition="defq",
@@ -80,7 +80,7 @@ def mock_jobs() -> list[BaseJob]:
             nodelist="(Priority)",
         ),
         _make_job(
-            job_id=12347,
+            job_id="12347",
             name="multi_gpu",
             user="ksterx",
             partition="gpu",
@@ -423,7 +423,7 @@ class TestStringJobIds:
     def _jobs(self) -> list[BaseJob]:
         return [
             _make_job(
-                job_id=jid,  # type: ignore[arg-type]
+                job_id=jid,
                 name=f"j{jid}",
                 user="alice",
                 partition="gpu",

@@ -70,13 +70,13 @@ def _seed_endpoint(
         conn.close()
 
 
-def _seed_job(db_path: Path, *, job_id: int = 123) -> None:
+def _seed_job(db_path: Path, *, job_id: str = "123") -> None:
     from srunx.observability.storage.repositories.jobs import JobRepository
 
     conn = open_connection(db_path)
     try:
         JobRepository(conn).record_submission(
-            job_id=job_id,  # type: ignore[arg-type]
+            job_id=job_id,
             name=f"job_{job_id}",
             status="PENDING",
             submission_source="web",
@@ -273,7 +273,7 @@ def test_post_uses_adapter_scheduler_key(
             config={"webhook_url": "https://hooks.slack.com/services/X/Y/Z"},
         )
         JobRepository(conn).record_submission(
-            job_id=77,  # type: ignore[arg-type]
+            job_id="77",
             name="job_ssh",
             status="PENDING",
             submission_source="web",
@@ -348,7 +348,7 @@ class TestStringJobIds:
     ) -> None:
         client, db = client_and_db
         endpoint_id = _seed_endpoint(db)
-        _seed_job(db, job_id="123_4")  # type: ignore[arg-type]
+        _seed_job(db, job_id="123_4")
 
         r = client.post(
             "/api/watches",

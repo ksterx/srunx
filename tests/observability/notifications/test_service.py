@@ -314,9 +314,9 @@ class TestCreateWatchForJob:
         service, watches, subscriptions, *_ = _build_service(conn)
 
         watch_id = service.create_watch_for_job(
-            job_id=99,  # type: ignore[arg-type]
+            job_id="99",
             endpoint_id=None,
-            preset="terminal",  # type: ignore[arg-type]
+            preset="terminal",
         )
         watch = watches.get(watch_id)
         assert watch is not None
@@ -334,9 +334,9 @@ class TestCreateWatchForJob:
 
         endpoint_id = endpoints.create("slack_webhook", "default", {"webhook_url": "x"})
         watch_id = service.create_watch_for_job(
-            job_id=100,  # type: ignore[arg-type]
+            job_id="100",
             endpoint_id=endpoint_id,
-            preset="running_and_terminal",  # type: ignore[arg-type]
+            preset="running_and_terminal",
         )
         subs = subscriptions.list_by_watch(watch_id)
         assert len(subs) == 1

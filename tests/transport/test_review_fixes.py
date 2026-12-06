@@ -95,7 +95,7 @@ class TestPollerThreadsSchedulerKey:
         # Seed an SSH-recorded job + baseline PENDING transition under
         # scheduler_key='ssh:dgx'.
         JobRepository(conn).record_submission(
-            job_id=500,  # type: ignore[arg-type]
+            job_id="500",
             name="ssh_job",
             status="PENDING",
             submission_source="web",
@@ -104,7 +104,7 @@ class TestPollerThreadsSchedulerKey:
             scheduler_key="ssh:dgx",
         )
         JobStateTransitionRepository(conn).insert(
-            job_id=500,  # type: ignore[arg-type]
+            job_id="500",
             from_status=None,
             to_status="PENDING",
             source="webhook",
@@ -123,8 +123,8 @@ class TestPollerThreadsSchedulerKey:
         # latest_for_job('local', 500) lookup inside the poller would
         # return None and no transition would be written.
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            500,  # type: ignore[arg-type]
-            scheduler_key="ssh:dgx",  # type: ignore[arg-type]
+            "500",
+            scheduler_key="ssh:dgx",
         )
         assert latest is not None, (
             "SSH transition lost — poller joined on scheduler_key='local'"
@@ -132,7 +132,7 @@ class TestPollerThreadsSchedulerKey:
         assert latest.to_status == "RUNNING"
 
         # And the jobs.status update targeted the SSH row.
-        job_row = JobRepository(conn).get(500, scheduler_key="ssh:dgx")  # type: ignore[arg-type]
+        job_row = JobRepository(conn).get("500", scheduler_key="ssh:dgx")
         assert job_row is not None
         assert job_row.status == "RUNNING"
 
@@ -275,7 +275,7 @@ class TestWorkflowResponseResolvesSSHChildren:
 
         # Seed one SSH-backed child job + membership.
         row_id = JobRepository(conn).record_submission(
-            job_id=8001,  # type: ignore[arg-type]
+            job_id="8001",
             name="ssh_child",
             status="RUNNING",
             submission_source="workflow",
@@ -405,7 +405,7 @@ class TestStatusSnapshotDoesNotRefresh:
 
         # Any lazy refresh would invoke subprocess.run inside BaseJob.refresh.
         with _patch("srunx.domain.jobs.subprocess.run") as sub_run:
-            job = adapter.status(12345)  # type: ignore[arg-type]
+            job = adapter.status("12345")
             # Touch .status AFTER the static _REFRESH_INTERVAL has long
             # elapsed — a non-parked _last_refresh would fire sacct here.
             time.sleep(0.01)

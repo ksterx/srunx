@@ -113,9 +113,9 @@ class _StubRegistry:
         return _Handle(client)
 
 
-def _seed_job(conn: sqlite3.Connection, job_id: int, status: str = "PENDING") -> int:
+def _seed_job(conn: sqlite3.Connection, job_id: str, status: str = "PENDING") -> int:
     return JobRepository(conn).record_submission(
-        job_id=job_id,  # type: ignore[arg-type]
+        job_id=job_id,
         name=f"job_{job_id}",
         status=status,
         submission_source="web",
@@ -128,13 +128,13 @@ def _seed_watch(conn: sqlite3.Connection, target_ref: str) -> int:
 
 def _seed_pending_transition(
     conn: sqlite3.Connection,
-    job_id: int,
+    job_id: str,
     status: str,
     *,
     scheduler_key: str = "local",
 ) -> int:
     return JobStateTransitionRepository(conn).insert(
-        job_id=job_id,  # type: ignore[arg-type]
+        job_id=job_id,
         from_status=None,
         to_status=status,
         source="poller",
@@ -155,12 +155,12 @@ class TestRegistryGroupBy:
 
         conn, db_path = tmp_srunx_db
 
-        _seed_job(conn, 100, "PENDING")
-        _seed_job(conn, 200, "PENDING")
+        _seed_job(conn, "100", "PENDING")
+        _seed_job(conn, "200", "PENDING")
         _seed_watch(conn, "job:local:100")
         _seed_watch(conn, "job:ssh:dgx:200")
-        _seed_pending_transition(conn, 100, "PENDING")
-        _seed_pending_transition(conn, 200, "PENDING")
+        _seed_pending_transition(conn, "100", "PENDING")
+        _seed_pending_transition(conn, "200", "PENDING")
 
         local = _StubQueueClient({100: JobSnapshot(status="RUNNING")})
         ssh = _StubQueueClient({200: JobSnapshot(status="RUNNING")})
@@ -185,12 +185,12 @@ class TestRegistryGroupBy:
 
         conn, db_path = tmp_srunx_db
 
-        _seed_job(conn, 10, "PENDING")
-        _seed_job(conn, 20, "PENDING")
+        _seed_job(conn, "10", "PENDING")
+        _seed_job(conn, "20", "PENDING")
         _seed_watch(conn, "job:local:10")
         _seed_watch(conn, "job:ssh:ghost:20")
-        _seed_pending_transition(conn, 10, "PENDING")
-        _seed_pending_transition(conn, 20, "PENDING")
+        _seed_pending_transition(conn, "10", "PENDING")
+        _seed_pending_transition(conn, "20", "PENDING")
 
         local = _StubQueueClient({10: JobSnapshot(status="RUNNING")})
         # ``ssh:ghost`` is intentionally missing — registry.resolve returns None.

@@ -51,7 +51,7 @@ class TestSlurmTailLogIncremental:
         """If the log file doesn't exist yet, return empty LogChunk at same offset."""
         s = Slurm()
         with patch.object(Slurm, "_find_log_paths", return_value=(None, None)):
-            chunk = s.tail_log_incremental(job_id=1, stdout_offset=0, stderr_offset=0)  # type: ignore[arg-type]
+            chunk = s.tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)
             assert isinstance(chunk, LogChunk)
             assert chunk.stdout == ""
             assert chunk.stderr == ""
@@ -65,7 +65,7 @@ class TestSlurmTailLogIncremental:
         s = Slurm()
         with patch.object(Slurm, "_find_log_paths", return_value=(str(log), str(log))):
             # Fresh read: offset 0 → all bytes.
-            chunk = s.tail_log_incremental(job_id=1, stdout_offset=0, stderr_offset=0)  # type: ignore[arg-type]
+            chunk = s.tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)
             assert chunk.stdout == "line1\nline2\n"
             assert chunk.stdout_offset == len(b"line1\nline2\n")
             # When stderr is the same path as stdout, we don't double-count.
@@ -76,7 +76,7 @@ class TestSlurmTailLogIncremental:
         """Return value is a Pydantic LogChunk, not a tuple or dict."""
         s = Slurm()
         with patch.object(Slurm, "_find_log_paths", return_value=(None, None)):
-            chunk = s.tail_log_incremental(job_id=1)  # type: ignore[arg-type]
+            chunk = s.tail_log_incremental(job_id="1")
         assert isinstance(chunk, LogChunk)
 
 
@@ -192,9 +192,9 @@ class TestSlurmSSHClientProtocolCompliance:
         ):
             adapter = SlurmSSHClient.__new__(SlurmSSHClient)
             chunk = adapter.tail_log_incremental(
-                job_id=1,  # type: ignore[arg-type]
+                job_id="1",
                 stdout_offset=0,
-                stderr_offset=0,  # type: ignore[arg-type]
+                stderr_offset=0,
             )
         assert isinstance(chunk, LogChunk)
         assert chunk.stdout == "stdout bytes"

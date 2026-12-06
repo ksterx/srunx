@@ -13,7 +13,7 @@ from srunx.slurm.protocols import JobSnapshot
 
 
 def _snap(status: str, **kw: object) -> JobSnapshot:
-    return JobSnapshot(status=status, **kw)  # type: ignore[arg-type]
+    return JobSnapshot(status=status, **kw)
 
 
 class TestAggregateParentState:
