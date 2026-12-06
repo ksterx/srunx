@@ -190,6 +190,71 @@ class TestBackgroundRunRegistry:
         assert BackgroundRunRegistry().get("sweep", 5) is None
 
 
+class TestFinishedRunsAreReleased:
+    def test_failure_keeps_type_and_message_but_not_the_traceback(self) -> None:
+        import gc
+        import weakref
+
+        class Heavy:  # stands in for a runner / SSH pool held by a frame
+            pass
+
+        refs: list[weakref.ref[Heavy]] = []
+
+        def boom(control: RunControl) -> dict[str, Any]:
+            heavy = Heavy()
+            refs.append(weakref.ref(heavy))
+            try:
+                raise KeyError("inner")
+            except KeyError as exc:
+                raise RuntimeError("runner exploded") from exc
+
+        run = _start(BackgroundRunRegistry(), boom, order=[])
+        assert run.done.wait(5)
+        assert run.thread is not None
+        run.thread.join(5)
+        gc.collect()
+        assert isinstance(run.exception, RuntimeError)
+        assert str(run.exception) == "runner exploded"
+        assert run.error == "runner exploded"
+        assert run.exception.__traceback__ is None
+        assert run.exception.__cause__ is None
+        assert run.exception.__context__ is None
+        assert refs[0]() is None
+
+    def test_finished_run_evicted_after_ttl_running_one_kept(self) -> None:
+        now = [0.0]
+        registry = BackgroundRunRegistry(
+            finished_ttl_seconds=60.0, clock=lambda: now[0]
+        )
+        release = threading.Event()
+        running = _start(
+            registry, lambda control: release.wait(5) and {}, order=[], run_id=1
+        )
+        finished = _start(registry, lambda control: {}, order=[], run_id=2)
+        assert finished.done.wait(5)
+        now[0] = 59.0
+        assert registry.get("workflow", 2) is finished
+        now[0] = 61.0
+        assert registry.get("workflow", 2) is None
+        running_done = running.done
+        assert registry.get("workflow", 1) is running  # never evicted
+        release.set()
+        assert running_done.wait(5)
+
+    def test_finished_runs_beyond_the_cap_evicted_oldest_first(self) -> None:
+        now = [0.0]
+        registry = BackgroundRunRegistry(max_finished=2, clock=lambda: now[0])
+        runs = []
+        for run_id in (1, 2, 3):
+            now[0] += 1.0
+            run = _start(registry, lambda control: {}, order=[], run_id=run_id)
+            assert run.done.wait(5)
+            runs.append(run)
+        assert registry.get("workflow", 1) is None
+        assert registry.get("workflow", 2) is runs[1]
+        assert registry.get("workflow", 3) is runs[2]
+
+
 class TestWorkerFailureFinalizes:
     def test_on_failure_runs_before_resources_close(self) -> None:
         order: list[str] = []

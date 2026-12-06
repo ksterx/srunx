@@ -20,6 +20,12 @@ released:
 * any other exception: ``on_failure`` (the row ends ``failed``) and
   ``error``, so a handled failure is never reported as orphaned.
 
+A finished run keeps its exception's type and message only (the traceback
+and chained exceptions are dropped, since their frames would keep the
+runner, workflow and SSH pool alive), and its entry is evicted once it has
+been finished for ``finished_ttl_seconds`` or when more than
+``max_finished`` finished entries exist; its status stays in the DB.
+
 The registry also records which ``(cluster, mount)`` pairs a run holds, from
 the moment each mount lock is acquired, so other tool calls can refuse at
 once instead of waiting for the flock to time out.
@@ -31,6 +37,7 @@ import contextlib
 import contextvars
 import functools
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -66,6 +73,7 @@ class BackgroundRun:
     exception: BaseException | None = None
     cancelled: bool = False
     thread: threading.Thread | None = None
+    finished_at: float | None = None
 
     def is_alive(self) -> bool:
         return not self.done.is_set()
@@ -74,10 +82,19 @@ class BackgroundRun:
 class BackgroundRunRegistry:
     """In-process registry of background runs and the mounts they hold."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        finished_ttl_seconds: float = 3600.0,
+        max_finished: int = 64,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._lock = threading.Lock()
         self._runs: dict[tuple[str, int], BackgroundRun] = {}
         self._mounts: dict[tuple[str, str], MountOwner] = {}
+        self._finished_ttl = finished_ttl_seconds
+        self._max_finished = max_finished
+        self._clock = clock
 
     # -- runs ---------------------------------------------------------------
 
@@ -130,6 +147,9 @@ class BackgroundRunRegistry:
                         run_id,
                         exc,
                     )
+                if run.exception is not None:
+                    _drop_traceback(run.exception)
+                run.finished_at = self._clock()
                 run.done.set()
 
         thread = threading.Thread(
@@ -140,6 +160,7 @@ class BackgroundRunRegistry:
         )
         run.thread = thread
         with self._lock:
+            self._evict_finished()
             self._runs[(kind, run_id)] = run
         try:
             thread.start()
@@ -153,7 +174,23 @@ class BackgroundRunRegistry:
 
     def get(self, kind: RunKind, run_id: int) -> BackgroundRun | None:
         with self._lock:
+            self._evict_finished()
             return self._runs.get((kind, run_id))
+
+    def _evict_finished(self) -> None:
+        """Drop finished runs past the TTL, then the oldest beyond the cap."""
+        finished = sorted(
+            (
+                (run.finished_at, key)
+                for key, run in self._runs.items()
+                if run.finished_at is not None
+            ),
+        )
+        expired_before = self._clock() - self._finished_ttl
+        excess = len(finished) - self._max_finished
+        for index, (finished_at, key) in enumerate(finished):
+            if index < excess or finished_at <= expired_before:
+                del self._runs[key]
 
     # -- held mounts --------------------------------------------------------
 
@@ -175,6 +212,13 @@ class BackgroundRunRegistry:
     def holder_of(self, profile: str, mount: str) -> MountOwner | None:
         with self._lock:
             return self._mounts.get((profile, mount))
+
+
+def _drop_traceback(exc: BaseException) -> None:
+    """Keep *exc*'s type and message; drop the frames it would keep alive."""
+    exc.__traceback__ = None
+    exc.__cause__ = None
+    exc.__context__ = None
 
 
 def _guarded(what: str, kind: str, run_id: int, call: Callable[[], None]) -> None:
