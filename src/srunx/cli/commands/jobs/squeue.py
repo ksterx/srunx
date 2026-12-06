@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 import srunx.slurm.local as _slurm_local  # noqa: E402,I001 — kept so ``patch("srunx.slurm.local.Slurm")`` intercepts all call sites
+from srunx.cli._helpers.job_id_args import parse_job_ids
 from srunx.cli._helpers.state_colors import colorize_state
 from srunx.cli._helpers.transport import resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
@@ -20,10 +21,11 @@ from srunx.common.exceptions import TransportError
 
 def squeue(
     job_filter: Annotated[
-        list[int] | None,
+        list[str] | None,
         typer.Option(
             "-j",
             "--jobs",
+            callback=parse_job_ids,
             help=(
                 "Filter to one or more specific job IDs. Replaces the old "
                 "``srunx status <id>`` command — equivalent to ``squeue -j ID``."
@@ -171,7 +173,7 @@ def squeue(
                         rt.job_ops.queue(me=True) if me else rt.job_ops.queue(user=user)
                     )
                 if job_filter:
-                    wanted = {int(j) for j in job_filter}
+                    wanted = set(job_filter)
                     jobs = [j for j in jobs if j.job_id in wanted]
                 jobs = _filter_squeue_jobs(jobs, include_patterns, exclude_patterns)
                 return jobs

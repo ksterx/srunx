@@ -7,6 +7,7 @@ import typer
 from rich.console import Console
 
 from srunx.callbacks import Callback
+from srunx.cli._helpers.job_id_args import parse_job_ids
 from srunx.cli._helpers.transport import (
     peek_scheduler_key,
     resolve_transport,
@@ -32,8 +33,10 @@ watch_app = typer.Typer(
 @watch_app.command("jobs")
 def watch_jobs(
     job_ids: Annotated[
-        list[int] | None,
-        typer.Argument(help="Job IDs to watch (space-separated)"),
+        list[str] | None,
+        typer.Argument(
+            help="Job IDs to watch (space-separated)", callback=parse_job_ids
+        ),
     ] = None,
     all_jobs: Annotated[
         bool,
@@ -161,7 +164,7 @@ def watch_jobs(
             assert job_ids is not None
             for _jid in job_ids:
                 attach_notification_watch(
-                    job_id=int(_jid),
+                    job_id=_jid,
                     endpoint_name=endpoint,
                     preset=effective_preset,
                     scheduler_key=rt.scheduler_key,

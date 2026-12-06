@@ -8,6 +8,8 @@ so the runner exits non-zero without touching the network.
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock, patch
+
 from typer.testing import CliRunner
 
 from srunx.cli.main import app
@@ -49,3 +51,18 @@ class TestMonitorResourcesTransport:
             ],
         )
         assert result.exit_code != 0
+
+
+class TestStringJobIds:
+    def test_watch_jobs_passes_array_task_id_to_monitor(self) -> None:
+        with patch("srunx.cli.watch.JobMonitor") as monitor_cls:
+            monitor_cls.return_value = MagicMock()
+            result = CliRunner().invoke(
+                app, ["watch", "jobs", "123_4", "--cluster", "local"]
+            )
+        assert result.exit_code == 0, result.output
+        assert monitor_cls.call_args.kwargs["job_ids"] == ["123_4"]
+
+    def test_malformed_id_exits_2(self) -> None:
+        result = CliRunner().invoke(app, ["watch", "jobs", "12a", "--cluster", "local"])
+        assert result.exit_code == 2

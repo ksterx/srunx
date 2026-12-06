@@ -20,6 +20,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from srunx.cli._helpers.job_id_args import parse_job_ids
 from srunx.cli._helpers.state_colors import colorize_state
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.logging import get_logger
@@ -29,10 +30,11 @@ logger = get_logger(__name__)
 
 def history(
     job_filter: Annotated[
-        list[int] | None,
+        list[str] | None,
         typer.Option(
             "-j",
             "--jobs",
+            callback=parse_job_ids,
             help=(
                 "Filter to one or more specific job IDs. Replaces the old "
                 "``srunx status <id>`` command for finished jobs."
@@ -75,7 +77,7 @@ def history(
 
         # ``-j`` is pushed down into the SQL query so it finds jobs
         # older than ``--limit``. Codex follow-up #2 on PR #134.
-        wanted_ids = [int(j) for j in job_filter] if job_filter else None
+        wanted_ids = list(job_filter) if job_filter else None
         jobs = list_recent_jobs(
             limit=limit, job_ids=wanted_ids, scheduler_key=scheduler_key
         )
@@ -134,10 +136,11 @@ def history(
 
 def sacct(
     job_filter: Annotated[
-        list[int] | None,
+        list[str] | None,
         typer.Option(
             "-j",
             "--jobs",
+            callback=parse_job_ids,
             help="Filter to one or more specific job IDs (sacct -j).",
         ),
     ] = None,
@@ -244,7 +247,7 @@ def sacct(
     )
 
     try:
-        job_ids = [int(j) for j in job_filter] if job_filter else None
+        job_ids = list(job_filter) if job_filter else None
         with resolve_transport(cluster=cluster, quiet=quiet) as rt:
             rows: list[SacctRow]
             if rt.transport_type == "ssh":

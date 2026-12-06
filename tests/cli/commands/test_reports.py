@@ -258,7 +258,7 @@ class TestSacctLocalCLI:
 
         assert result.exit_code == 0
         fetch.assert_called_once_with(
-            job_ids=[2780, 19849],
+            job_ids=["2780", "19849"],
             user="alice",
             all_users=False,
             start_time="now-1day",
@@ -359,6 +359,36 @@ class TestBuildFilterArgs:
     def test_job_ids_comma_joined(self) -> None:
         from srunx.slurm.accounting import build_sacct_filter_args
 
-        args = build_sacct_filter_args(job_ids=[1, 2, 3])
+        args = build_sacct_filter_args(job_ids=["1", "2", "3"])
         assert "--jobs" in args
         assert "1,2,3" in args
+
+
+class TestStringJobIds:
+    """``history -j`` / ``sacct -j`` address array task ids verbatim (AC-F6)."""
+
+    def test_sacct_forwards_array_task_id(
+        self, runner: CliRunner, sample_rows: list[SacctRow]
+    ) -> None:
+        with patch(
+            "srunx.slurm.accounting.fetch_sacct_rows_local", return_value=sample_rows
+        ) as fetch:
+            result = runner.invoke(
+                app, ["sacct", "--cluster", "local", "-j", "123_4", "-j", "99"]
+            )
+        assert result.exit_code == 0, result.output
+        assert fetch.call_args.kwargs["job_ids"] == ["123_4", "99"]
+
+    def test_history_pushes_array_task_id_into_query(self, runner: CliRunner) -> None:
+        with patch(
+            "srunx.observability.storage.cli_helpers.list_recent_jobs",
+            return_value=[],
+        ) as listing:
+            result = runner.invoke(app, ["history", "-j", "123_4"])
+        assert result.exit_code == 0, result.output
+        assert listing.call_args.kwargs["job_ids"] == ["123_4"]
+
+    @pytest.mark.parametrize("cmd", ["sacct", "history"])
+    def test_malformed_id_exits_2(self, runner: CliRunner, cmd: str) -> None:
+        result = runner.invoke(app, [cmd, "-j", "12a"])
+        assert result.exit_code == 2
