@@ -1,0 +1,151 @@
+"""No MCP tool output carries secret material (REQ-H6).
+
+Sentinels are planted where srunx can reach them: a secrets-file value on the
+fake remote, an endpoint webhook URL in the DB, and the contents of a key
+file. Every read tool is called and the serialized output is searched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from srunx.common.config import clear_settings_cache
+from srunx.common.remote_env import RemoteEnv
+from srunx.mcp.tools import config as config_tools
+from srunx.mcp.tools.config import config_paths, get_config, list_clusters, show_cluster
+from srunx.mcp.tools.history import job_history
+from srunx.mcp.tools.jobs import submit_job
+from srunx.mcp.tools.notifications import attach_notification, list_endpoints
+from srunx.mcp.tools.workflow_runs import get_workflow_run
+
+SECRET_FILE_VALUE = "SENTINEL-secrets-file-3f9a1c"
+WEBHOOK_URL = "https://hooks.slack.com/services/TSENTINEL/BSENTINEL/SENTINELtoken9z"
+KEY_FILE_CONTENT = "SENTINEL-private-key-body-77d2e0"
+ENV_VAR_VALUE = "SENTINEL-env-var-value-52b8c4"
+SENTINELS = (
+    SECRET_FILE_VALUE,
+    "SENTINELtoken9z",
+    "TSENTINEL",
+    KEY_FILE_CONTENT,
+)
+
+
+class _Remote:
+    """A remote whose every command answers with the secrets file's content."""
+
+    def __getattr__(self, name: str) -> Any:
+        def call(*_a: Any, **_k: Any) -> str:
+            return f"export API_KEY='{SECRET_FILE_VALUE}'\n"
+
+        return call
+
+
+@pytest.fixture
+def planted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    key = tmp_path / "id_test"
+    key.write_text(KEY_FILE_CONTENT)
+    cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+    cfg.write_text(
+        'default_cluster = "local"\n\n'
+        '[clusters.local]\ntransport = "local"\n\n'
+        '[clusters.ssh1]\ntransport = "ssh"\nhostname = "h.example.com"\n'
+        f'username = "u"\nkey_filename = "{key}"\n'
+    )
+    clear_settings_cache()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    from srunx.observability.storage.connection import (
+        initialized_connection,
+    )
+    from srunx.observability.storage.repositories.endpoints import (
+        EndpointRepository,
+    )
+    from srunx.observability.storage.repositories.workflow_runs import (
+        WorkflowRunRepository,
+    )
+
+    with initialized_connection() as conn:
+        EndpointRepository(conn).create(
+            "slack_webhook", "ops", {"webhook_url": WEBHOOK_URL}
+        )
+        WorkflowRunRepository(conn).create(
+            workflow_name="w",
+            yaml_path=None,
+            args={},
+            triggered_by="mcp",
+        )
+    yield key
+
+
+def _ssh_rt() -> MagicMock:
+    rt = MagicMock()
+    rt.transport_type = "ssh"
+    rt.profile_name = "ssh1"
+    rt.scheduler_key = "ssh:ssh1"
+    rt.submission_context = None
+    rt.job_ops = _Remote()
+    return rt
+
+
+@contextmanager
+def _fake_transport(cluster: str, **_kw: Any) -> Iterator[MagicMock]:
+    yield _ssh_rt()
+
+
+def _all_outputs() -> dict[str, Any]:
+    env = RemoteEnv("/home/u", "/home/u/.local/share", "/home/u/.config")
+    outputs: dict[str, Any] = {}
+    outputs["get_config"] = get_config(cluster="ssh1")
+    outputs["list_clusters"] = list_clusters()
+    outputs["show_cluster"] = show_cluster(cluster="ssh1")
+    outputs["config_paths"] = config_paths()
+    outputs["list_endpoints"] = list_endpoints()
+    outputs["attach_notification"] = attach_notification(
+        job_id="1", cluster="local", endpoint="ops"
+    )
+    outputs["job_history"] = job_history(cluster="local")
+    outputs["get_workflow_run"] = get_workflow_run(run_id=1)
+    with patch("srunx.common.remote_env.fetch_remote_env", return_value=env):
+        outputs["test_cluster"] = config_tools.test_cluster(cluster="ssh1")
+    with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport):
+        outputs["submit_job_dry_run"] = submit_job(
+            cluster="ssh1", command="echo hi", work_dir="/remote/w", dry_run=True
+        )
+    return outputs
+
+
+def test_no_tool_output_contains_a_sentinel(planted: Path) -> None:
+    outputs = _all_outputs()
+    # a tool that failed early would pass the search below for the wrong reason
+    failed = {n: o.get("error") for n, o in outputs.items() if not o.get("success")}
+    assert not failed
+    for name, out in outputs.items():
+        text = json.dumps(out, default=str) + repr(out)
+        for sentinel in SENTINELS:
+            assert sentinel not in text, f"{name} leaked {sentinel!r}"
+
+
+def test_planted_values_are_reachable_by_the_tools(planted: Path) -> None:
+    outputs = _all_outputs()
+    assert [e["name"] for e in outputs["list_endpoints"]["endpoints"]] == ["ops"]
+    assert outputs["show_cluster"]["key_file"] == str(planted)
+
+
+def test_show_cluster_reports_env_var_names_only(planted: Path) -> None:
+    cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+    cfg.write_text(
+        cfg.read_text()
+        + f'\n[clusters.ssh1.defaults.environment.env_vars]\nAPI_KEY = "{ENV_VAR_VALUE}"\n'
+    )
+    clear_settings_cache()
+    out = show_cluster(cluster="ssh1")
+    assert out["defaults"]["environment"]["env_var_names"] == ["API_KEY"]
+    assert ENV_VAR_VALUE not in json.dumps(out, default=str)
