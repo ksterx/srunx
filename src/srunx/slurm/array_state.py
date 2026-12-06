@@ -1,0 +1,180 @@
+"""Array job parent-state aggregation.
+
+``sbatch --array`` prints the *parent* id, but ``squeue`` / ``sacct`` report
+one row per task (``123_4``) plus range rows for tasks not yet started
+(``123_[5-9]``). A query for the parent id therefore has to be answered from
+those rows:
+
+* any task or range row still active -> non-terminal (``RUNNING`` when a task
+  runs, else ``PENDING``);
+* none active and accounting rows all terminal -> the most severe state;
+* none active and accounting unavailable -> ``UNKNOWN`` (non-terminal);
+* no rows at all -> ``None`` (the caller decides; "not found" is never
+  terminal for an id known to be an array).
+
+:func:`aggregate_parent_state` is pure. :func:`resolve_queue_by_ids` is the
+shared ``queue_by_ids`` driver for the local and SSH clients: it takes the
+already-parsed ``squeue`` rows and callables for the accounting and
+``scontrol`` fallbacks, so both transports apply the same rules.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Sequence
+
+from srunx.domain.job_ids import array_task, base_job_id
+from srunx.slurm.protocols import JobSnapshot
+from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
+
+# Most severe first.
+SEVERITY: tuple[str, ...] = (
+    "FAILED",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "TIMEOUT",
+    "PREEMPTED",
+    "CANCELLED",
+    "COMPLETED",
+)
+
+_TERMINAL: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
+_PENDING_LIKE: frozenset[str] = frozenset(
+    {"PENDING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}
+)
+
+Row = tuple[str, JobSnapshot]
+
+
+def _severity_index(status: str) -> int:
+    try:
+        return SEVERITY.index(status)
+    except ValueError:
+        return len(SEVERITY)
+
+
+def aggregate_parent_state(
+    *,
+    active: Sequence[JobSnapshot],
+    accounting: Sequence[JobSnapshot] | None,
+) -> JobSnapshot | None:
+    """Fold the task / range rows of one array into a single snapshot.
+
+    ``active`` are the rows ``squeue`` returned (a row in a terminal state
+    still counts as a finished task). ``accounting`` are the ``sacct`` rows,
+    or ``None`` when accounting could not be queried.
+    """
+    rows = [*active, *(accounting or [])]
+
+    live = [r for r in rows if r.status not in _TERMINAL]
+    if live:
+        running = [r for r in live if r.status not in _PENDING_LIKE]
+        starts = [r.started_at for r in running if r.started_at is not None]
+        return JobSnapshot(
+            status="RUNNING" if running else "PENDING",
+            started_at=min(starts) if starts else None,
+            nodelist=next((r.nodelist for r in running if r.nodelist), None),
+        )
+
+    if accounting is None:
+        return JobSnapshot(status="UNKNOWN")
+
+    if not rows:
+        return None
+
+    worst = min(rows, key=lambda r: _severity_index(r.status))
+    starts = [r.started_at for r in rows if r.started_at is not None]
+    ends = [r.completed_at for r in rows if r.completed_at is not None]
+    return JobSnapshot(
+        status=worst.status,
+        started_at=min(starts) if starts else None,
+        completed_at=max(ends) if ends else None,
+    )
+
+
+def _children(rows: Sequence[Row], parent: str) -> list[JobSnapshot]:
+    return [
+        snap
+        for rid, snap in rows
+        if array_task(rid) is not None and base_job_id(rid) == parent
+    ]
+
+
+def _exact(rows: Sequence[Row], job_id: str) -> JobSnapshot | None:
+    return next((snap for rid, snap in rows if rid == job_id), None)
+
+
+def resolve_queue_by_ids(
+    job_ids: Sequence[str],
+    squeue_rows: Sequence[Row],
+    *,
+    fetch_accounting: Callable[[list[str]], list[Row] | None],
+    probe: Callable[[str], JobSnapshot | None] | None = None,
+    recorded_arrays: Collection[str] = frozenset(),
+) -> dict[str, JobSnapshot]:
+    """Answer ``queue_by_ids`` from parsed rows.
+
+    Keys of the result are exactly the requested ids. A task id (``123_4``)
+    is answered only by its own row, so a range row never decides it. A bare
+    id is an *array parent* when ``squeue`` / ``sacct`` show ``<id>_*`` rows
+    or it is in ``recorded_arrays`` (srunx recorded an ``--array``
+    submission); it is then answered by :func:`aggregate_parent_state`. Any
+    other id keeps the plain ``squeue`` -> ``sacct`` -> ``probe`` fallback.
+
+    ``fetch_accounting(ids)`` returns parsed accounting rows (sub-steps
+    already removed) or ``None`` when accounting is unavailable; ``probe(id)``
+    is the optional last-resort per-id lookup (``scontrol``).
+    """
+    results: dict[str, JobSnapshot] = {}
+    needs_accounting: list[str] = []
+
+    for jid in job_ids:
+        if array_task(jid) is None:
+            kids = _children(squeue_rows, jid)
+            if kids or jid in recorded_arrays:
+                if any(k.status not in _TERMINAL for k in kids):
+                    live = aggregate_parent_state(active=kids, accounting=None)
+                    if live is not None:
+                        results[jid] = live
+                        continue
+                needs_accounting.append(jid)
+                continue
+        exact = _exact(squeue_rows, jid)
+        if exact is not None:
+            results[jid] = exact
+        else:
+            needs_accounting.append(jid)
+
+    if not needs_accounting:
+        return results
+
+    accounting = fetch_accounting(needs_accounting)
+
+    for jid in needs_accounting:
+        exact_ac = _exact(accounting or [], jid)
+        if array_task(jid) is None:
+            kids_sq = _children(squeue_rows, jid)
+            kids_ac = _children(accounting or [], jid)
+            if kids_sq or kids_ac or jid in recorded_arrays:
+                acct: list[JobSnapshot] | None
+                if accounting is None:
+                    acct = None
+                else:
+                    acct = [*kids_ac, *([exact_ac] if exact_ac is not None else [])]
+                agg = aggregate_parent_state(active=kids_sq, accounting=acct)
+                if agg is None and jid in recorded_arrays:
+                    # Not found is never terminal for a known array.
+                    agg = JobSnapshot(status="UNKNOWN")
+                if agg is not None:
+                    results[jid] = agg
+                continue
+        if exact_ac is not None:
+            results[jid] = exact_ac
+            continue
+        if probe is not None:
+            probed = probe(jid)
+            if probed is not None:
+                results[jid] = probed
+
+    return results

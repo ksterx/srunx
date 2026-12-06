@@ -24,6 +24,7 @@ from srunx.domain import (
     ShellJob,
 )
 from srunx.domain.job_ids import (
+    array_task,
     is_array_range,
     normalize_job_id,
     try_parse_job_id,
@@ -566,18 +567,25 @@ class LocalClient:
         return jobs
 
     def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
-        """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for active jobs.
+        """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
         Active jobs are read from ``squeue``. Jobs that have already left
         the queue are looked up via ``sacct``. Jobs found in neither source
         are omitted from the returned dict.
 
+        A task id (``123_4``) is answered only by its own row; a range row
+        (``123_[1-5]``) never stands in for it. An array's parent id is
+        answered by aggregating its task / range rows (see
+        :mod:`srunx.slurm.array_state`).
+
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
 
         Returns:
-            Dict keyed by job_id. Missing jobs are absent from the dict.
+            Dict keyed by the requested ids. Missing jobs are absent.
         """
+        from srunx.observability.storage.cli_helpers import recorded_array_ids
+        from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.protocols import (
             JobSnapshot,
             parse_slurm_datetime,
@@ -588,15 +596,12 @@ class LocalClient:
             return {}
 
         ids = [normalize_job_id(j) for j in job_ids]
-        wanted = set(ids)
-        results: dict[str, JobSnapshot] = {}
-        id_arg = ",".join(ids)
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
         squeue_cmd = [
             "squeue",
             "--jobs",
-            id_arg,
+            ",".join(ids),
             "--format",
             "%i|%T|%S|%M|%N",
             "--noheader",
@@ -608,31 +613,36 @@ class LocalClient:
         except FileNotFoundError:
             squeue_res = None
 
+        squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
             for line in squeue_res.stdout.strip().splitlines():
                 parts = line.split("|")
                 if len(parts) < 5:
                     continue
-                # A task id is answered only by its own row; a range row
-                # (``123_[1-5]``) never stands in for it.
                 jid = try_parse_job_id(parts[0].strip())
-                if jid is None or jid not in wanted:
+                if jid is None:
                     continue
-                results[jid] = JobSnapshot(
-                    status=parts[1].strip(),
-                    started_at=parse_slurm_datetime(parts[2]),
-                    duration_secs=parse_slurm_duration(parts[3]),
-                    nodelist=(parts[4].strip() or None),
-                    is_array_range=is_array_range(jid),
+                squeue_rows.append(
+                    (
+                        jid,
+                        JobSnapshot(
+                            status=parts[1].strip(),
+                            started_at=parse_slurm_datetime(parts[2]),
+                            duration_secs=parse_slurm_duration(parts[3]),
+                            nodelist=(parts[4].strip() or None),
+                            is_array_range=is_array_range(jid),
+                        ),
+                    )
                 )
 
-        # --- sacct fallback: terminal jobs ---
-        missing = [j for j in ids if j not in results]
-        if missing:
+        def fetch_accounting(
+            missing: list[str],
+        ) -> list[tuple[str, JobSnapshot]] | None:
+            # sacct fallback: terminal jobs. ``None`` = accounting unavailable.
             sacct_cmd = [
                 "sacct",
                 "--jobs",
-                ",".join(str(i) for i in missing),
+                ",".join(missing),
                 "--format=JobID,State,Start,End,Elapsed,NodeList",
                 "--noheader",
                 "--parsable2",
@@ -642,32 +652,48 @@ class LocalClient:
                     sacct_cmd, capture_output=True, text=True, check=False
                 )
             except FileNotFoundError:
-                sacct_res = None
+                return None
+            if sacct_res.returncode != 0:
+                return None
 
-            if sacct_res and sacct_res.returncode == 0:
-                for line in sacct_res.stdout.strip().splitlines():
-                    parts = line.split("|")
-                    if len(parts) < 6:
-                        continue
-                    # Skip sub-steps like "12345.batch"
-                    raw_id = parts[0].strip()
-                    if "." in raw_id:
-                        continue
-                    jid = try_parse_job_id(raw_id)
-                    if jid is None or jid not in wanted or jid in results:
-                        continue
-                    raw_state = parts[1].strip()
-                    status = raw_state.split()[0] if raw_state else "UNKNOWN"
-                    results[jid] = JobSnapshot(
-                        status=status,
-                        started_at=parse_slurm_datetime(parts[2]),
-                        completed_at=parse_slurm_datetime(parts[3]),
-                        duration_secs=parse_slurm_duration(parts[4]),
-                        nodelist=(parts[5].strip() or None),
-                        is_array_range=is_array_range(jid),
+            rows: list[tuple[str, JobSnapshot]] = []
+            for line in sacct_res.stdout.strip().splitlines():
+                parts = line.split("|")
+                if len(parts) < 6:
+                    continue
+                # Skip sub-steps like "12345.batch"
+                raw_id = parts[0].strip()
+                if "." in raw_id:
+                    continue
+                jid = try_parse_job_id(raw_id)
+                if jid is None:
+                    continue
+                raw_state = parts[1].strip()
+                status = raw_state.split()[0] if raw_state else "UNKNOWN"
+                rows.append(
+                    (
+                        jid,
+                        JobSnapshot(
+                            status=status,
+                            started_at=parse_slurm_datetime(parts[2]),
+                            completed_at=parse_slurm_datetime(parts[3]),
+                            duration_secs=parse_slurm_duration(parts[4]),
+                            nodelist=(parts[5].strip() or None),
+                            is_array_range=is_array_range(jid),
+                        ),
                     )
+                )
+            return rows
 
-        return results
+        recorded = recorded_array_ids(
+            [j for j in ids if array_task(j) is None], scheduler_key="local"
+        )
+        return resolve_queue_by_ids(
+            ids,
+            squeue_rows,
+            fetch_accounting=fetch_accounting,
+            recorded_arrays=recorded,
+        )
 
     def monitor(
         self,

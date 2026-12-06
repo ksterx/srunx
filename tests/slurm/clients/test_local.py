@@ -366,3 +366,77 @@ class TestArrayJobIds:
             run.return_value = _completed("123;cluster\n")
             result = LocalClient().submit(job)
         assert result.job_id == "123"
+
+
+class TestArrayParentState:
+    """``queue_by_ids(["123"])`` for an array aggregates its task rows (REQ-F5)."""
+
+    @staticmethod
+    def _patch(
+        squeue: str = "",
+        sacct: str | None = "",
+        recorded: set[str] | None = None,
+    ):
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed(squeue)
+            if sacct is None:
+                return _completed("", returncode=1)
+            return _completed(sacct)
+
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        stack.enter_context(
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake)
+        )
+        stack.enter_context(
+            patch(
+                "srunx.observability.storage.cli_helpers.recorded_array_ids",
+                side_effect=lambda ids, *, scheduler_key: (
+                    set(ids) & (recorded or set())
+                ),
+            )
+        )
+        return stack
+
+    def test_running_child_is_non_terminal(self) -> None:
+        with self._patch(
+            squeue="123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
+            "123_[2-3]|PENDING|N/A|0:00|\n"
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"
+
+    def test_range_row_only_is_non_terminal(self) -> None:
+        with self._patch(squeue="123_[1-5]|PENDING|N/A|0:00|\n"):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "PENDING"
+
+    def test_all_completed_is_completed(self) -> None:
+        with self._patch(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            "123_1.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+            "123_2|COMPLETED|N/A|N/A|0:10|n1\n"
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "COMPLETED"
+
+    def test_mixed_failure_is_failed(self) -> None:
+        with self._patch(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n123_2|FAILED|N/A|N/A|0:10|n1\n"
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "FAILED"
+
+    def test_accounting_unavailable_is_unknown_not_terminal(self) -> None:
+        with self._patch(sacct=None, recorded={"123"}):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_not_found_is_not_terminal_for_array_parent(self) -> None:
+        with self._patch(recorded={"123"}):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_non_array_id_not_found_is_still_omitted(self) -> None:
+        with self._patch():
+            assert LocalClient().queue_by_ids(["123"]) == {}
+
+    def test_non_array_id_keeps_exact_result(self) -> None:
+        with self._patch(squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"

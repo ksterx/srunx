@@ -180,3 +180,16 @@ class TestStringJobIds:
 
         jobs = list_recent_jobs(job_ids=["123_4"])
         assert jobs[0]["status"] == "COMPLETED"
+
+
+class TestRecordedArrayIds:
+    def test_reads_metadata_array_flag(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import recorded_array_ids
+
+        record_submission_from_job(_make_job("arr", "123"), metadata={"array": True})
+        record_submission_from_job(_make_job("plain", "124"))
+
+        assert recorded_array_ids(["123", "124", "125"], scheduler_key="local") == {
+            "123"
+        }
+        assert recorded_array_ids(["123"], scheduler_key="ssh:dgx") == set()

@@ -216,6 +216,30 @@ def record_completion(
         logger.debug(f"record_completion failed: {exc}")
 
 
+def recorded_array_ids(job_ids: list[str], *, scheduler_key: str) -> set[str]:
+    """Return the subset of ``job_ids`` srunx recorded as ``--array`` submissions.
+
+    Reads ``metadata.array`` written at submission time. Best-effort: any DB
+    problem yields an empty set, in which case array parents are recognised
+    only from the scheduler's own task rows.
+    """
+    try:
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+
+        found: set[str] = set()
+        with initialized_connection() as conn:
+            repo = JobRepository(conn)
+            for jid in job_ids:
+                row = repo.get(jid, scheduler_key=scheduler_key)
+                if row is not None and (row.metadata or {}).get("array") is True:
+                    found.add(jid)
+        return found
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug(f"recorded_array_ids failed: {exc}")
+        return set()
+
+
 def list_recent_jobs(
     limit: int = 100,
     *,

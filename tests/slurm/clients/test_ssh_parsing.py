@@ -825,3 +825,95 @@ class TestArrayJobIds:
         assert commands == ["scancel 123_4", "scancel '123_[1-5]'"]
         with pytest.raises(ValueError):
             adapter.cancel("1; ls")
+
+
+class TestArrayParentState:
+    """``queue_by_ids(["123"])`` for an array aggregates its task rows (REQ-F5)."""
+
+    @staticmethod
+    def _client(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        squeue: str = "",
+        sacct: str | None = "",
+        recorded: set[str] | None = None,
+    ) -> SlurmSSHClient:
+        def fake(_a: object, cmd: str) -> str:
+            if cmd.startswith("squeue"):
+                return squeue
+            if cmd.startswith("sacct"):
+                if sacct is None:
+                    raise RuntimeError("slurmdbd unavailable")
+                return sacct
+            raise RuntimeError("no scontrol record")
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: set(ids) & (recorded or set()),
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._profile_name = "dgx"  # type: ignore[attr-defined]
+        return adapter
+
+    def test_running_child_is_non_terminal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            squeue=(
+                "123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
+                "123_[2-3]|PENDING|N/A|0:00|\n"
+            ),
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "RUNNING"
+
+    def test_range_row_only_is_non_terminal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(monkeypatch, squeue="123_[1-5]|PENDING|N/A|0:00|\n")
+        assert adapter.queue_by_ids(["123"])["123"].status == "PENDING"
+
+    def test_all_completed_is_completed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = self._client(
+            monkeypatch,
+            sacct=(
+                "123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+                "123_1.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+                "123_2|COMPLETED|N/A|N/A|0:10|n1\n"
+            ),
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "COMPLETED"
+
+    def test_mixed_failure_is_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = self._client(
+            monkeypatch,
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n123_2|FAILED|N/A|N/A|0:10|n1\n",
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "FAILED"
+
+    def test_accounting_unavailable_is_unknown_not_terminal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(monkeypatch, sacct=None, recorded={"123"})
+        assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_not_found_is_not_terminal_for_array_parent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(monkeypatch, recorded={"123"})
+        assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_non_array_id_not_found_is_still_omitted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(monkeypatch)
+        assert adapter.queue_by_ids(["123"]) == {}
+
+    def test_non_array_id_keeps_exact_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(
+            monkeypatch, squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "RUNNING"
