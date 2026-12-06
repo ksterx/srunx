@@ -7,13 +7,23 @@ renders these results; MCP returns them as data.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol
 
-from srunx.snapshot.errors import SnapshotValidationError
+from srunx.snapshot.errors import (
+    SnapshotError,
+    SnapshotRemoteError,
+    SnapshotValidationError,
+)
 from srunx.snapshot.inventory import (
     Inventory,
     InventoryStore,
     LeaseRecord,
+    PruneRepoResult,
+    PruneTarget,
     RepoInventory,
     SnapshotRecord,
 )
@@ -24,9 +34,12 @@ from srunx.snapshot.job_states import (
     query_job_states,
 )
 from srunx.snapshot.prune import (
+    PrunePlan,
+    PrunePolicy,
     job_ids_to_query,
     needs_scheduler,
     referencing_jobs,
+    targets_for,
 )
 from srunx.snapshot.remote import RemoteSnapshotStore, literal_root_conflict
 
@@ -170,3 +183,111 @@ def list_as_json(inventory: Inventory, jobs: JobStateReport) -> dict[str, Any]:
         "repos": repos,
         "stray": list(inventory.stray),
     }
+
+
+def plan_token(plan: PrunePlan, policy: PrunePolicy, *, cluster: str) -> str:
+    """Opaque digest of what applying *plan* would delete.
+
+    Covers the cluster, the policy, and every removal target with its
+    fingerprint and lease ids (plus repos whose leftover trash would be
+    cleaned). Kept snapshots and message text are left out: they move with the
+    clock without changing what is deleted.
+    """
+    targets = {
+        repo_dir: sorted(
+            (t.sha, t.fingerprint, list(t.lease_ids)) for t in repo_targets
+        )
+        for repo_dir, repo_targets in targets_for(plan).items()
+    }
+    payload = {
+        "cluster": cluster,
+        "older_than": policy.older_than,
+        "include_unbound": policy.include_unbound,
+        "targets": sorted(targets.items()),
+    }
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class Pruner(Protocol):
+    """The slice of ``InventoryStore`` the deletion loop uses."""
+
+    def prune_repo(
+        self, *, repo_dir: str, git: str, targets: Sequence[PruneTarget]
+    ) -> PruneRepoResult: ...
+
+
+@dataclass(frozen=True)
+class RepoExecution:
+    """Outcome of pruning one repo: a result, or the error that stopped it."""
+
+    repo_dir: str
+    result: PruneRepoResult | None
+    error: str | None
+
+    @property
+    def name(self) -> str:
+        return self.repo_dir.rsplit("/", 1)[-1]
+
+    @property
+    def ok(self) -> bool:
+        r = self.result
+        return (
+            self.error is None
+            and r is not None
+            and not r.failed
+            and not r.sweep_incomplete
+        )
+
+    @property
+    def warnings(self) -> list[str]:
+        r = self.result
+        if r is None:
+            return []
+        out = [
+            f"{self.name}: left {entry!r} in trees/ (not a prune trash directory)"
+            for entry in r.trash_skipped
+        ]
+        if r.sweep_incomplete:
+            out.append(
+                f"{self.name}: the removals above are complete but the trash "
+                "cleanup did not finish; the next prune finishes it"
+            )
+        if r.trash_left:
+            out.append(
+                f"{self.name}: {r.trash_left} trash director(y/ies) could "
+                "not be deleted; the next prune retries"
+            )
+        return out
+
+
+@dataclass(frozen=True)
+class PruneExecution:
+    repos: tuple[RepoExecution, ...]
+
+    @property
+    def ok(self) -> bool:
+        return all(r.ok for r in self.repos)
+
+
+def execute_prune(
+    store: Pruner, inventory: Inventory, plan: PrunePlan
+) -> PruneExecution:
+    """Run the locked deletion repo by repo and return what happened.
+
+    A failing repo never stops the others. ``changed`` shas are kept, not
+    errors. Never prompts and never prints.
+    """
+    repos: list[RepoExecution] = []
+    for repo_dir, targets in sorted(targets_for(plan).items()):
+        try:
+            if inventory.git is None:
+                raise SnapshotRemoteError("the inventory did not report a git path")
+            result = store.prune_repo(
+                repo_dir=repo_dir, git=inventory.git, targets=targets
+            )
+        except SnapshotError as exc:
+            repos.append(RepoExecution(repo_dir, None, str(exc)))
+            continue
+        repos.append(RepoExecution(repo_dir, result, None))
+    return PruneExecution(tuple(repos))

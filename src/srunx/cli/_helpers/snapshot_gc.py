@@ -7,43 +7,27 @@ Pure presentation plus the per-repo deletion loop; all decisions come from
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Protocol
-
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from srunx.snapshot.errors import SnapshotError, SnapshotRemoteError
 from srunx.snapshot.gc import (  # noqa: F401 - list_as_json / slurm_runner re-exported for callers
+    Pruner,
+    execute_prune,
     last_requested,
     leases_for,
     list_as_json,
     slurm_runner,
     snapshot_state,
 )
-from srunx.snapshot.inventory import (
-    Inventory,
-    LeaseRecord,
-    PruneRepoResult,
-    PruneTarget,
-)
+from srunx.snapshot.inventory import Inventory, LeaseRecord
 from srunx.snapshot.job_states import JobState, JobStateReport
 from srunx.snapshot.prune import (
     PrunePlan,
     PrunePolicy,
     format_age,
     referencing_jobs,
-    targets_for,
 )
-
-
-class Pruner(Protocol):
-    """The slice of ``InventoryStore`` the deletion loop uses."""
-
-    def prune_repo(
-        self, *, repo_dir: str, git: str, targets: Sequence[PruneTarget]
-    ) -> PruneRepoResult: ...
 
 
 def _age_text(now: int | None, then: int | None) -> str:
@@ -162,26 +146,23 @@ def execute_plan(
     err: Console,
     out: Console | None = None,
 ) -> int:
-    """Run the locked deletion repo by repo; 1 when any repo raised or any sha failed.
+    """Run the locked deletion and print it; 1 when any repo raised or any sha failed.
 
     A failing repo never stops the others. ``CHANGED`` shas are reported as
     kept and are not errors; left-alone trash entries are warnings only.
     """
     out = out or Console()
-    rc = 0
-    for repo_dir, targets in sorted(targets_for(plan).items()):
-        name = repo_dir.rsplit("/", 1)[-1]
-        try:
-            if inventory.git is None:
-                raise SnapshotRemoteError("the inventory did not report a git path")
-            result = store.prune_repo(
-                repo_dir=repo_dir, git=inventory.git, targets=targets
-            )
-        except SnapshotError as exc:
+    execution = execute_prune(store, inventory, plan)
+    for repo in execution.repos:
+        name = repo.name
+        result = repo.result
+        if result is None:
             err.print(
-                f"Error: {name}: {exc}", style="red", markup=False, highlight=False
+                f"Error: {name}: {repo.error}",
+                style="red",
+                markup=False,
+                highlight=False,
             )
-            rc = 1
             continue
         for sha in result.removed:
             out.print(f"removed {escape(name)}/{sha[:12]}")
@@ -196,29 +177,8 @@ def execute_plan(
                 markup=False,
                 highlight=False,
             )
-            rc = 1
-        for entry in result.trash_skipped:
+        for warning in repo.warnings:
             err.print(
-                f"warning: {name}: left {entry!r} in trees/ (not a prune trash directory)",
-                style="yellow",
-                markup=False,
-                highlight=False,
+                f"warning: {warning}", style="yellow", markup=False, highlight=False
             )
-        if result.sweep_incomplete:
-            err.print(
-                f"warning: {name}: the removals above are complete but the trash "
-                "cleanup did not finish; the next prune finishes it",
-                style="yellow",
-                markup=False,
-                highlight=False,
-            )
-            rc = 1
-        if result.trash_left:
-            err.print(
-                f"warning: {name}: {result.trash_left} trash director(y/ies) could "
-                "not be deleted; the next prune retries",
-                style="yellow",
-                markup=False,
-                highlight=False,
-            )
-    return rc
+    return 0 if execution.ok else 1

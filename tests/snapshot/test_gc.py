@@ -7,17 +7,23 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from srunx.snapshot.errors import SnapshotValidationError
+from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
 from srunx.snapshot.gc import (
     build_inventory_store,
+    execute_prune,
     job_report,
     list_as_json,
+    plan_token,
     slurm_runner,
 )
-from srunx.snapshot.inventory import Inventory
+from srunx.snapshot.inventory import Inventory, PruneRepoResult
+from srunx.snapshot.prune import PrunePolicy, decide
 from tests.snapshot.test_prune import (
+    DAY,
+    HOUR,
     REPO_DIR,
     SHA,
+    SHA2,
     active,
     inv,
     repo,
@@ -85,3 +91,113 @@ def test_list_as_json_keeps_every_field():
     data = list_as_json(inventory, report(queue=q))
     assert data["root"] == "/r/snap"
     assert data["repos"][0]["snapshots"][0]["referenced_by"] == [55]
+
+
+def _removable_plan(*snaps):
+    inventory = inv(repo(list(snaps)))
+    policy = PrunePolicy(older_than=2 * HOUR, include_unbound=False)
+    return inventory, policy, decide(inventory, report(), policy)
+
+
+class TestPlanToken:
+    def test_stable_for_the_same_plan(self):
+        _, policy, plan = _removable_plan(snap(SHA))
+        assert plan.removals
+        assert plan_token(plan, policy, cluster="c") == plan_token(
+            plan, policy, cluster="c"
+        )
+
+    def test_changes_with_a_fingerprint(self):
+        _, policy, plan = _removable_plan(snap(SHA))
+        _, _, other = _removable_plan(snap(SHA, marker_age=11 * DAY))
+        assert plan_token(plan, policy, cluster="c") != plan_token(
+            other, policy, cluster="c"
+        )
+
+    def test_changes_with_the_sha_set(self):
+        _, policy, one = _removable_plan(snap(SHA))
+        _, _, two = _removable_plan(snap(SHA), snap(SHA2))
+        assert plan_token(one, policy, cluster="c") != plan_token(
+            two, policy, cluster="c"
+        )
+
+    def test_changes_with_older_than_and_cluster(self):
+        _, policy, plan = _removable_plan(snap(SHA))
+        longer = PrunePolicy(older_than=3 * HOUR, include_unbound=False)
+        base = plan_token(plan, policy, cluster="c")
+        assert base != plan_token(plan, longer, cluster="c")
+        assert base != plan_token(plan, policy, cluster="d")
+
+    def test_kept_snapshots_do_not_matter(self):
+        _, policy, plan = _removable_plan(snap(SHA))
+        _, _, with_kept = _removable_plan(snap(SHA), snap(SHA2, marker_age=60))
+        assert plan_token(plan, policy, cluster="c") == plan_token(
+            with_kept, policy, cluster="c"
+        )
+
+    def test_unrelated_message_text_does_not_matter(self):
+        # ages in verdict messages move with the clock
+        _, policy, plan = _removable_plan(snap(SHA))
+        from dataclasses import replace
+
+        moved = replace(
+            plan,
+            verdicts=tuple(replace(v, message=v.message + "!") for v in plan.verdicts),
+        )
+        assert plan_token(plan, policy, cluster="c") == plan_token(
+            moved, policy, cluster="c"
+        )
+
+
+class _Store:
+    def __init__(self, results=None, raises=None):
+        self.results = results or {}
+        self.raises = raises or {}
+        self.calls: list[str] = []
+
+    def prune_repo(self, *, repo_dir, git, targets):
+        self.calls.append(repo_dir)
+        if repo_dir in self.raises:
+            raise self.raises[repo_dir]
+        return self.results.get(repo_dir, PruneRepoResult((SHA,), (), (), 0, ()))
+
+
+class TestExecutePrune:
+    def test_returns_per_repo_data(self):
+        inventory, _, plan = _removable_plan(snap(SHA))
+        out = execute_prune(_Store(), inventory, plan)
+        assert out.ok
+        (r,) = out.repos
+        assert r.name == "proj-0123456789ab" and r.result.removed == (SHA,)
+
+    def test_failing_repo_does_not_stop_others(self):
+        inventory = inv(
+            repo([snap(SHA)], repo_id="a-000000000000"),
+            repo([snap(SHA)], repo_id="b-000000000000"),
+        )
+        plan = decide(inventory, report(), PrunePolicy(2 * HOUR, False))
+        store = _Store(raises={"/r/snap/a-000000000000": SnapshotRemoteError("boom")})
+        out = execute_prune(store, inventory, plan)
+        assert not out.ok
+        assert store.calls == ["/r/snap/a-000000000000", "/r/snap/b-000000000000"]
+        assert out.repos[0].error == "boom" and out.repos[1].result is not None
+
+    def test_failed_sha_and_unfinished_sweep_are_not_ok(self):
+        inventory, _, plan = _removable_plan(snap(SHA))
+        failed = PruneRepoResult((), (), ((SHA, "tree"),), 0, ())
+        assert not execute_prune(_Store({REPO_DIR: failed}), inventory, plan).ok
+        sweep = PruneRepoResult((SHA,), (), (), 0, (), sweep_incomplete=True)
+        assert not execute_prune(_Store({REPO_DIR: sweep}), inventory, plan).ok
+
+    def test_changed_is_not_an_error(self):
+        inventory, _, plan = _removable_plan(snap(SHA))
+        changed = PruneRepoResult((), (SHA,), (), 0, ())
+        assert execute_prune(_Store({REPO_DIR: changed}), inventory, plan).ok
+
+    def test_missing_git_path_fails_closed(self):
+        from dataclasses import replace
+
+        inventory, _, plan = _removable_plan(snap(SHA))
+        store = _Store()
+        out = execute_prune(store, replace(inventory, git=None), plan)
+        assert not out.ok and store.calls == [] and out.repos[0].error
