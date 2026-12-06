@@ -1129,3 +1129,139 @@ class TestRunWorkflowParity:
         assert result["success"] is True, result
         assert ssh.sessions == []
         assert ssh.built == []
+
+
+class TestRunWorkflowNotification:
+    """``endpoint`` + ``preset`` are resolved before any submission."""
+
+    @staticmethod
+    def _endpoint(name: str = "primary", disabled: bool = False) -> int:
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.endpoints import (
+            EndpointRepository,
+        )
+
+        with initialized_connection() as conn:
+            repo = EndpointRepository(conn)
+            eid = repo.create("slack_webhook", name, {"webhook_url": "https://x"})
+            if disabled:
+                repo.disable(eid)
+        return eid
+
+    @staticmethod
+    def _rows(sql: str) -> list[tuple]:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            return [tuple(r) for r in conn.execute(sql).fetchall()]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _fake_slurm(slurm_cls: MagicMock) -> None:
+        from srunx.domain import JobStatus
+
+        def fake_run(job, **_kw):
+            job.job_id = 5
+            job.status = JobStatus.COMPLETED
+            return job
+
+        slurm_cls.return_value.run.side_effect = fake_run
+
+    @pytest.mark.parametrize(
+        ("kwargs", "code"),
+        [
+            ({"endpoint": "missing"}, "endpoint_not_found"),
+            ({"endpoint": "off"}, "endpoint_disabled"),
+            ({"endpoint": "primary", "preset": "bogus"}, "invalid_preset"),
+            ({"endpoint": "primary", "preset": "digest"}, "unsupported_preset"),
+        ],
+    )
+    def test_bad_endpoint_errors_before_any_submission(
+        self, tmp_path: Path, isolated_db: Path, kwargs, code
+    ):
+        self._endpoint("primary")
+        self._endpoint("off", disabled=True)
+        yaml_path = _write_workflow(tmp_path)
+        with (
+            patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls,
+            patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls,
+        ):
+            result = run_workflow(str(yaml_path), cluster="local", **kwargs)
+            sweep_result = run_workflow(
+                str(yaml_path),
+                cluster="local",
+                sweep={"matrix": {"lr": [1, 2]}},
+                **kwargs,
+            )
+        assert result["success"] is False
+        assert result["error_code"] == code
+        assert sweep_result["error_code"] == code
+        slurm_cls.return_value.run.assert_not_called()
+        orch_cls.assert_not_called()
+        assert self._rows("SELECT id FROM workflow_runs") == []
+
+    def test_plain_run_opens_a_workflow_run_watch_and_subscription(
+        self, tmp_path: Path, isolated_db: Path
+    ):
+        eid = self._endpoint()
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls:
+            self._fake_slurm(slurm_cls)
+            result = run_workflow(
+                str(yaml_path),
+                cluster="local",
+                endpoint="primary",
+                preset="running_and_terminal",
+            )
+        assert result["success"] is True, result
+        runs = self._rows("SELECT id, triggered_by FROM workflow_runs")
+        assert len(runs) == 1
+        run_id, trig = runs[0]
+        assert trig == "mcp"
+        watches = self._rows("SELECT id, kind, target_ref FROM watches")
+        assert [(w[1], w[2]) for w in watches] == [
+            ("workflow_run", f"workflow_run:{run_id}")
+        ]
+        subs = self._rows("SELECT watch_id, endpoint_id, preset FROM subscriptions")
+        assert subs == [(watches[0][0], eid, "running_and_terminal")]
+
+    def test_plain_run_without_endpoint_opens_no_watch(
+        self, tmp_path: Path, isolated_db: Path
+    ):
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls:
+            self._fake_slurm(slurm_cls)
+            run_workflow(str(yaml_path), cluster="local")
+        assert self._rows("SELECT id FROM watches") == []
+
+    def test_sweep_passes_endpoint_to_the_orchestrator_only(
+        self, tmp_path: Path, isolated_db: Path
+    ):
+        eid = self._endpoint()
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            result = run_workflow(
+                str(yaml_path),
+                cluster="local",
+                sweep={"matrix": {"lr": [1, 2]}},
+                endpoint="primary",
+                preset="all",
+            )
+        assert result["success"] is True, result
+        assert orch_cls.call_args.kwargs["endpoint_id"] == eid
+        assert orch_cls.call_args.kwargs["preset"] == "all"
+        assert self._rows("SELECT id FROM watches") == []  # no per-run watch here
+
+    def test_default_endpoint_name_is_never_read(
+        self, tmp_path: Path, isolated_db: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        self._endpoint("primary")
+        _write_user_config(extra='[notifications]\ndefault_endpoint_name = "primary"\n')
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls:
+            self._fake_slurm(slurm_cls)
+            run_workflow(str(yaml_path), cluster="local")
+        assert self._rows("SELECT id FROM watches") == []

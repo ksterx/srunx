@@ -297,6 +297,8 @@ def run_workflow(
     mount: str | None = None,
     sync: bool | None = None,
     approve_new_target: bool = False,
+    endpoint: str | None = None,
+    preset: str = "terminal",
 ) -> dict[str, Any]:
     """Execute a SLURM workflow from a YAML file (blocks until it finishes).
 
@@ -333,6 +335,12 @@ def run_workflow(
         approve_new_target: SSH only. Approve the first sync to a new remote
             path. Without it an unapproved target returns
             ``error_code="needs_approval"`` and nothing is transferred.
+        endpoint: Notification endpoint name (see ``list_endpoints``). A plain
+            run opens a workflow-run watch with a subscription; a sweep gets
+            one sweep-level watch. Messages are sent by the web server's
+            ``DeliveryPoller``. An unknown or disabled endpoint fails before
+            anything is submitted.
+        preset: ``terminal`` (default), ``running_and_terminal`` or ``all``.
     """
     try:
         from srunx.common.config import activate_config, load_settings, project_scope
@@ -357,9 +365,89 @@ def run_workflow(
                     mount=mount,
                     sync=sync,
                     approve_new_target=approve_new_target,
+                    endpoint=endpoint,
+                    preset=preset,
                 )
     except Exception as e:
-        return error_from_exception(e)
+        return _workflow_error(e)
+
+
+def _workflow_error(exc: Exception) -> dict[str, Any]:
+    from srunx.mcp.tools.notifications import _ATTACH_ERROR_CODES
+
+    for exc_type, code in _ATTACH_ERROR_CODES:
+        if isinstance(exc, exc_type):
+            return err(str(exc), code=code)
+    return error_from_exception(exc)
+
+
+def _resolve_endpoint(endpoint: str, preset: str) -> int:
+    """Endpoint id for *endpoint* (by name), validating *preset* too.
+
+    Raises a typed :class:`AttachWatchError` for an unknown or disabled
+    endpoint or an invalid / unsupported preset. Never consults
+    ``default_endpoint_name``.
+    """
+    from srunx.mcp.tools.notifications import ENDPOINT_KIND
+    from srunx.observability.notifications import attach as attach_mod
+    from srunx.observability.storage.connection import initialized_connection
+    from srunx.observability.storage.repositories.endpoints import EndpointRepository
+
+    if preset not in attach_mod.VALID_PRESETS:
+        raise attach_mod.InvalidPresetError(
+            f"Invalid preset {preset!r}. Allowed: {attach_mod.VALID_PRESETS}"
+        )
+    if preset not in attach_mod.ACCEPTED_PRESETS:
+        raise attach_mod.UnsupportedPresetError(
+            f"Preset {preset!r} is not implemented yet. "
+            f"Accepted: {attach_mod.ACCEPTED_PRESETS}"
+        )
+    with initialized_connection() as conn:
+        row = EndpointRepository(conn).get_by_name(ENDPOINT_KIND, endpoint)
+    if row is None or row.id is None:
+        raise attach_mod.EndpointNotFoundError(f"Endpoint {endpoint!r} not found.")
+    if row.disabled_at is not None:
+        raise attach_mod.EndpointDisabledError(f"Endpoint {endpoint!r} is disabled.")
+    return row.id
+
+
+def _create_watched_run(
+    workflow_name: str,
+    args: dict[str, Any] | None,
+    endpoint_id: int,
+    preset: str,
+) -> int:
+    """Create the ``workflow_runs`` row with its watch and subscription.
+
+    One transaction, so a failure leaves nothing behind. The row is created
+    here (not by the runner) because the watch needs the run id up front.
+    """
+    from srunx.observability.storage.connection import (
+        initialized_connection,
+        transaction,
+    )
+    from srunx.observability.storage.repositories.subscriptions import (
+        SubscriptionRepository,
+    )
+    from srunx.observability.storage.repositories.watches import WatchRepository
+    from srunx.observability.storage.repositories.workflow_runs import (
+        WorkflowRunRepository,
+    )
+
+    with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
+        run_id = WorkflowRunRepository(conn).create(
+            workflow_name=workflow_name,
+            yaml_path=None,
+            args=args,
+            triggered_by="mcp",
+        )
+        watch_id = WatchRepository(conn).create(
+            kind="workflow_run", target_ref=f"workflow_run:{run_id}"
+        )
+        SubscriptionRepository(conn).create(
+            watch_id=watch_id, endpoint_id=endpoint_id, preset=preset
+        )
+    return run_id
 
 
 def _job_info(job: Any) -> dict[str, Any]:
@@ -423,6 +511,8 @@ def _run_workflow_impl(
     mount: str | None,
     sync: bool | None,
     approve_new_target: bool,
+    endpoint: str | None,
+    preset: str,
 ) -> dict[str, Any]:
     import dataclasses
 
@@ -496,6 +586,10 @@ def _run_workflow_impl(
             count=len(jobs_info),
         )
 
+    # Resolved before anything is submitted: a bad endpoint must not leave a
+    # half-started run behind.
+    endpoint_id = _resolve_endpoint(endpoint, preset) if endpoint else None
+
     rt: Any = None
     close = None
     if profile is not None:
@@ -552,6 +646,8 @@ def _run_workflow_impl(
                     rt=rt,
                     locked_names=locked_names,
                     submission_context=submission_context,
+                    endpoint_id=endpoint_id,
+                    preset=preset,
                 )
             runner = WorkflowRunner.from_yaml(
                 yaml_file,
@@ -564,10 +660,18 @@ def _run_workflow_impl(
                 in_place_ctx = in_place_context(rt, locked_mount_names=locked_names)
                 if in_place_ctx is not None:
                     runner._submission_context = in_place_ctx  # noqa: SLF001
+            run_id = (
+                _create_watched_run(
+                    runner.workflow.name, runner.args or None, endpoint_id, preset
+                )
+                if endpoint_id is not None
+                else None
+            )
             results = runner.run(
                 from_job=from_job,
                 to_job=to_job,
                 single_job=single_job,
+                workflow_run_id=run_id,
                 triggered_by="mcp",
             )
             completed = {
@@ -593,6 +697,8 @@ def _run_sweep_cells(
     rt: Any,
     locked_names: tuple[str, ...],
     submission_context: SubmissionRenderContext | None,
+    endpoint_id: int | None,
+    preset: str,
 ) -> dict[str, Any]:
     """Run the sweep through :class:`SweepOrchestrator` with the locks held."""
     from srunx.runtime.sweep.orchestrator import SweepOrchestrator
@@ -612,6 +718,8 @@ def _run_sweep_cells(
         args_override=args or None,
         sweep_spec=prepared.sweep_spec,
         submission_source="mcp",
+        endpoint_id=endpoint_id,
+        preset=preset,
         executor_factory=rt.executor_factory if rt is not None else None,
         submission_context=effective_context,
     )
