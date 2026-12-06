@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import subprocess
 from typing import Any, cast
 
 from srunx.mcp.app import blocking_tool
-from srunx.mcp.helpers import err, ok, validate_partition
+from srunx.mcp.helpers import (
+    err,
+    error_from_exception,
+    ok,
+    unavailable,
+    validate_partition,
+)
 from srunx.mcp.transport import mcp_transport
+from srunx.slurm.partitions import (
+    PartitionRow,
+    fetch_sinfo_rows_local,
+    fetch_sinfo_rows_ssh,
+)
 
 
 @blocking_tool()
@@ -52,3 +64,43 @@ def get_resources(
             )
     except Exception as e:
         return err(str(e))
+
+
+@blocking_tool()
+def sinfo(cluster: str | None = None, partition: str | None = None) -> dict[str, Any]:
+    """List partition / node-state rows, like native ``sinfo``.
+
+    Each row has ``partition``, ``is_default``, ``avail``, ``timelimit``,
+    ``nodes``, ``state`` and ``nodelist``. Some clusters deny ``sinfo``; then
+    the call fails with ``error_code: "unavailable"`` rather than returning an
+    empty list.
+
+    Args:
+        cluster: Cluster name (required; see ``list_clusters``).
+        partition: Restrict to one partition.
+    """
+    try:
+        if partition:
+            validate_partition(partition)
+        with mcp_transport(cluster) as rt:
+            try:
+                rows: list[PartitionRow]
+                if rt.transport_type == "ssh":
+                    from srunx.slurm.clients.ssh import SlurmSSHClient
+
+                    rows = fetch_sinfo_rows_ssh(
+                        cast(SlurmSSHClient, rt.job_ops), partition
+                    )
+                else:
+                    rows = fetch_sinfo_rows_local(partition)
+            except (
+                RuntimeError,
+                OSError,
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                detail = str(getattr(exc, "stderr", "") or exc).strip()
+                return unavailable("sinfo is unavailable on this cluster", detail)
+        return ok(partitions=[r.to_dict() for r in rows], count=len(rows))
+    except Exception as e:
+        return error_from_exception(e)

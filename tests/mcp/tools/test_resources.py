@@ -71,3 +71,89 @@ class TestGetResources:
         assert result["success"] is True
         assert result["partition"] is None
         rt.job_ops.get_resources.assert_called_once_with(None)
+
+
+class TestSinfo:
+    """sinfo tool: partition rows, unavailable instead of empty success."""
+
+    @staticmethod
+    def _row(name="gpu"):
+        from srunx.slurm.partitions import PartitionRow
+
+        return PartitionRow(
+            partition=name,
+            is_default=True,
+            avail="up",
+            timelimit="1-00:00:00",
+            nodes=4,
+            state="idle",
+            nodelist="n[1-4]",
+        )
+
+    def test_ssh_rows(self):
+        from srunx.mcp.tools.resources import sinfo
+
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        with (
+            patch("srunx.mcp.tools.resources.mcp_transport", _fake_transport(rt)),
+            patch(
+                "srunx.mcp.tools.resources.fetch_sinfo_rows_ssh",
+                return_value=[self._row()],
+            ) as fetch,
+        ):
+            result = sinfo(cluster="prod", partition="gpu")
+        fetch.assert_called_once_with(rt.job_ops, "gpu")
+        assert result["success"] is True
+        assert result["count"] == 1
+        assert result["partitions"][0]["partition"] == "gpu"
+        assert result["partitions"][0]["nodelist"] == "n[1-4]"
+
+    def test_local_rows(self):
+        from srunx.mcp.tools.resources import sinfo
+
+        rt = MagicMock()
+        rt.transport_type = "local"
+        with (
+            patch("srunx.mcp.tools.resources.mcp_transport", _fake_transport(rt)),
+            patch(
+                "srunx.mcp.tools.resources.fetch_sinfo_rows_local",
+                return_value=[self._row("cpu")],
+            ) as fetch,
+        ):
+            result = sinfo(cluster="local")
+        fetch.assert_called_once_with(None)
+        assert result["partitions"][0]["partition"] == "cpu"
+
+    @staticmethod
+    def _failures():
+        import subprocess
+
+        return [
+            RuntimeError("Remote command failed (1): sinfo: error: denied"),
+            FileNotFoundError("sinfo"),
+            subprocess.CalledProcessError(1, "sinfo", stderr="denied"),
+        ]
+
+    def test_command_failure_is_unavailable(self):
+        from srunx.mcp.tools.resources import sinfo
+
+        for exc in self._failures():
+            rt = MagicMock()
+            rt.transport_type = "ssh"
+            with (
+                patch("srunx.mcp.tools.resources.mcp_transport", _fake_transport(rt)),
+                patch(
+                    "srunx.mcp.tools.resources.fetch_sinfo_rows_ssh", side_effect=exc
+                ),
+            ):
+                result = sinfo(cluster="prod")
+            assert result["success"] is False
+            assert result["error_code"] == "unavailable"
+            assert result["detail"]
+
+    def test_invalid_partition_and_missing_cluster(self):
+        from srunx.mcp.tools.resources import sinfo
+
+        assert sinfo(cluster="prod", partition="a; b")["error_code"] == "usage_error"
+        assert sinfo(cluster=None)["error_code"] == "usage_error"
