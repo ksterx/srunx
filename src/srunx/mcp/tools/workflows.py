@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from srunx.mcp.app import mcp
+from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     err,
     ok,
@@ -218,7 +218,7 @@ def _resolve_ssh_context(
     return adapter, context, profile
 
 
-@mcp.tool()
+@blocking_tool()
 def run_workflow(
     yaml_path: str,
     from_job: str | None = None,

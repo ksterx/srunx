@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from srunx.mcp.app import mcp
+from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import err, ok, validate_partition
 from srunx.mcp.transport import mcp_transport
 
 
-@mcp.tool()
+@blocking_tool()
 def get_resources(
     partition: str | None = None, cluster: str | None = None
 ) -> dict[str, Any]:

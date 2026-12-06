@@ -32,9 +32,63 @@ def ok(data: Any = None, **kwargs: Any) -> dict[str, Any]:
     return result
 
 
-def err(message: str) -> dict[str, Any]:
-    """Build an error response payload."""
-    return {"success": False, "error": message}
+def err(message: str, *, code: str | None = None, **details: Any) -> dict[str, Any]:
+    """Build an error response payload.
+
+    ``code`` becomes ``error_code`` (a stable, machine-readable category) and
+    each non-``None`` detail is added as a top-level key.
+    """
+    result: dict[str, Any] = {"success": False, "error": message}
+    if code is not None:
+        result["error_code"] = code
+    result.update({k: v for k, v in details.items() if v is not None})
+    return result
+
+
+def error_from_exception(exc: BaseException) -> dict[str, Any]:
+    """Map an exception to a structured ``err`` payload.
+
+    Order matters: subclasses are tested before their bases (for example
+    ``SyncNotApprovedError`` and ``SyncLockTimeoutError`` before
+    ``SyncAbortedError``, ``SnapshotValidationError`` before ``SnapshotError``).
+    Anything unrecognised is ``internal_error``.
+    """
+    from srunx.common.exceptions import (
+        JobNotFoundError,
+        SbatchSubmitError,
+        SubmissionError,
+        TransportError,
+    )
+    from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
+    from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
+    from srunx.sync.approval import SyncNotApprovedError
+    from srunx.sync.lock import SyncLockTimeoutError
+    from srunx.sync.service import SyncAbortedError
+
+    message = str(exc)
+    hint = getattr(exc, "param_hint", None)
+    if isinstance(exc, SbatchUsageError):
+        return err(message, code="usage_error", param=hint)
+    if isinstance(exc, SyncNotApprovedError):
+        return err(message, code="needs_approval")
+    if isinstance(exc, SyncLockTimeoutError):
+        return err(message, code="lock_timeout", lock_path=str(exc.lock_path))
+    if isinstance(exc, SyncAbortedError):
+        return err(message, code="sync_failed")
+    if isinstance(exc, SnapshotValidationError):
+        return err(message, code="usage_error")
+    if isinstance(exc, SnapshotError):
+        return err(message, code="snapshot_failed")
+    if isinstance(
+        exc,
+        (SbatchSubmissionError, SbatchSubmitError, SubmissionError, TransportError),
+    ):
+        return err(message, code="submit_failed")
+    if isinstance(exc, JobNotFoundError):
+        return err(message, code="not_found")
+    if isinstance(exc, ValueError):  # includes TransportSelectionError
+        return err(message, code="usage_error", param=hint)
+    return err(message, code="internal_error")
 
 
 def validate_job_id(job_id: str) -> str:

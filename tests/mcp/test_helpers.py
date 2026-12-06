@@ -189,3 +189,91 @@ class TestJobToDict:
         job.job_id = "111"
         result = job_to_dict(job)
         assert result["status"] == "UNKNOWN"
+
+
+class TestErrCodes:
+    """``err`` carries a machine-readable code and details."""
+
+    def test_code_and_details(self):
+        assert err("m", code="usage_error", param="--x") == {
+            "success": False,
+            "error": "m",
+            "error_code": "usage_error",
+            "param": "--x",
+        }
+
+    def test_no_code_keeps_legacy_shape(self):
+        assert err("m") == {"success": False, "error": "m"}
+
+    def test_none_details_are_dropped(self):
+        assert err("m", code="usage_error", param=None) == {
+            "success": False,
+            "error": "m",
+            "error_code": "usage_error",
+        }
+
+
+class TestErrorFromException:
+    @staticmethod
+    def _map(exc: Exception) -> dict:
+        from srunx.mcp.helpers import error_from_exception
+
+        return error_from_exception(exc)
+
+    def test_sbatch_usage_error(self):
+        from srunx.runtime.sbatch.errors import SbatchUsageError
+
+        r = self._map(SbatchUsageError("bad", param_hint="--array"))
+        assert r["error_code"] == "usage_error"
+        assert r["param"] == "--array"
+        assert r["error"] == "bad"
+
+    @pytest.mark.parametrize("code", [1, 2])
+    def test_sbatch_submission_error_any_exit_code(self, code):
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
+
+        r = self._map(SbatchSubmissionError("boom", exit_code=code))
+        assert r["error_code"] == "submit_failed"
+
+    def test_value_error_and_selection_error_are_usage(self):
+        from srunx.common.exceptions import TransportSelectionError
+
+        assert self._map(ValueError("v"))["error_code"] == "usage_error"
+        r = self._map(TransportSelectionError("no cluster", param_hint="--cluster"))
+        assert r["error_code"] == "usage_error"
+        assert r["param"] == "--cluster"
+
+    def test_transport_and_remote_sbatch_errors_are_submit_failed(self):
+        from srunx.common.exceptions import SbatchRejectedError, TransportError
+
+        assert self._map(TransportError("t"))["error_code"] == "submit_failed"
+        assert self._map(SbatchRejectedError("r"))["error_code"] == "submit_failed"
+
+    def test_sync_errors(self):
+        from pathlib import Path
+
+        from srunx.sync.approval import SyncNotApprovedError
+        from srunx.sync.lock import SyncLockTimeoutError
+        from srunx.sync.service import SyncAbortedError
+
+        assert self._map(SyncNotApprovedError("x"))["error_code"] == "needs_approval"
+        r = self._map(SyncLockTimeoutError(Path("/tmp/l.lock"), 1.0))
+        assert r["error_code"] == "lock_timeout"
+        assert r["lock_path"] == "/tmp/l.lock"
+        assert self._map(SyncAbortedError("a"))["error_code"] == "sync_failed"
+
+    def test_job_not_found(self):
+        from srunx.common.exceptions import JobNotFoundError
+
+        assert self._map(JobNotFoundError("j"))["error_code"] == "not_found"
+
+    def test_snapshot_errors(self):
+        from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
+
+        assert self._map(SnapshotValidationError("v"))["error_code"] == "usage_error"
+        assert self._map(SnapshotError("s"))["error_code"] == "snapshot_failed"
+
+    def test_anything_else_is_internal(self):
+        r = self._map(KeyError("k"))
+        assert r["error_code"] == "internal_error"
+        assert r["success"] is False

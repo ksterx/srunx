@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
-from srunx.mcp.app import mcp
+from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import (
     err,
     job_to_dict,
@@ -23,7 +23,7 @@ from srunx.mcp.helpers import (
 from srunx.mcp.transport import mcp_transport
 
 
-@mcp.tool()
+@blocking_tool()
 def submit_job(
     command: str,
     name: str = "job",
@@ -121,7 +121,7 @@ def submit_job(
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def list_jobs(cluster: str | None = None) -> dict[str, Any]:
     """List SLURM jobs in the queue (all users, like ``squeue``).
 
@@ -139,7 +139,7 @@ def list_jobs(cluster: str | None = None) -> dict[str, Any]:
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def get_job_status(job_id: str, cluster: str | None = None) -> dict[str, Any]:
     """Get the status of a specific SLURM job.
 
@@ -157,7 +157,7 @@ def get_job_status(job_id: str, cluster: str | None = None) -> dict[str, Any]:
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
     """Cancel a running or pending SLURM job.
 
@@ -174,7 +174,7 @@ def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def get_job_logs(
     job_id: str,
     job_name: str | None = None,

@@ -38,7 +38,7 @@ import re
 from dataclasses import replace
 from typing import Any
 
-from srunx.mcp.app import mcp
+from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import err, ok
 from srunx.sync.rsync import unescape_rsync_path
 
@@ -260,7 +260,7 @@ def _stale_report(rsync: Any, mount_cfg: Any) -> Any:
     )
 
 
-@mcp.tool()
+@blocking_tool()
 def inspect_mount(
     cluster: str,
     project: str,
@@ -414,7 +414,7 @@ def inspect_mount(
         return err(str(e))
 
 
-@mcp.tool()
+@blocking_tool()
 def sync_files(
     cluster: str,
     project: str,
