@@ -108,7 +108,12 @@ class ProxySSHClient:
 
         # Authenticate with target host: try each identity file in order, as
         # OpenSSH tries its IdentityFile entries.
-        keys = target_host_config.identity_files
+        # OpenSSH's built-in key files when the config names none: this path
+        # has no agent fallback.
+        keys = (
+            target_host_config.identity_files
+            or target_host_config.default_identity_files
+        )
         if not keys:
             self.close_proxy()
             raise ValueError("No identity file specified for target host")

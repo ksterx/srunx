@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from srunx.ssh.core.client import SSHSlurmClient
+from srunx.ssh.core.connection import SSHConnection
 
 
 @pytest.fixture
@@ -30,3 +31,19 @@ class TestExecuteWithEnvironment:
             "bash -l -c 'echo hello'"
         )
         assert result == ("output", "error", 0)
+
+
+class TestKnownHostsOverride:
+    def _conn(self, value: str) -> SSHConnection:
+        return SSHConnection(
+            hostname="h",
+            username="u",
+            proxy_command="nc %h %p",
+            user_known_hosts_file=value,
+        )
+
+    def test_none_means_no_files(self):
+        assert self._conn("none")._known_hosts_override() == []
+
+    def test_files_are_split(self):
+        assert self._conn("/a '/b c'")._known_hosts_override() == ["/a", "/b c"]

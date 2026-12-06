@@ -159,6 +159,7 @@ def select_proxy(
             hand-built ``SSHHost`` values.
     """
     from .proxy_command import is_disabled
+    from .ssh_config import known_hosts_value
 
     if explicit_proxy_jump:
         return ProxySettings(proxy_jump=explicit_proxy_jump)
@@ -177,7 +178,11 @@ def select_proxy(
         return ProxySettings(
             proxy_command=proxy_command,
             host_key_alias=ssh_host.host_key_alias,
-            user_known_hosts_file=ssh_host.user_known_hosts_file,
+            user_known_hosts_file=(
+                known_hosts_value(ssh_host.user_known_hosts_file)
+                if ssh_host.user_known_hosts_file
+                else None
+            ),
         )
     return ProxySettings(proxy_jump=proxy_jump)
 
@@ -198,13 +203,14 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
 
     if profile.ssh_host:
         resolved = resolve_ssh_host(profile.ssh_host)
+        proxy = select_proxy(None, resolved)
         return {
             "hostname": resolved.hostname,
             # A Host block without User means the local user (OpenSSH).
             "username": resolved.user or getpass.getuser(),
-            "key_filename": resolved.key_filename,
+            "key_filename": _ssh_config_keys(resolved, proxy),
             "port": resolved.port,
-            **select_proxy(None, resolved).as_kwargs(),
+            **proxy.as_kwargs(),
         }
     resolved = resolve_ssh_host(
         profile.hostname,
@@ -212,17 +218,36 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
         # 22 is also the "unset" value of a cluster's port, so it does not
         # override a Port from ~/.ssh/config.
         port=profile.port if profile.port != 22 else None,
+        # The cluster's own key wins, so an IdentityFile srunx cannot expand
+        # (``%C``) must not fail the connection.
+        with_identities=not profile.key_filename,
     )
     # Same rule as before: an explicit cluster port wins; ``port`` is 22 when
     # the cluster leaves it unset.
     port = profile.port if profile.port != 22 else resolved.port
+    proxy = select_proxy(profile.proxy_jump, resolved)
     return {
         "hostname": resolved.hostname,
         "username": profile.username,
-        "key_filename": profile.key_filename or resolved.key_filename,
+        "key_filename": profile.key_filename or _ssh_config_keys(resolved, proxy),
         "port": port,
-        **select_proxy(profile.proxy_jump, resolved).as_kwargs(),
+        **proxy.as_kwargs(),
     }
+
+
+def _ssh_config_keys(resolved: Any, proxy: ProxySettings) -> Any:
+    """Key files from ``~/.ssh/config`` for a connection using *proxy*.
+
+    OpenSSH's built-in key list counts only for a ProxyJump connection,
+    whose srunx implementation authenticates with key files alone; elsewhere
+    paramiko picks keys itself (agent first, then the same default files).
+    """
+    if resolved.identity_files or not proxy.proxy_jump:
+        return resolved.key_filename
+    defaults = tuple(resolved.default_identity_files)
+    if not defaults:
+        return None
+    return defaults[0] if len(defaults) == 1 else defaults
 
 
 def _profile_from_cluster(

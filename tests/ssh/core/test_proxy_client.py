@@ -89,3 +89,22 @@ def test_target_auth_tries_each_identity_file(monkeypatch):
 
     assert loaded == ["/bad", "/encrypted", "/fido", "/good"]
     transport.auth_publickey.assert_called_once_with("me", "key:/good")
+
+
+def test_target_auth_falls_back_to_default_identity_files(monkeypatch):
+    monkeypatch.setattr(
+        proxy_mod, "resolve_ssh_host", lambda host, **_kw: SSHHost(hostname=host)
+    )
+    proxy = ProxySSHClient()
+    monkeypatch.setattr(proxy, "create_proxy_connection", lambda *_a: MagicMock())
+    transport = MagicMock()
+    transport.is_authenticated.side_effect = lambda: transport.auth_publickey.called
+    monkeypatch.setattr(proxy_mod.paramiko, "Transport", lambda _chan: transport)
+    monkeypatch.setattr(
+        proxy_mod.paramiko.PKey, "from_path", staticmethod(lambda p: f"key:{p}")
+    )
+    target = SSHHost(hostname="t", user="me", default_identity_files=("/d",))
+
+    proxy.connect_through_proxy(target, "bastion")
+
+    transport.auth_publickey.assert_called_once_with("me", "key:/d")

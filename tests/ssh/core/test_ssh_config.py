@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ from srunx.ssh.core.ssh_config import (
     SSHHost,
     _parse_ssh_g,
     key_files,
+    known_hosts_value,
     parse_jump,
     resolve_ssh_host,
 )
@@ -88,6 +90,50 @@ class TestRealSshG:
         cfg = _cfg(tmp_path, "Host alpha\n  User u\n")
         assert resolve_ssh_host("alpha", config_path=cfg).identity_files == ()
 
+    def test_explicit_default_named_identities_are_kept(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(ssh_config.os.path, "isfile", lambda _p: True)
+        cfg = _cfg(
+            tmp_path,
+            "Host alpha\n  IdentityFile ~/.ssh/id_rsa\n  IdentityFile ~/.ssh/id_ed25519\n",
+        )
+        host = resolve_ssh_host("alpha", config_path=cfg)
+        assert [Path(p).name for p in host.identity_files] == ["id_rsa", "id_ed25519"]
+
+    def test_known_hosts_files_are_requoted(self, tmp_path):
+        cfg = _cfg(
+            tmp_path,
+            'Host a\n  UserKnownHostsFile "/tmp/kn\'own" ~/k2\n',
+        )
+        raw = resolve_ssh_host("a", config_path=cfg).user_known_hosts_file
+        assert raw is not None
+        assert shlex.split(known_hosts_value(raw)) == [
+            "/tmp/kn'own",
+            str(Path.home() / "k2"),
+        ]
+
+    def test_known_hosts_path_with_space_is_not_guessed(self, tmp_path):
+        joined = tmp_path / "a b"
+        joined.write_text("")  # an existing joined path must not be picked
+        cfg = _cfg(
+            tmp_path, f"Host a\n  UserKnownHostsFile {tmp_path}/a {tmp_path}/b\n"
+        )
+        raw = resolve_ssh_host("a", config_path=cfg).user_known_hosts_file
+        assert raw is not None
+        assert shlex.split(known_hosts_value(raw)) == [
+            f"{tmp_path}/a",
+            f"{tmp_path}/b",
+        ]
+
+    @pytest.mark.parametrize("files", ['"/tmp/known hosts"', "relative_hosts"])
+    def test_ambiguous_known_hosts_is_refused(self, tmp_path, files):
+        cfg = _cfg(tmp_path, f"Host a\n  UserKnownHostsFile {files}\n")
+        # Resolving succeeds (the value matters only with a ProxyCommand) ...
+        host = resolve_ssh_host("a", config_path=cfg)
+        assert host.user_known_hosts_file is not None
+        # ... and using it is refused before anything is loaded or written.
+        with pytest.raises(SSHConfigError, match="non-absolute"):
+            known_hosts_value(host.user_known_hosts_file)
+
     def test_proxy_command_first_directive_wins(self, tmp_path):
         cfg = _cfg(tmp_path, "Host alpha\n  ProxyCommand nc %h %p\n  ProxyJump j\n")
         host = resolve_ssh_host("alpha", config_path=cfg)
@@ -141,25 +187,31 @@ class TestParse:
         with pytest.raises(SSHConfigError, match="SRUNX_TEST_UNSET"):
             _parse_ssh_g("hostname h\nidentityfile ${SRUNX_TEST_UNSET}/k\n", alias="a")
 
-    def test_default_identity_list_is_dropped(self, tmp_path, monkeypatch):
+    def test_only_the_exact_builtin_list_is_dropped(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
         (tmp_path / ".ssh").mkdir()
-        _key(tmp_path / ".ssh", "id_ed25519")
-        out = "hostname h\n" + "".join(
-            f"identityfile ~/.ssh/id_{t}\n"
-            for t in ("rsa", "ecdsa", "ecdsa_sk", "ed25519", "ed25519_sk")
-        )
-        assert _parse_ssh_g(out, alias="a").identity_files == ()
-        # Custom keys named id_* are not the built-in list.
-        custom = "hostname h\n" + "".join(
-            f"identityfile ~/.ssh/id_work{i}\n" for i in range(4)
-        )
-        for i in range(4):
-            _key(tmp_path / ".ssh", f"id_work{i}")
-        assert len(_parse_ssh_g(custom, alias="a").identity_files) == 4
-        # One explicitly configured default-named key is kept.
-        one = _parse_ssh_g("hostname h\nidentityfile ~/.ssh/id_ed25519\n", alias="a")
-        assert one.identity_files == (str(tmp_path / ".ssh" / "id_ed25519"),)
+        rsa = _key(tmp_path / ".ssh", "id_rsa")
+        ed = _key(tmp_path / ".ssh", "id_ed25519")
+        builtin = [f"~/.ssh/id_{t}" for t in ("rsa", "ecdsa", "ed25519")]
+        monkeypatch.setattr(ssh_config, "_builtin_identities", lambda: builtin)
+
+        def parse(names):
+            out = "hostname h\n" + "".join(f"identityfile {n}\n" for n in names)
+            return _parse_ssh_g(out, alias="a").identity_files
+
+        assert parse(builtin) == ()
+        out = "hostname h\n" + "".join(f"identityfile {n}\n" for n in builtin)
+        assert _parse_ssh_g(out, alias="a").default_identity_files == (rsa, ed)
+        # A config naming default-named keys itself keeps them.
+        assert parse(["~/.ssh/id_rsa", "~/.ssh/id_ed25519"]) == (rsa, ed)
+        # Unknown builtin list (ssh -G -F none failed): nothing is dropped.
+        monkeypatch.setattr(ssh_config, "_builtin_identities", lambda: None)
+        assert parse(builtin) == (rsa, ed)
+
+    def test_without_identities_skips_identity_errors(self):
+        out = "hostname h\nidentityfile ~/.ssh/%C\n"
+        host = _parse_ssh_g(out, alias="a", with_identities=False)
+        assert host.identity_files == ()
 
     def test_unsupported_identity_token_is_an_error(self):
         with pytest.raises(SSHConfigError, match="%C"):

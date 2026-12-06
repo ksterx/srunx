@@ -37,11 +37,10 @@ _SSH_G_TIMEOUT_SECONDS = 10.0
 _IDENTITY_TOKENS = "d, u, h, r, p, n, %"
 # ``${NAME}`` environment references in IdentityFile (OpenSSH 8.4+).
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-# OpenSSH's built-in IdentityFile list, printed by ``ssh -G`` when the config
-# sets none: ``~/.ssh/id_<type>`` for every key type it knows, always
-# including id_rsa and id_ed25519 (OpenSSH 6.5+).
+# Shape of OpenSSH's built-in IdentityFile entries (``~/.ssh/id_<type>``);
+# only a cheap pre-check before asking ssh for the real list.
+_PLAIN_PATH = re.compile(r"^[\w@%+=:,./~-]+$")
 _DEFAULT_IDENTITY = re.compile(r"^~/\.ssh/id_[A-Za-z0-9_]+$")
-_DEFAULT_IDENTITY_MARKERS = frozenset({"~/.ssh/id_rsa", "~/.ssh/id_ed25519"})
 
 
 class SSHConfigError(ValueError):
@@ -57,6 +56,11 @@ class SSHHost(BaseModel):
     identity_files: tuple[str, ...] = Field(
         default_factory=tuple,
         description="Existing identity files, expanded, in OpenSSH's order",
+    )
+    default_identity_files: tuple[str, ...] = Field(
+        default_factory=tuple,
+        description="OpenSSH's built-in key files that exist, when the config "
+        "names no key (identity_files is then empty)",
     )
     proxy_command: str | None = Field(None, description="Raw ProxyCommand")
     proxy_jump: str | None = Field(None, description="Raw ProxyJump")
@@ -97,13 +101,16 @@ def resolve_ssh_host(
     user: str | None = None,
     port: int | None = None,
     config_path: str | None = None,
+    with_identities: bool = True,
 ) -> SSHHost:
     """Return the settings OpenSSH would use to connect to *host*.
 
     *user* and *port* are passed as ``-l`` / ``-p`` so ``Match user`` and
     similar criteria see them, as they would for ``ssh -l user -p port host``.
     ``None`` leaves them to ``~/.ssh/config``; an explicit ``port=22`` is
-    passed and overrides a configured Port.
+    passed and overrides a configured Port. ``with_identities=False`` skips
+    IdentityFile processing (``identity_files`` stays empty), for callers that
+    bring their own key and must not fail on a key they will not use.
 
     Raises:
         SSHConfigError: ``ssh`` is missing, fails, times out, or the
@@ -119,6 +126,13 @@ def resolve_ssh_host(
     if port is not None:
         cmd += ["-p", str(port)]
     cmd += ["--", host]
+    return _parse_ssh_g(
+        _run_ssh_g(cmd, host), alias=host, with_identities=with_identities
+    )
+
+
+def _run_ssh_g(cmd: list[str], host: str) -> str:
+    """Run an ``ssh -G`` command line and return its stdout."""
     try:
         proc = subprocess.run(
             cmd,
@@ -143,10 +157,31 @@ def resolve_ssh_host(
             f"'ssh -G {host}' failed with exit code {proc.returncode} while "
             f"reading ~/.ssh/config (OpenSSH 6.8 or later is required): {detail}"
         )
-    return _parse_ssh_g(proc.stdout, alias=host)
+    return proc.stdout
 
 
-def _parse_ssh_g(output: str, *, alias: str) -> SSHHost:
+def _builtin_identities() -> list[str] | None:
+    """OpenSSH's own IdentityFile list (``ssh -G -F none``), or None if unknown.
+
+    ``-F none`` reads no config file, so the list is what this ssh uses when a
+    config names no key. It differs between OpenSSH versions, which is why it
+    is asked for rather than hard-coded.
+    """
+    try:
+        out = _run_ssh_g(
+            ["ssh", "-G", "-T", "-F", "none", "--", "srunx-default-probe"],
+            "srunx-default-probe",
+        )
+    except SSHConfigError:
+        return None
+    return [
+        value.strip()
+        for key, _, value in (line.strip().partition(" ") for line in out.splitlines())
+        if key.lower() == "identityfile"
+    ]
+
+
+def _parse_ssh_g(output: str, *, alias: str, with_identities: bool = True) -> SSHHost:
     """Build an :class:`SSHHost` from ``ssh -G`` output for *alias*."""
     single: dict[str, str] = {}
     identities: list[str] = []
@@ -169,13 +204,20 @@ def _parse_ssh_g(output: str, *, alias: str) -> SSHHost:
         raise SSHConfigError(
             f"Unexpected Port {single.get('port')!r} from 'ssh -G {alias}'"
         ) from exc
-    if _DEFAULT_IDENTITY_MARKERS <= set(identities) and all(
-        _DEFAULT_IDENTITY.match(raw) for raw in identities
-    ):
-        # The config names no key. Leave key selection to paramiko (agent
-        # first, then the default files), as before: listing the defaults
-        # explicitly would make paramiko try every one before the agent.
+    defaults: list[str] = []
+    if not with_identities:
         identities = []
+    elif (
+        identities
+        and all(_DEFAULT_IDENTITY.match(raw) for raw in identities)
+        and identities == _builtin_identities()
+    ):
+        # The config names no key: ssh -G printed OpenSSH's own list (or an
+        # explicit list identical to it, which cannot be told apart). Kept
+        # apart so a direct connection leaves key selection to paramiko
+        # (agent first, then the default files), as before, while srunx's
+        # ProxyJump path, which needs key files, can still use them.
+        defaults, identities = identities, []
     expanded = [
         _expand_identity(raw, host=hostname, user=user, port=port, alias=alias)
         for raw in identities
@@ -188,6 +230,11 @@ def _parse_ssh_g(output: str, *, alias: str) -> SSHHost:
         # OpenSSH skips identity files that do not exist; paramiko would
         # abort the connect with FileNotFoundError instead.
         identity_files=tuple(p for p in expanded if os.path.isfile(p)),
+        default_identity_files=tuple(
+            p
+            for p in (os.path.expanduser(raw) for raw in defaults)
+            if os.path.isfile(p)
+        ),
         proxy_command=_unless_none(single.get("proxycommand")),
         proxy_jump=_unless_none(single.get("proxyjump")),
         host_key_alias=_unless_none(single.get("hostkeyalias")),
@@ -203,16 +250,56 @@ def _unless_none(value: str | None) -> str | None:
 
 
 def _explicit_known_hosts(value: str | None) -> str | None:
-    """``UserKnownHostsFile`` unless it is OpenSSH's built-in default."""
+    """``UserKnownHostsFile`` as ``ssh -G`` printed it, unless it is the default.
+
+    Kept raw: it is only used with a ProxyCommand, where
+    :func:`known_hosts_value` checks and quotes it.
+    """
     if not value:
         return None
     default = [
         os.path.expanduser("~/.ssh/known_hosts"),
         os.path.expanduser("~/.ssh/known_hosts2"),
     ]
-    if [os.path.expanduser(p) for p in shlex.split(value)] == default:
+    if [os.path.expanduser(p) for p in value.split()] == default:
+        # Indistinguishable from "unset" in ssh -G output, so treated as
+        # unset: srunx then loads ~/.ssh/known_hosts (not known_hosts2).
         return None
     return value
+
+
+def known_hosts_value(raw: str) -> str:
+    """Turn a raw ``ssh -G`` UserKnownHostsFile into a shell-quoted file list.
+
+    ``ssh -G`` prints the files separated by spaces without quoting, so where
+    one path ends is not in the output; each word is taken as one file. It
+    prints ``~`` and tokens expanded to absolute paths, so a word that is not
+    absolute means a path containing a space (``/tmp/known hosts`` ->
+    ``/tmp/known`` + ``hosts``) or a relative path. Such a value is refused
+    before anything is loaded or written: using the pieces could trust or
+    modify files the user never named. Boundaries are deliberately not
+    guessed from which files exist, since anyone able to create a file could
+    then change which keys are trusted. (A path containing `` /`` cannot be
+    told apart from two absolute paths and remains unsupported.) The result
+    is the form the ssh_config value and ``SSHConnection`` (``shlex.split``)
+    expect.
+
+    Raises:
+        SSHConfigError: The value contains a word that is not an absolute path.
+    """
+    files = raw.split()
+    if files == ["none"]:
+        return raw  # OpenSSH's "no file"; passed through as before
+    relative = [f for f in files if not os.path.isabs(os.path.expanduser(f))]
+    if relative:
+        raise SSHConfigError(
+            f"UserKnownHostsFile {raw!r} from 'ssh -G' has the non-absolute "
+            f"part(s) {relative}; srunx cannot tell where its paths end. Use "
+            "absolute paths without spaces"
+        )
+    if all(_PLAIN_PATH.match(f) for f in files):
+        return " ".join(files)  # nothing to quote (keeps a leading ``~``)
+    return shlex.join(files)
 
 
 def _expand_identity(raw: str, *, host: str, user: str, port: int, alias: str) -> str:
@@ -303,6 +390,7 @@ __all__ = [
     "SSHConfigError",
     "SSHHost",
     "key_files",
+    "known_hosts_value",
     "parse_jump",
     "resolve_ssh_host",
 ]
