@@ -803,3 +803,329 @@ class TestPythonPrefixInSweep:
         result = self._calls(path)[mode]()
         assert result["success"] is False
         assert "python:" in result["error"]
+
+
+def _write_sweep_workflow(tmp_path: Path, **extra) -> Path:
+    data = {
+        "name": "mcp_sweep",
+        "args": {"lr": 0.01, "seed": 1},
+        "sweep": {"matrix": {"lr": [0.1, 0.2]}, "max_parallel": 3},
+        "jobs": [{"name": "train", "command": ["echo", "{{ lr }}"]}],
+        **extra,
+    }
+    path = tmp_path / "sweep.yaml"
+    path.write_text(yaml.dump(data))
+    return path
+
+
+class TestRunWorkflowParity:
+    """MCP ``run_workflow`` loads, syncs and locks like ``srunx flow run``."""
+
+    # -- local: preparation parity -----------------------------------------
+
+    def test_yaml_sweep_alone_is_merged(self, tmp_path: Path, isolated_db: Path):
+        yaml_path = _write_sweep_workflow(tmp_path)
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            result = run_workflow(str(yaml_path), cluster="local")
+        assert result["success"] is True, result
+        assert result["sweep_run_id"] == 77
+        spec = orch_cls.call_args.kwargs["sweep_spec"]
+        assert spec.matrix == {"lr": [0.1, 0.2]}
+        assert spec.max_parallel == 3
+        assert orch_cls.call_args.kwargs["submission_source"] == "mcp"
+
+    def test_tool_sweep_merges_over_yaml(self, tmp_path: Path, isolated_db: Path):
+        yaml_path = _write_sweep_workflow(tmp_path)
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            result = run_workflow(
+                str(yaml_path),
+                sweep={"matrix": {"lr": [9], "seed": [1, 2]}, "fail_fast": True},
+                cluster="local",
+            )
+        assert result["success"] is True, result
+        spec = orch_cls.call_args.kwargs["sweep_spec"]
+        assert spec.matrix == {"lr": [9], "seed": [1, 2]}
+        assert spec.fail_fast is True
+        assert spec.max_parallel == 3  # the YAML value stays
+
+    def test_tool_sweep_defaults_max_parallel(self, tmp_path: Path, isolated_db: Path):
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            run_workflow(
+                str(yaml_path), sweep={"matrix": {"lr": [1, 2]}}, cluster="local"
+            )
+        assert orch_cls.call_args.kwargs["sweep_spec"].max_parallel == 4
+
+    def test_dry_run_previews_the_yaml_sweep(self, tmp_path: Path, isolated_db: Path):
+        yaml_path = _write_sweep_workflow(tmp_path)
+        result = run_workflow(str(yaml_path), dry_run=True, cluster="local")
+        assert result["success"] is True, result
+        assert result["cell_count"] == 2
+
+    def test_single_job_reaches_loader_and_run(self, tmp_path: Path, isolated_db: Path):
+        yaml_path = _write_workflow(tmp_path)
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.from_yaml"
+        ) as from_yaml:
+            runner = MagicMock()
+            runner.run.return_value = {}
+            runner.workflow.name = "mcp_wf"
+            from_yaml.return_value = runner
+            run_workflow(str(yaml_path), single_job="train", cluster="local")
+        assert from_yaml.call_args.kwargs["single_job"] == "train"
+        assert runner.run.call_args.kwargs["single_job"] == "train"
+
+    def test_plain_run_is_recorded_as_mcp(self, tmp_path: Path, isolated_db: Path):
+        yaml_path = _write_workflow(tmp_path)
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.from_yaml"
+        ) as from_yaml:
+            runner = MagicMock()
+            runner.run.return_value = {}
+            runner.workflow.name = "mcp_wf"
+            from_yaml.return_value = runner
+            run_workflow(str(yaml_path), cluster="local")
+        assert runner.run.call_args.kwargs["triggered_by"] == "mcp"
+
+    def test_plain_run_row_has_triggered_by_mcp(
+        self, tmp_path: Path, isolated_db: Path
+    ):
+        from srunx.domain import JobStatus
+        from srunx.observability.storage.connection import open_connection
+
+        yaml_path = _write_workflow(tmp_path)
+
+        def fake_run(job, **_kw):
+            job.job_id = 5
+            job.status = JobStatus.COMPLETED
+            return job
+
+        with patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls:
+            slurm_cls.return_value.run.side_effect = fake_run
+            result = run_workflow(str(yaml_path), cluster="local")
+        assert result["success"] is True, result
+        conn = open_connection()
+        try:
+            rows = conn.execute("SELECT triggered_by FROM workflow_runs").fetchall()
+        finally:
+            conn.close()
+        assert [r[0] for r in rows] == ["mcp"]
+
+    # -- ssh: sync, lock, in place -----------------------------------------
+
+    @pytest.fixture
+    def ssh(self, tmp_path: Path, isolated_db: Path, monkeypatch: pytest.MonkeyPatch):
+        """An SSH cluster ``pyxis`` with one mount and a recording sync session."""
+        import contextlib
+        from types import SimpleNamespace
+
+        from srunx.domain import JobStatus
+        from srunx.runtime.rendering import SubmissionRenderContext
+        from srunx.ssh.core.config import ConfigManager, MountConfig, ServerProfile
+        from srunx.transport.registry import TransportHandle
+
+        _write_user_config()
+        mount_local = tmp_path / "proj"
+        mount_local.mkdir()
+        key = tmp_path / "id"
+        key.write_text("k")
+        profile = ServerProfile(
+            hostname="h",
+            username="u",
+            key_filename=str(key),
+            mounts=(
+                MountConfig(name="ml", local=str(mount_local), remote="/r/ml"),
+                MountConfig(name="other", local=str(tmp_path / "o"), remote="/r/o"),
+            ),
+        )
+        monkeypatch.setattr(ConfigManager, "get_profile", lambda self, n: profile)
+
+        executor = MagicMock(name="executor")
+
+        def fake_run(job, **kwargs):
+            executor.contexts.append(kwargs.get("submission_context"))
+            job.job_id = 42
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor.contexts = []
+        executor.run.side_effect = fake_run
+        executor.get_job_output_detailed.return_value = {
+            "found_files": [],
+            "output": "",
+            "error": "",
+            "primary_log": None,
+            "slurm_log_dir": None,
+            "searched_dirs": [],
+        }
+
+        class _CM:
+            def __enter__(self):
+                return executor
+
+            def __exit__(self, *exc):
+                return None
+
+        pool = MagicMock(name="pool")
+        handle = TransportHandle(
+            scheduler_key="ssh:pyxis",
+            profile_name="pyxis",
+            transport_type="ssh",
+            job_ops=MagicMock(),
+            queue_client=MagicMock(),
+            executor_factory=lambda: _CM(),
+            submission_context=SubmissionRenderContext(
+                mount_name=None, mounts=tuple(profile.mounts), default_work_dir=None
+            ),
+            cluster_name="pyxis",
+        )
+        built: list[dict] = []
+
+        def fake_build(profile_name, **kwargs):
+            built.append(kwargs)
+            return handle, pool
+
+        monkeypatch.setattr("srunx.transport.registry._build_ssh_handle", fake_build)
+
+        sessions: list[dict] = []
+        state: dict = {"fail": None}
+
+        @contextlib.contextmanager
+        def fake_session(**kwargs):
+            if state["fail"] is not None:
+                raise state["fail"]
+            sessions.append(kwargs)
+            yield SimpleNamespace(performed=kwargs["sync_required"])
+
+        monkeypatch.setattr("srunx.sync.service.mount_sync_session", fake_session)
+
+        script = mount_local / "step.sbatch"
+        script.write_text("#!/bin/bash\necho hi\n")
+        script2 = mount_local / "step2.sbatch"
+        script2.write_text("#!/bin/bash\necho hi\n")
+        wf = tmp_path / "shell.yaml"
+        wf.write_text(
+            yaml.dump(
+                {
+                    "name": "shell_wf",
+                    "jobs": [
+                        {"name": "a", "path": str(script)},
+                        {"name": "b", "path": str(script2), "depends_on": ["a"]},
+                    ],
+                }
+            )
+        )
+        return SimpleNamespace(
+            yaml=wf,
+            executor=executor,
+            pool=pool,
+            sessions=sessions,
+            state=state,
+            built=built,
+            profile=profile,
+            tmp=tmp_path,
+        )
+
+    @staticmethod
+    def _call(ssh, **kw):
+        return run_workflow(str(ssh.yaml), cluster="pyxis", **kw)
+
+    def test_unapproved_target_needs_approval_and_syncs_nothing(self, ssh):
+        result = self._call(ssh)
+        assert result["success"] is False
+        assert result["error_code"] == "needs_approval"
+        assert result["target"] == {
+            "cluster": "pyxis",
+            "local": ssh.profile.mounts[0].local,
+            "remote": "/r/ml",
+        }
+        assert ssh.sessions == []
+        ssh.executor.run.assert_not_called()
+
+    def test_approve_new_target_syncs_once_per_mount_and_runs(self, ssh):
+        result = self._call(ssh, approve_new_target=True)
+        assert result["success"] is True, result
+        assert len(ssh.sessions) == 1  # two ShellJobs, one mount, one sync
+        assert ssh.sessions[0]["mount"].name == "ml"
+        assert ssh.sessions[0]["sync_required"] is True
+        assert ssh.sessions[0]["assume_yes"] is True
+        assert ssh.executor.run.call_count == 2
+
+    def test_approved_target_needs_no_flag(self, ssh):
+        from srunx.sync import approval
+
+        approval.approve("pyxis", "/r/ml")
+        result = self._call(ssh)
+        assert result["success"] is True, result
+        assert ssh.sessions[0]["assume_yes"] is False
+
+    def test_no_sync_still_holds_the_lock_and_needs_no_approval(self, ssh):
+        result = self._call(ssh, sync=False)
+        assert result["success"] is True, result
+        assert len(ssh.sessions) == 1
+        assert ssh.sessions[0]["sync_required"] is False
+
+    def test_jobs_run_in_place_under_the_locks(self, ssh):
+        result = self._call(ssh, sync=False)
+        assert result["success"] is True, result
+        contexts = ssh.executor.contexts
+        assert contexts and all(c.allow_in_place for c in contexts)
+        assert all(c.locked_mount_names == ("ml",) for c in contexts)
+
+    def test_lock_timeout_is_structured(self, ssh):
+        from srunx.sync.lock import SyncLockTimeoutError
+
+        ssh.state["fail"] = SyncLockTimeoutError(Path("/x/lock"), 1.0)
+        result = self._call(ssh, sync=False)
+        assert result["success"] is False
+        assert result["error_code"] == "lock_timeout"
+        assert result["lock_path"] == "/x/lock"
+        ssh.executor.run.assert_not_called()
+
+    def test_body_failure_is_not_reported_as_sync_failure(self, ssh):
+        ssh.executor.run.side_effect = RuntimeError("SLURM rejected the job")
+        result = self._call(ssh, sync=False)
+        assert result["success"] is False
+        assert "SLURM rejected" in result["error"]
+        assert result.get("error_code") != "sync_failed"
+
+    def test_sweep_locks_the_union_of_cell_mounts(self, ssh):
+        other = Path(ssh.profile.mounts[1].local)
+        other.mkdir()
+        (other / "run.sh").write_text("#!/bin/bash\n")
+        ml = Path(ssh.profile.mounts[0].local)
+        (ml / "run.sh").write_text("#!/bin/bash\n")
+        wf = ssh.tmp / "sweep_shell.yaml"
+        wf.write_text(
+            yaml.dump(
+                {
+                    "name": "sw",
+                    "args": {"d": str(ml)},
+                    "jobs": [{"name": "s", "path": "{{ d }}/run.sh"}],
+                    "sweep": {
+                        "matrix": {"d": [str(ml), str(other)]},
+                        "max_parallel": 2,
+                    },
+                }
+            )
+        )
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            result = run_workflow(
+                str(wf), cluster="pyxis", sync=False, approve_new_target=True
+            )
+        assert result["success"] is True, result
+        assert [s["mount"].name for s in ssh.sessions] == ["ml", "other"]
+        ctx = orch_cls.call_args.kwargs["submission_context"]
+        assert ctx.allow_in_place is True
+        assert ctx.locked_mount_names == ("ml", "other")
+        assert ssh.built[0]["pool_size"] == 2
+
+    def test_dry_run_takes_no_lock_and_opens_no_transport(self, ssh):
+        result = self._call(ssh, dry_run=True)
+        assert result["success"] is True, result
+        assert ssh.sessions == []
+        assert ssh.built == []

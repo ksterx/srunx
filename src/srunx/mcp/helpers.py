@@ -70,6 +70,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         WorkflowValidationError,
     )
     from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
+    from srunx.runtime.workflow.mounts import WorkflowMountError
     from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
     from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
     from srunx.sync.approval import SyncNotApprovedError
@@ -88,6 +89,11 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
             code="needs_approval",
             target={"cluster": exc.cluster, "local": exc.local, "remote": exc.remote},
         )
+    if isinstance(exc, WorkflowMountError):
+        cause = exc.__cause__
+        if isinstance(cause, SyncLockTimeoutError):
+            return err(message, code="lock_timeout", lock_path=str(cause.lock_path))
+        return err(message, code="sync_failed")
     if isinstance(exc, SyncLockTimeoutError):
         return err(message, code="lock_timeout", lock_path=str(exc.lock_path))
     if isinstance(exc, SyncAbortedError):
