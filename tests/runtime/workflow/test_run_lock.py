@@ -1,0 +1,116 @@
+"""Tests for :mod:`srunx.runtime.workflow.run_lock`."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+import pytest
+
+from srunx.runtime.workflow.run_lock import (
+    RunCreationLockTimeout,
+    acquire_run_lock,
+    is_run_lock_held,
+    run_creation_lock,
+    try_acquire_run_lock,
+)
+
+
+@pytest.fixture(autouse=True)
+def _state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+
+
+class TestRunLock:
+    def test_try_acquire_returns_none_while_held(self) -> None:
+        first = try_acquire_run_lock("workflow", 1)
+        assert first is not None
+        assert try_acquire_run_lock("workflow", 1) is None
+        first.release()
+        second = try_acquire_run_lock("workflow", 1)
+        assert second is not None
+        second.release()
+
+    def test_kinds_and_ids_are_separate_locks(self) -> None:
+        a = try_acquire_run_lock("workflow", 1)
+        b = try_acquire_run_lock("sweep", 1)
+        c = try_acquire_run_lock("workflow", 2)
+        assert a is not None and b is not None and c is not None
+        for lock in (a, b, c):
+            lock.release()
+
+    def test_is_run_lock_held_states(self) -> None:
+        assert is_run_lock_held("workflow", 5) is None  # no lock file
+        lock = try_acquire_run_lock("workflow", 5)
+        assert lock is not None
+        assert is_run_lock_held("workflow", 5) is True
+        lock.release()
+        assert is_run_lock_held("workflow", 5) is False  # file stays
+
+    def test_release_from_another_thread(self) -> None:
+        lock = acquire_run_lock("sweep", 3)
+        t = threading.Thread(target=lock.release)
+        t.start()
+        t.join()
+        assert is_run_lock_held("sweep", 3) is False
+
+    def test_release_is_idempotent(self) -> None:
+        lock = acquire_run_lock("workflow", 9)
+        lock.release()
+        lock.release()
+        assert is_run_lock_held("workflow", 9) is False
+
+    def test_acquire_raises_when_already_held(self) -> None:
+        lock = acquire_run_lock("workflow", 4)
+        with pytest.raises(RuntimeError):
+            acquire_run_lock("workflow", 4)
+        lock.release()
+
+
+class TestRunCreationLock:
+    def test_second_holder_waits_for_the_first(self) -> None:
+        first_in = threading.Event()
+        release_first = threading.Event()
+        second_in = threading.Event()
+        order: list[str] = []
+
+        def first() -> None:
+            with run_creation_lock():
+                order.append("first")
+                first_in.set()
+                release_first.wait(5)
+                order.append("first-out")
+
+        def second() -> None:
+            with run_creation_lock():
+                order.append("second")
+                second_in.set()
+
+        t1 = threading.Thread(target=first)
+        t1.start()
+        assert first_in.wait(5)
+        t2 = threading.Thread(target=second)
+        t2.start()
+        assert not second_in.wait(0.3)  # still blocked on the first holder
+        release_first.set()
+        t1.join(5)
+        t2.join(5)
+        assert order == ["first", "first-out", "second"]
+
+    def test_times_out(self) -> None:
+        holding = threading.Event()
+        done = threading.Event()
+
+        def holder() -> None:
+            with run_creation_lock():
+                holding.set()
+                done.wait(5)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        assert holding.wait(5)
+        with pytest.raises(RunCreationLockTimeout):
+            with run_creation_lock(timeout=0.2):
+                pass
+        done.set()
+        t.join(5)
