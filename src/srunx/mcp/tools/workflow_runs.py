@@ -5,6 +5,11 @@ run srunx recorded, whichever surface started it). ``orphaned`` comes from
 the run lock: a non-terminal run whose lock nobody holds has no live owner
 (its process died); runs started outside MCP have no lock file and report
 ``orphaned: null``.
+
+``cancel_workflow_run`` first checks the caller's ``cluster`` against the
+run's recorded target and changes nothing on a mismatch; then it stops an
+in-process run through its ``RunControl`` and runs the shared cancel service
+(:mod:`srunx.runtime.workflow.cancel`).
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from typing import Any
 
 from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import err, error_from_exception, ok
+from srunx.mcp.transport import MCP_POLICY, mcp_transport
 from srunx.runtime.workflow.control import RunKind
 
 _KINDS: tuple[RunKind, ...] = ("workflow", "sweep")
@@ -270,3 +276,78 @@ def _entry(kind: RunKind, row: sqlite3.Row) -> dict[str, Any]:
         "started_at": started_at,
         "completed_at": completed_at,
     }
+
+
+@blocking_tool()
+def cancel_workflow_run(
+    run_id: int, kind: str = "workflow", cluster: str | None = None
+) -> dict[str, Any]:
+    """Cancel a workflow run or sweep: no new jobs, submitted jobs scancelled.
+
+    A plain run's jobs are scancelled and the run ends ``cancelled``. A sweep
+    stops starting cells, its pending cells are cancelled, and the jobs of
+    its running cells are scancelled. Works for runs executing in this
+    server, in another process, or orphaned ones.
+
+    Args:
+        run_id: ``run_id`` (plain run) or ``sweep_run_id`` (sweep).
+        kind: ``workflow`` (default) or ``sweep``.
+        cluster: Cluster name (required). Must be the cluster the run was
+            started on; otherwise ``error_code="target_mismatch"`` is
+            returned and nothing is changed.
+
+    Returns ``kind``, ``run_id``, ``status``, ``cancelled_job_ids`` and
+    ``warnings`` (one per job whose scancel failed). Errors:
+    ``target_mismatch`` (``expected`` / ``recorded``), ``already_terminal``
+    (``status``), ``not_found``.
+    """
+    from srunx.runtime.workflow.background import REGISTRY
+    from srunx.runtime.workflow.cancel import (
+        cancel_sweep_run,
+        verify_run_target,
+    )
+    from srunx.runtime.workflow.cancel import (
+        cancel_workflow_run as cancel_plain_run,
+    )
+    from srunx.transport.registry import resolve_cluster_name, scheduler_key_for
+
+    try:
+        resolved = _kind(kind)
+        if resolved is None:
+            return err(
+                f"kind must be one of {list(_KINDS)}", code="usage_error", param="kind"
+            )
+        name, transport = resolve_cluster_name(cluster=cluster, policy=MCP_POLICY)
+        # Read-only: a wrong cluster must not reach any event, row or scheduler.
+        verify_run_target(
+            resolved,
+            run_id,
+            cluster=name,
+            scheduler_key=scheduler_key_for(name, transport),
+        )
+        run = REGISTRY.get(resolved, run_id)
+        control = run.control if run is not None and not run.done.is_set() else None
+        with mcp_transport(name) as rt:
+            # The services set the in-process cancel signal themselves, right
+            # after their not-found / already-terminal checks: setting it
+            # earlier would let the worker finish the run as ``cancelled``
+            # first and turn this call into ``already_terminal``.
+            if resolved == "sweep":
+                result = cancel_sweep_run(run_id, cancel_job=rt.job_ops.cancel)
+                if control is not None:
+                    control.request_cancel()  # also before the orchestrator registers
+            else:
+                # ``request_cancel`` waits out a submission in flight, so its
+                # job id is collected too.
+                result = cancel_plain_run(
+                    run_id, cancel_job=rt.job_ops.cancel, control=control
+                )
+        return ok(
+            kind=result.kind,
+            run_id=result.run_id,
+            status=result.status,
+            cancelled_job_ids=list(result.cancelled_job_ids),
+            warnings=list(result.warnings),
+        )
+    except Exception as exc:
+        return error_from_exception(exc)

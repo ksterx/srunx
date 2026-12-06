@@ -339,6 +339,29 @@ class TestCancelSweepRun:
         # The live runner owns the running cell's final transition.
         assert _status(running) == "running"
 
+    def test_cell_that_stops_at_once_still_has_its_jobs_scancelled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.runtime.sweep import orchestrator as orch_mod
+
+        sweep_id, (running,) = _sweep(["running"])
+        _job("51", running)
+
+        class _Live:
+            def request_cancel(self) -> None:
+                # The cell's runner reacts before the service collects ids.
+                _transition(running, "running", "cancelled")
+
+        monkeypatch.setattr(
+            orch_mod,
+            "get_active_orchestrator",
+            lambda i: _Live() if i == sweep_id else None,
+        )
+        scheduler = _Scheduler()
+        result = cancel_sweep_run(sweep_id, cancel_job=scheduler)
+        assert scheduler.cancelled == ["51"]
+        assert result.cancelled_job_ids == ("51",)
+
     def test_without_orchestrator_drains_and_scancels_running_cells(self) -> None:
         sweep_id, (running, pending) = _sweep(["running", "pending"])
         _job("60", running)

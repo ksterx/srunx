@@ -307,6 +307,9 @@ def cancel_sweep_run(
         if status in TERMINAL_STATUSES:
             raise RunAlreadyTerminalError(f"Sweep is already {status}", status=status)
 
+        # Cells running now may already be ``cancelled`` once the signal
+        # below has reached them; their jobs are scancelled all the same.
+        running_before = _cell_ids(c, sweep_run_id, "running")
         orchestrator = get_active_orchestrator(sweep_run_id)
         if orchestrator is not None:
             orchestrator.request_cancel()
@@ -316,7 +319,8 @@ def cancel_sweep_run(
             drain_sweep_pending_cells(sweep_run_id)
 
         running = _cell_ids(c, sweep_run_id, "running")
-        cancelled, warnings = _cancel_jobs(_run_jobs(c, running), cancel_job)
+        signalled = sorted(set(running_before) | set(running))
+        cancelled, warnings = _cancel_jobs(_run_jobs(c, signalled), cancel_job)
         if orchestrator is None and is_run_lock_held("sweep", sweep_run_id) is False:
             for cell_id in running:
                 _finalize_cancelled(c, cell_id, "running", TERMINAL_STATUSES)

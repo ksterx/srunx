@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import anyio
 import pytest
 import yaml
 
-from srunx.mcp.tools.workflow_runs import get_workflow_run, list_workflow_runs
+from srunx.mcp.tools.workflow_runs import (
+    cancel_workflow_run,
+    get_workflow_run,
+    list_workflow_runs,
+)
 from srunx.mcp.tools.workflows import run_workflow as run_workflow_tool
-from srunx.runtime.workflow.control import RunKind
+from srunx.runtime.workflow.control import RunControl, RunKind, WorkflowCancelled
 from srunx.runtime.workflow.run_context import RunTarget, record_run_target
 from srunx.runtime.workflow.run_lock import try_acquire_run_lock
 
@@ -376,3 +382,388 @@ class TestListWorkflowRuns:
         assert result["success"] is False
         assert result["error_code"] == "usage_error"
         assert result["param"] == param
+
+
+# -- cancel (T7.10) -----------------------------------------------------------
+
+
+def _status(run_id: int, table: str = "workflow_runs") -> str:
+    conn = _conn()
+    try:
+        return str(
+            conn.execute(
+                f"SELECT status FROM {table} WHERE id = ?", (run_id,)
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+
+def _snapshot(table: str, run_id: int) -> dict[str, Any]:
+    conn = _conn()
+    try:
+        return dict(
+            conn.execute(f"SELECT * FROM {table} WHERE id = ?", (run_id,)).fetchone()
+        )
+    finally:
+        conn.close()
+
+
+def _cells_snapshot(sweep_id: int) -> list[dict[str, Any]]:
+    conn = _conn()
+    try:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM workflow_runs WHERE sweep_run_id = ? ORDER BY id",
+                (sweep_id,),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
+def _write_clusters() -> None:
+    import os
+
+    from srunx.common.config import clear_settings_cache
+
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+    path.write_text(
+        'default_cluster = "local"\n\n'
+        "[clusters.local]\n"
+        'transport = "local"\n\n'
+        "[clusters.pyxis]\n"
+        'transport = "ssh"\n'
+        'hostname = "pyxis.example.com"\n'
+        'username = "u"\n'
+    )
+    clear_settings_cache()
+
+
+@pytest.fixture
+def scheduler() -> Iterator[MagicMock]:
+    """The cancel tool's transport; ``job_ops.cancel`` records scancels."""
+    job_ops = MagicMock(name="job_ops")
+    opened: list[str | None] = []
+
+    @contextlib.contextmanager
+    def fake_transport(cluster: str | None, **_kw: Any) -> Iterator[Any]:
+        opened.append(cluster)
+        yield SimpleNamespace(job_ops=job_ops)
+
+    with patch(
+        "srunx.mcp.tools.workflow_runs.mcp_transport", side_effect=fake_transport
+    ):
+        job_ops.opened = opened
+        yield job_ops
+
+
+def _set_running(run_id: int) -> None:
+    from srunx.observability.storage.connection import transaction
+    from srunx.runtime.sweep.state_service import WorkflowRunStateService
+
+    conn = _conn()
+    try:
+        with transaction(conn, "IMMEDIATE"):
+            WorkflowRunStateService.update(
+                conn=conn,
+                workflow_run_id=run_id,
+                from_status="pending",
+                to_status="running",
+            )
+    finally:
+        conn.close()
+
+
+class _CancellableRunner:
+    """Patched ``WorkflowRunner.run``: runs until its control is cancelled."""
+
+    def __init__(self, job_id: str | None = None, *, runs: int = 1) -> None:
+        self.started = threading.Event()  # set once ``runs`` runners are going
+        self.job_id = job_id
+        self.runs = runs
+        self.controls: list[RunControl] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, **kwargs: Any) -> dict[str, Any]:
+        control: RunControl = kwargs["control"]
+        _set_running(kwargs["workflow_run_id"])
+        if self.job_id is not None:
+            with control.submission():
+                control.record_submitted(self.job_id)
+        with self._lock:
+            self.controls.append(control)
+            if len(self.controls) == self.runs:
+                self.started.set()
+        assert control.wait(10), "never cancelled"
+        raise WorkflowCancelled("cancelled")
+
+
+def _start_blocked(tmp_path: Path, runner: _CancellableRunner, **kw: Any) -> Any:
+    with patch("srunx.runtime.workflow.runner.WorkflowRunner.run", side_effect=runner):
+        started = run_workflow(
+            str(_write_workflow(tmp_path)), cluster="local", wait_seconds=0, **kw
+        )
+        assert started["success"] is True, started
+    return started
+
+
+def _background(kind: RunKind, run_id: int) -> Any:
+    from srunx.runtime.workflow.background import REGISTRY
+
+    run = REGISTRY.get(kind, run_id)
+    assert run is not None
+    return run
+
+
+class TestCancelWorkflowRunTool:
+    def test_cancels_an_in_process_plain_run(
+        self, tmp_path: Path, scheduler: MagicMock
+    ) -> None:
+        runner = _CancellableRunner(job_id="555")
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.run", side_effect=runner
+        ):
+            started = run_workflow(
+                str(_write_workflow(tmp_path)), cluster="local", wait_seconds=0
+            )
+            assert runner.started.wait(5)
+            result = cancel_workflow_run(started["run_id"], cluster="local")
+            run = _background("workflow", started["run_id"])
+            assert run.done.wait(10)
+
+        assert result["success"] is True, result
+        assert result["kind"] == "workflow"
+        assert result["run_id"] == started["run_id"]
+        assert result["status"] == "cancelled"
+        assert result["cancelled_job_ids"] == ["555"]
+        assert result["warnings"] == []
+        scheduler.cancel.assert_called_once_with("555")
+        assert scheduler.opened == ["local"]
+        assert runner.controls[0].cancel_event.is_set()
+
+    @pytest.mark.parametrize("kind", ["workflow", "sweep"])
+    def test_final_status_is_cancelled_after_worker_exit(
+        self, tmp_path: Path, scheduler: MagicMock, kind: RunKind
+    ) -> None:
+        # A sweep's two cells are both running before the cancel arrives.
+        runner = _CancellableRunner(runs=2 if kind == "sweep" else 1)
+        extra: dict[str, Any] = {}
+        if kind == "sweep":
+            extra["sweep"] = {"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2}
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.run", side_effect=runner
+        ):
+            started = run_workflow(
+                str(_write_workflow(tmp_path)),
+                cluster="local",
+                wait_seconds=0,
+                **extra,
+            )
+            run_id = started["sweep_run_id" if kind == "sweep" else "run_id"]
+            assert runner.started.wait(5)
+            result = cancel_workflow_run(run_id, kind=kind, cluster="local")
+            run = _background(kind, run_id)
+            assert run.done.wait(10)
+
+        assert result["success"] is True, result
+        assert run.exception is None
+        if kind == "workflow":
+            assert _status(run_id) == "cancelled"
+            assert get_workflow_run(run_id)["status"] == "cancelled"
+        else:
+            sweep = _snapshot("sweep_runs", run_id)
+            assert sweep["status"] == "cancelled"
+            assert sweep["cells_cancelled"] == 2
+            assert sweep["cells_failed"] == 0
+            assert {c["status"] for c in _cells_snapshot(run_id)} == {"cancelled"}
+        assert get_workflow_run(run_id, kind=kind)["orphaned"] is False
+
+    def test_cancels_an_orphaned_run(self, scheduler: MagicMock) -> None:
+        run_id = _run("running")
+        _job("701", run_id, name="train")
+        record_run_target(
+            run_id,
+            RunTarget(cluster="local", scheduler_key="local", project_root=None),
+        )
+        _lock_file("workflow", run_id, held=False)
+        assert get_workflow_run(run_id)["orphaned"] is True
+
+        result = cancel_workflow_run(run_id, cluster="local")
+
+        assert result["success"] is True, result
+        assert result["cancelled_job_ids"] == ["701"]
+        assert _status(run_id) == "cancelled"
+        assert get_workflow_run(run_id)["orphaned"] is False
+
+    def test_scancel_failure_becomes_a_warning(self, scheduler: MagicMock) -> None:
+        run_id = _run("running")
+        _job("801", run_id, name="train")
+        record_run_target(
+            run_id,
+            RunTarget(cluster="local", scheduler_key="local", project_root=None),
+        )
+        scheduler.cancel.side_effect = RuntimeError("scancel: invalid job id")
+        result = cancel_workflow_run(run_id, cluster="local")
+        assert result["success"] is True, result
+        assert result["warnings"] == ["train: scancel: invalid job id"]
+        assert _status(run_id) == "cancelled"
+
+    def test_already_terminal(self, scheduler: MagicMock) -> None:
+        run_id = _run("completed")
+        record_run_target(
+            run_id,
+            RunTarget(cluster="local", scheduler_key="local", project_root=None),
+        )
+        result = cancel_workflow_run(run_id, cluster="local")
+        assert result["success"] is False
+        assert result["error_code"] == "already_terminal"
+        assert result["status"] == "completed"
+        scheduler.cancel.assert_not_called()
+
+    def test_not_found(self, scheduler: MagicMock) -> None:
+        result = cancel_workflow_run(404, cluster="local")
+        assert result["error_code"] == "not_found"
+        sweep = cancel_workflow_run(404, kind="sweep", cluster="local")
+        assert sweep["error_code"] == "not_found"
+        assert scheduler.opened == []
+
+    def test_cluster_is_required(self, scheduler: MagicMock) -> None:
+        run_id = _run("running")
+        result = cancel_workflow_run(run_id, cluster=None)
+        assert result["success"] is False
+        assert _status(run_id) == "running"
+        assert scheduler.opened == []
+
+    def test_mount_locks_free_after_cancel(self, tmp_path: Path) -> None:
+        """An SSH run holding its mount lock releases it once cancelled."""
+        from srunx.sync.lock import acquire_sync_lock
+        from tests.mcp.tools.test_workflows import _write_project, _write_user_config
+
+        _write_user_config()
+        root = _write_project(tmp_path)
+        script = root / "step.sbatch"
+        script.write_text("#!/bin/bash\necho hi\n")
+        wf = tmp_path / "shell.yaml"
+        wf.write_text(
+            yaml.dump(
+                {"name": "shell_wf", "jobs": [{"name": "a", "path": str(script)}]}
+            )
+        )
+        submitted = threading.Event()
+
+        def blocking_executor_run(job: Any, **kwargs: Any) -> Any:
+            control: RunControl = kwargs["control"]
+            with control.submission():
+                job.job_id = "901"
+                control.record_submitted("901")
+            submitted.set()
+            assert control.wait(10)
+            raise WorkflowCancelled("cancelled")
+
+        executor = MagicMock(name="executor")
+        executor.run.side_effect = blocking_executor_run
+        scancelled: list[str] = []
+        with (
+            patch("srunx.slurm.clients.ssh.SlurmSSHClient.__init__", return_value=None),
+            patch(
+                "srunx.slurm.clients.ssh.SlurmSSHClient.connection_spec",
+                new=MagicMock(),
+            ),
+            patch(
+                "srunx.slurm.clients.ssh.SlurmSSHClient.disconnect", new=lambda s: None
+            ),
+            patch(
+                "srunx.slurm.clients.ssh.SlurmSSHClient.cancel",
+                new=lambda s, job_id: scancelled.append(job_id),
+            ),
+            patch("srunx.slurm.ssh_executor.SlurmSSHExecutorPool") as pool_cls,
+        ):
+            pool_cls.return_value.lease.side_effect = lambda: contextlib.nullcontext(
+                executor
+            )
+            started = run_workflow(
+                str(wf),
+                cluster="pyxis",
+                project=str(root),
+                sync=False,
+                wait_seconds=0,
+            )
+            assert started["success"] is True, started
+            assert submitted.wait(5)
+            result = cancel_workflow_run(started["run_id"], cluster="pyxis")
+            run = _background("workflow", started["run_id"])
+            assert run.done.wait(10)
+
+        assert result["success"] is True, result
+        assert scancelled == ["901"]
+        executor.cancel.assert_called_with("901")  # the worker's own sweep-up
+        assert _status(started["run_id"]) == "cancelled"
+        with acquire_sync_lock("pyxis", "cookbook2", timeout=0.5):
+            pass
+
+
+class TestCancelTargetMismatch:
+    """A cancel aimed at the wrong cluster changes nothing at all."""
+
+    @pytest.fixture(autouse=True)
+    def _clusters(self) -> None:
+        _write_clusters()
+
+    def test_in_process_run_without_jobs(
+        self, tmp_path: Path, scheduler: MagicMock
+    ) -> None:
+        runner = _CancellableRunner()
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.run", side_effect=runner
+        ):
+            started = run_workflow(
+                str(_write_workflow(tmp_path)), cluster="local", wait_seconds=0
+            )
+            assert runner.started.wait(5)
+            run_id = started["run_id"]
+            before = _snapshot("workflow_runs", run_id)
+            try:
+                result = cancel_workflow_run(run_id, cluster="pyxis")
+                assert result["success"] is False
+                assert result["error_code"] == "target_mismatch"
+                assert result["expected"] == "pyxis"
+                assert result["recorded"] == "local"
+                assert not runner.controls[0].cancel_event.is_set()
+                assert _snapshot("workflow_runs", run_id) == before
+                assert scheduler.opened == []
+                scheduler.cancel.assert_not_called()
+            finally:
+                runner.controls[0].request_cancel()
+            assert _background("workflow", run_id).done.wait(10)
+
+    def test_run_with_jobs_on_another_cluster(self, scheduler: MagicMock) -> None:
+        run_id = _run("running")
+        _job("111", run_id, name="train")  # scheduler key ssh:pyxis, no record
+        before = _snapshot("workflow_runs", run_id)
+        result = cancel_workflow_run(run_id, cluster="local")
+        assert result["error_code"] == "target_mismatch"
+        assert result["expected"] == "local"
+        assert result["recorded"] == "ssh:pyxis"
+        assert _snapshot("workflow_runs", run_id) == before
+        assert scheduler.opened == []
+
+    def test_run_without_record_or_jobs_is_refused(self, scheduler: MagicMock) -> None:
+        run_id = _run("running")
+        result = cancel_workflow_run(run_id, cluster="local")
+        assert result["error_code"] == "target_mismatch"
+        assert "recorded" not in result
+        assert _status(run_id) == "running"
+        assert scheduler.opened == []
+
+    def test_sweep(self, scheduler: MagicMock) -> None:
+        sweep_id, cells = _sweep(["running", "pending"])
+        _job("121", cells[0], name="train")
+        _record_sweep_target(sweep_id, cluster="pyxis")
+        before = (_snapshot("sweep_runs", sweep_id), _cells_snapshot(sweep_id))
+        result = cancel_workflow_run(sweep_id, kind="sweep", cluster="local")
+        assert result["error_code"] == "target_mismatch"
+        assert result["recorded"] == "pyxis"
+        assert (_snapshot("sweep_runs", sweep_id), _cells_snapshot(sweep_id)) == before
+        assert scheduler.opened == []

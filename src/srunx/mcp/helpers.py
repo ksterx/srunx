@@ -70,6 +70,11 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         WorkflowValidationError,
     )
     from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
+    from srunx.runtime.workflow.cancel import (
+        RunAlreadyTerminalError,
+        RunNotFoundError,
+        RunTargetMismatchError,
+    )
     from srunx.runtime.workflow.mounts import WorkflowMountError
     from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
     from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
@@ -111,8 +116,17 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return err(message, code="log_not_found", tried=list(exc.tried))
     if isinstance(exc, LogUnreadableError):
         return err(message, code="log_unreadable", path=exc.path)
-    if isinstance(exc, JobNotFoundError):
+    if isinstance(exc, (JobNotFoundError, RunNotFoundError)):
         return err(message, code="not_found")
+    if isinstance(exc, RunAlreadyTerminalError):
+        return err(message, code="already_terminal", status=exc.status)
+    if isinstance(exc, RunTargetMismatchError):
+        return err(
+            message,
+            code="target_mismatch",
+            expected=exc.expected,
+            recorded=exc.recorded,
+        )
     if isinstance(exc, ValueError):  # includes TransportSelectionError
         return err(message, code="usage_error", param=hint)
     return err(message, code="internal_error")
