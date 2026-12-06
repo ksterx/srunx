@@ -10,7 +10,16 @@ purely for side-effect, then exposes :func:`main` for the
 from __future__ import annotations
 
 from srunx.mcp.app import mcp
-from srunx.mcp.tools import config, history, jobs, resources, snapshots, sync, workflows
+from srunx.mcp.tools import (
+    config,
+    history,
+    jobs,
+    resources,
+    snapshots,
+    sync,
+    templates,
+    workflows,
+)
 
 # Tool registration runs at import time via @mcp.tool() decorators in each
 # module; binding the modules to a tuple keeps the imports "used" without
@@ -22,6 +31,7 @@ _REGISTERED_TOOL_MODULES = (
     resources,
     snapshots,
     sync,
+    templates,
     workflows,
 )
 
