@@ -32,6 +32,11 @@ from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
 from srunx.slurm.logs import LogNotFoundError, read_log, resolve_log_paths
 from srunx.slurm.protocols import JobSnapshot
+from srunx.slurm.queue_filters import (
+    compile_patterns,
+    filter_by_job_ids,
+    filter_queue_jobs,
+)
 from srunx.sync import approval
 from srunx.sync.errors import SyncNotApprovedError
 from srunx.transport import slurm_runner_for
@@ -385,21 +390,44 @@ def _attach_notification(
 
 
 @blocking_tool()
-def list_jobs(cluster: str | None = None) -> dict[str, Any]:
-    """List SLURM jobs in the queue (all users, like ``squeue``).
+def list_jobs(
+    cluster: str | None = None,
+    user: str | None = None,
+    me: bool = False,
+    job_ids: list[str] | None = None,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> dict[str, Any]:
+    """List SLURM jobs in the queue (all users by default, like ``squeue``).
+
+    Filters are the same as ``srunx squeue``.
 
     Args:
         cluster: Cluster name (required; see ``list_clusters``).
+        user: Only this user's jobs.
+        me: Only your own jobs (cannot be combined with ``user``).
+        job_ids: Only these job ids (strings; ``"123_4"`` allowed).
+        include: Keep jobs whose name, partition or nodelist matches any of
+            these regexes.
+        exclude: Drop jobs whose name, partition or nodelist matches any of
+            these regexes.
     """
     try:
+        if me and user:
+            raise ValueError("'me' cannot be combined with 'user'")
+        wanted = [validate_job_id(j) for j in job_ids] if job_ids else None
+        include_patterns = compile_patterns(include)
+        exclude_patterns = compile_patterns(exclude)
         with mcp_transport(cluster) as rt:
-            queued = rt.job_ops.queue()
+            queued = rt.job_ops.queue(user=user, me=me)
+            queued = filter_by_job_ids(queued, wanted)
+            queued = filter_queue_jobs(queued, include_patterns, exclude_patterns)
             return ok(
                 jobs=[job_to_dict(j) for j in queued],
                 count=len(queued),
             )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 def _format_duration(seconds: int | None) -> str | None:

@@ -1403,3 +1403,72 @@ class TestGetJobStatusFields:
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
             result = get_job_status(job_id="77", cluster="prod")
         assert result["error_code"] == "not_found"
+
+
+class TestListJobsFilters:
+    """list_jobs filters shared with ``srunx squeue`` (REQ-G2)."""
+
+    @staticmethod
+    def _job(job_id, name, partition="gpu"):
+        j = MagicMock()
+        j.name = name
+        j.job_id = job_id
+        j._status.value = "RUNNING"
+        j.partition = partition
+        j.nodelist = None
+        j.requested_nodelist = None
+        for attr in ("user", "elapsed_time", "nodes", "cpus", "gpus"):
+            setattr(j, attr, None)
+        del j.script_path
+        del j.command
+        return j
+
+    def _run(self, rt, **kw):
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            return list_jobs(cluster="c", **kw)
+
+    def test_user_and_me_forwarded(self):
+        rt = _make_rt("ssh")
+        rt.job_ops.queue.return_value = []
+        self._run(rt, user="alice")
+        rt.job_ops.queue.assert_called_with(user="alice", me=False)
+        self._run(rt, me=True)
+        rt.job_ops.queue.assert_called_with(user=None, me=True)
+
+    def test_user_with_me_is_usage_error(self):
+        rt = _make_rt("ssh")
+        result = self._run(rt, user="alice", me=True)
+        assert result["error_code"] == "usage_error"
+        rt.job_ops.queue.assert_not_called()
+
+    def test_job_ids_filter_keeps_array_ids(self):
+        rt = _make_rt("ssh")
+        rt.job_ops.queue.return_value = [
+            self._job("1", "a"),
+            self._job("123_4", "b"),
+        ]
+        result = self._run(rt, job_ids=["123_4"])
+        assert [j["job_id"] for j in result["jobs"]] == ["123_4"]
+        assert result["count"] == 1
+
+    def test_bad_job_id_is_usage_error(self):
+        rt = _make_rt("ssh")
+        result = self._run(rt, job_ids=["12a"])
+        assert result["error_code"] == "usage_error"
+
+    def test_include_exclude(self):
+        rt = _make_rt("ssh")
+        rt.job_ops.queue.return_value = [
+            self._job("1", "train"),
+            self._job("2", "eval"),
+            self._job("3", "train-debug"),
+        ]
+        result = self._run(rt, include=["train"], exclude=["debug"])
+        assert [j["job_id"] for j in result["jobs"]] == ["1"]
+
+    def test_invalid_regex_is_usage_error(self):
+        rt = _make_rt("ssh")
+        rt.job_ops.queue.return_value = []
+        result = self._run(rt, include=["("])
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"

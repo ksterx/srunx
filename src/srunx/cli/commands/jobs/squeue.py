@@ -1,6 +1,5 @@
 """``srunx squeue`` — list active jobs on the cluster."""
 
-import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -17,6 +16,11 @@ from srunx.cli._helpers.state_colors import colorize_state
 from srunx.cli._helpers.transport import resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.exceptions import TransportError
+from srunx.slurm.queue_filters import (
+    compile_patterns,
+    filter_by_job_ids,
+    filter_queue_jobs,
+)
 
 
 def squeue(
@@ -130,10 +134,10 @@ def squeue(
         raise typer.Exit(code=2)
 
     try:
-        include_patterns = [re.compile(pattern) for pattern in include or []]
-        exclude_patterns = [re.compile(pattern) for pattern in exclude or []]
-    except re.error as exc:
-        typer.secho(f"Invalid regular expression: {exc}", err=True, fg=typer.colors.RED)
+        include_patterns = compile_patterns(include)
+        exclude_patterns = compile_patterns(exclude)
+    except ValueError as exc:
+        typer.secho(str(exc), err=True, fg=typer.colors.RED)
         raise typer.Exit(code=2) from None
 
     if iterate is not None:
@@ -172,11 +176,8 @@ def squeue(
                     jobs = (
                         rt.job_ops.queue(me=True) if me else rt.job_ops.queue(user=user)
                     )
-                if job_filter:
-                    wanted = set(job_filter)
-                    jobs = [j for j in jobs if j.job_id in wanted]
-                jobs = _filter_squeue_jobs(jobs, include_patterns, exclude_patterns)
-                return jobs
+                jobs = filter_by_job_ids(jobs, job_filter)
+                return filter_queue_jobs(jobs, include_patterns, exclude_patterns)
 
             if iterate is not None:
                 _run_squeue_live(fetch, visibility=visibility, interval=iterate)
@@ -287,35 +288,6 @@ def _squeue_json(jobs: list[Any]) -> list[dict[str, Any]]:
             "time_limit": getattr(job, "time_limit", None),
         }
         for job in jobs
-    ]
-
-
-def _filter_squeue_jobs(
-    jobs: list[Any],
-    include_patterns: list[re.Pattern[str]],
-    exclude_patterns: list[re.Pattern[str]],
-) -> list[Any]:
-    """Apply repeatable regex filters across the queue's useful location fields."""
-
-    def matches(job: Any, patterns: list[re.Pattern[str]]) -> bool:
-        values = (
-            getattr(job, "name", None),
-            getattr(job, "partition", None),
-            getattr(job, "nodelist", None),
-            getattr(job, "requested_nodelist", None),
-        )
-        return any(
-            pattern.search(str(value))
-            for pattern in patterns
-            for value in values
-            if value
-        )
-
-    return [
-        job
-        for job in jobs
-        if (not include_patterns or matches(job, include_patterns))
-        and not matches(job, exclude_patterns)
     ]
 
 
