@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from typing import Any, cast
 
-from srunx.mcp.app import blocking_tool
+from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     err,
     error_from_exception,
@@ -13,12 +13,15 @@ from srunx.mcp.helpers import (
     unavailable,
     validate_partition,
 )
-from srunx.mcp.transport import mcp_transport
+from srunx.mcp.transport import mcp_transport, open_mcp_transport
+from srunx.observability.monitoring.resource_source import resource_source_for
+from srunx.observability.monitoring.types import ResourceSnapshot
 from srunx.slurm.partitions import (
     PartitionRow,
     fetch_sinfo_rows_local,
     fetch_sinfo_rows_ssh,
 )
+from srunx.slurm.waits import MAX_WAIT_SECONDS, poll_until
 
 
 @blocking_tool()
@@ -102,5 +105,81 @@ def sinfo(cluster: str | None = None, partition: str | None = None) -> dict[str,
                 detail = str(getattr(exc, "stderr", "") or exc).strip()
                 return unavailable("sinfo is unavailable on this cluster", detail)
         return ok(partitions=[r.to_dict() for r in rows], count=len(rows))
+    except Exception as e:
+        return error_from_exception(e)
+
+
+@mcp.tool()
+async def wait_for_gpus(
+    cluster: str | None = None,
+    min_gpus: int = 1,
+    partition: str | None = None,
+    timeout_seconds: float = 60,
+    interval_seconds: float = 30,
+) -> dict[str, Any]:
+    """Wait (bounded) until at least ``min_gpus`` GPUs are free.
+
+    Works for local and SSH clusters. Returns as soon as enough GPUs are
+    free; at ``timeout_seconds`` it returns the last observed count with
+    ``timed_out: true`` (call again to keep waiting). The server keeps
+    answering other tool calls while this waits.
+
+    Args:
+        cluster: Cluster name (required; see ``list_clusters``).
+        min_gpus: GPUs needed (at least 1).
+        partition: Restrict to one partition (default: cluster-wide).
+        timeout_seconds: How long to wait, 0 to 1800 (default 60).
+        interval_seconds: Seconds between polls, at least 1 (default 30).
+    """
+    import anyio
+    import anyio.to_thread
+
+    try:
+        if partition:
+            validate_partition(partition)
+        if min_gpus < 1:
+            raise ValueError("min_gpus must be at least 1")
+        if not 0 <= timeout_seconds <= MAX_WAIT_SECONDS:
+            raise ValueError(
+                f"timeout_seconds must be between 0 and {MAX_WAIT_SECONDS}"
+            )
+        if interval_seconds < 1:
+            raise ValueError("interval_seconds must be at least 1")
+
+        rt, close = await anyio.to_thread.run_sync(open_mcp_transport, cluster)
+        try:
+            source = resource_source_for(rt)
+
+            def query() -> ResourceSnapshot:
+                if source is not None:
+                    return source.get_snapshot(partition)
+                from srunx.observability.monitoring.resource_monitor import (
+                    ResourceMonitor,
+                )
+
+                return ResourceMonitor(
+                    min_gpus=0, partition=partition
+                ).get_partition_resources()
+
+            outcome = await poll_until(
+                query,
+                lambda snap: snap.gpus_available >= min_gpus,
+                timeout=timeout_seconds,
+                interval=interval_seconds,
+                what=f"GPUs on {cluster}",
+            )
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(close)
+        return ok(
+            available=outcome.satisfied,
+            gpus_available=(
+                outcome.value.gpus_available if outcome.value is not None else None
+            ),
+            min_gpus=min_gpus,
+            partition=partition,
+            timed_out=outcome.timed_out,
+            elapsed_seconds=round(outcome.elapsed_seconds, 1),
+        )
     except Exception as e:
         return error_from_exception(e)

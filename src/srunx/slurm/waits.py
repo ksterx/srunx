@@ -33,22 +33,33 @@ class WaitOutcome:
     elapsed_seconds: float
 
 
-async def wait_for_terminal(
-    query: Callable[[], JobSnapshot | None],
-    job_id: str,
+@dataclass(frozen=True)
+class PollOutcome[T]:
+    """Result of :func:`poll_until`: the last observed value and why it stopped."""
+
+    value: T | None
+    satisfied: bool
+    timed_out: bool
+    elapsed_seconds: float
+
+
+async def poll_until[T](
+    query: Callable[[], T | None],
+    done: Callable[[T], bool],
     *,
     timeout: float,
     interval: float,
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
     clock: Callable[[], float] = time.monotonic,
-) -> WaitOutcome:
-    """Poll *query* until the job is terminal or *timeout* seconds have passed.
+    what: str = "value",
+) -> PollOutcome[T]:
+    """Poll *query* (in a worker thread) until ``done(value)`` or *timeout*.
 
-    ``query`` runs in a worker thread. ``UNKNOWN`` and a missing job are
-    non-terminal. The first query's error propagates (a bad cluster or
-    transport should fail at once); an error in a later poll is logged and the
-    wait continues, so one SSH hiccup does not end a long wait. On timeout the
-    last observed status is returned with ``timed_out=True``.
+    A ``None`` result means "nothing observed yet" and never satisfies *done*.
+    The first query's error propagates (a bad cluster or transport should
+    fail at once); an error in a later poll is logged and the wait continues,
+    so one SSH hiccup does not end a long wait. On timeout the last observed
+    value is returned with ``timed_out=True``.
 
     Raises:
         ValueError: *timeout* is negative or above :data:`MAX_WAIT_SECONDS`,
@@ -60,24 +71,56 @@ async def wait_for_terminal(
         raise ValueError("interval must be positive")
 
     start = clock()
-    status: str | None = None
+    last: T | None = None
     first = True
     while True:
         try:
-            snap = await anyio.to_thread.run_sync(query)
+            observed = await anyio.to_thread.run_sync(query)
         except Exception as exc:  # noqa: BLE001 - tolerated after the first poll
             if first:
                 raise
-            logger.warning("wait poll for job {} failed: {}", job_id, exc)
+            logger.warning("wait poll for {} failed: {}", what, exc)
         else:
-            if snap is not None:
-                status = snap.status
+            if observed is not None:
+                last = observed
         first = False
 
         elapsed = clock() - start
-        if status in SLURM_TERMINAL_JOB_STATES:
-            return WaitOutcome(job_id, status, True, False, elapsed)
+        if last is not None and done(last):
+            return PollOutcome(last, True, False, elapsed)
         remaining = timeout - elapsed
         if remaining <= 0:
-            return WaitOutcome(job_id, status, False, True, elapsed)
+            return PollOutcome(last, False, True, elapsed)
         await sleep(min(interval, remaining))
+
+
+async def wait_for_terminal(
+    query: Callable[[], JobSnapshot | None],
+    job_id: str,
+    *,
+    timeout: float,
+    interval: float,
+    sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> WaitOutcome:
+    """Poll until the job is terminal or *timeout* seconds have passed.
+
+    ``UNKNOWN`` and a missing job are non-terminal; see :func:`poll_until`
+    for error handling and the timeout cap.
+    """
+    outcome = await poll_until(
+        query,
+        lambda snap: snap.status in SLURM_TERMINAL_JOB_STATES,
+        timeout=timeout,
+        interval=interval,
+        sleep=sleep,
+        clock=clock,
+        what=f"job {job_id}",
+    )
+    return WaitOutcome(
+        job_id,
+        outcome.value.status if outcome.value is not None else None,
+        outcome.satisfied,
+        outcome.timed_out,
+        outcome.elapsed_seconds,
+    )

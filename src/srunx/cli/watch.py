@@ -16,6 +16,10 @@ from srunx.cli._helpers.transport import (
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.observability.monitoring.job_monitor import JobMonitor
 from srunx.observability.monitoring.resource_monitor import ResourceMonitor
+from srunx.observability.monitoring.resource_source import (
+    ResourceSource,
+    resource_source_for,
+)
 from srunx.observability.monitoring.scheduler import ScheduledReporter
 from srunx.observability.monitoring.types import MonitorConfig, ReportConfig, WatchMode
 from srunx.observability.notifications.legacy_slack import SlackCallback
@@ -271,13 +275,6 @@ def watch_resources(
 
         # Continuous watching with notifications
         srunx watch resources --min-gpus 2 --continuous --notify $WEBHOOK
-
-    Note:
-        --cluster / --quiet are accepted for CLI-wide parity
-        but ResourceMonitor currently queries local ``sinfo`` / ``squeue``
-        only; SSH-backed resource polling is a follow-up phase. Passing
-        an SSH ``--cluster`` will emit the banner but not reroute the
-        underlying queries.
     """
     console = Console()
 
@@ -286,29 +283,12 @@ def watch_resources(
         console.print("Usage: srunx watch resources --min-gpus N")
         sys.exit(1)
 
-    # SF7: ResourceMonitor is local-only, so skip the full
-    # resolve_transport() path (which would build an SSH handle + open
-    # a pool) and call the pure helpers instead. ``peek_scheduler_key``
-    # still raises on a bad --cluster, and
-    # ``emit_transport_banner`` reproduces the same stderr line
-    # ``resolve_transport`` would emit so diffing scripts see no change.
+    # Local clusters keep the cheap path (no transport handle): ``peek_scheduler_key``
+    # still raises on a bad --cluster and ``emit_transport_banner`` prints the
+    # same stderr line ``resolve_transport`` would. SSH clusters open the
+    # transport for the whole watch and query through its adapter.
     scheduler_key = peek_scheduler_key(cluster=cluster)
-    source = resolve_transport_source(cluster=cluster)
     transport = "local" if scheduler_key == "local" else "ssh"
-    emit_transport_banner(
-        label=scheduler_key.removeprefix("ssh:")
-        if transport == "ssh"
-        else (cluster or "local"),
-        source=source,
-        quiet=quiet,
-        transport=transport,
-    )
-
-    if transport == "ssh":
-        console.print(
-            "[yellow]⚠️  ResourceMonitor ignores SSH clusters in this release; "
-            "resource queries still run against the local cluster.[/yellow]"
-        )
 
     # Setup callbacks
     callbacks: list[Callback] = []
@@ -327,37 +307,50 @@ def watch_resources(
         notify_on_change=continuous or bool(notify),
     )
 
-    # Create and run resource monitor
-    resource_monitor = ResourceMonitor(
-        min_gpus=min_gpus,
-        partition=partition,
-        config=config,
-        callbacks=callbacks,
-    )
+    def run(source: ResourceSource | None) -> None:
+        resource_monitor = ResourceMonitor(
+            min_gpus=min_gpus,
+            partition=partition,
+            config=config,
+            callbacks=callbacks,
+            source=source,
+        )
+        try:
+            if continuous:
+                console.print(
+                    f"🔄 Continuously watching GPU resources "
+                    f"(min={min_gpus}, interval={interval}s)"
+                )
+                resource_monitor.watch_continuous()
+            else:
+                console.print(
+                    f"🎮 Waiting for {min_gpus} GPUs to become available "
+                    f"(partition={partition or 'all'})"
+                )
+                resource_monitor.watch_until()
+                console.print(f"✅ {min_gpus} GPUs now available!")
+        except TimeoutError as e:
+            console.print(f"[red]⏱️  {e}[/red]")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Watching stopped by user[/yellow]")
+            sys.exit(0)
+        except Exception as e:
+            console.print(f"[red]Error: {e}[/red]")
+            sys.exit(1)
 
-    try:
-        if continuous:
-            console.print(
-                f"🔄 Continuously watching GPU resources "
-                f"(min={min_gpus}, interval={interval}s)"
-            )
-            resource_monitor.watch_continuous()
-        else:
-            console.print(
-                f"🎮 Waiting for {min_gpus} GPUs to become available "
-                f"(partition={partition or 'all'})"
-            )
-            resource_monitor.watch_until()
-            console.print(f"✅ {min_gpus} GPUs now available!")
-    except TimeoutError as e:
-        console.print(f"[red]⏱️  {e}[/red]")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Watching stopped by user[/yellow]")
-        sys.exit(0)
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-        sys.exit(1)
+    if transport == "ssh":
+        with resolve_transport(cluster=cluster, quiet=quiet) as rt:
+            run(resource_source_for(rt))
+        return
+
+    emit_transport_banner(
+        label=cluster or "local",
+        source=resolve_transport_source(cluster=cluster),
+        quiet=quiet,
+        transport="local",
+    )
+    run(None)
 
 
 @watch_app.command("cluster")

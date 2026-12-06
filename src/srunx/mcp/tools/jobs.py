@@ -525,7 +525,6 @@ async def wait_for_job(
         # then stays open for the whole wait (no ContextVar scope involved).
         rt, close = await anyio.to_thread.run_sync(open_mcp_transport, cluster)
         try:
-
             job_ops: Any = rt.job_ops  # queue_by_ids is on Client, not the Protocol
 
             def query() -> JobSnapshot | None:

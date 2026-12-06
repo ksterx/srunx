@@ -209,3 +209,28 @@ class TestSSHAdapterResourceSource:
         assert snap2.total_gpus == 16
         first.get_cluster_snapshot.assert_called_once()
         second.get_cluster_snapshot.assert_called_once()
+
+
+class TestResourceSourceFor:
+    """resource_source_for(rt) picks the backend for the resolved transport."""
+
+    def test_ssh_uses_the_adapter_source(self) -> None:
+        from srunx.observability.monitoring.resource_source import resource_source_for
+
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        rt.job_ops.get_cluster_snapshot.return_value = _snapshot_dict(
+            total_gpus=8, gpus_available=3
+        )
+        source = resource_source_for(rt)
+        assert isinstance(source, SSHAdapterResourceSource)
+        snap = source.get_snapshot(None)
+        assert snap.gpus_available == 3
+        rt.job_ops.get_cluster_snapshot.assert_called_once()
+
+    def test_local_keeps_the_subprocess_default(self) -> None:
+        from srunx.observability.monitoring.resource_source import resource_source_for
+
+        rt = MagicMock()
+        rt.transport_type = "local"
+        assert resource_source_for(rt) is None

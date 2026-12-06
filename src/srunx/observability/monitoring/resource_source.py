@@ -25,12 +25,13 @@ starts producing rows against the remote cluster.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from srunx.observability.monitoring.types import ResourceSnapshot
 
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
+    from srunx.transport.registry import ResolvedTransport
 
 
 @runtime_checkable
@@ -119,3 +120,18 @@ def _dict_to_snapshot(row: dict[str, Any], partition: str | None) -> ResourceSna
         nodes_idle=int(row.get("nodes_idle", 0) or 0),
         nodes_down=int(row.get("nodes_down", 0) or 0),
     )
+
+
+def resource_source_for(rt: ResolvedTransport) -> ResourceSource | None:
+    """The :class:`ResourceSource` for a resolved transport.
+
+    SSH clusters use the adapter-backed source (the adapter stays owned by
+    *rt*, so keep *rt* open while the source is in use). Local clusters return
+    ``None``: :class:`ResourceMonitor` then runs the local ``sinfo`` /
+    ``squeue`` subprocess path. Shared by ``srunx watch resources`` and the
+    MCP ``wait_for_gpus`` tool so both reach the same cluster.
+    """
+    if rt.transport_type != "ssh":
+        return None
+    adapter = cast("SlurmSSHClient", rt.job_ops)
+    return SSHAdapterResourceSource(lambda: adapter)

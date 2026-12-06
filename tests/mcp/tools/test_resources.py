@@ -10,6 +10,8 @@ adapter payload.
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from srunx.mcp.tools.resources import get_resources
 
 
@@ -157,3 +159,139 @@ class TestSinfo:
 
         assert sinfo(cluster="prod", partition="a; b")["error_code"] == "usage_error"
         assert sinfo(cluster=None)["error_code"] == "usage_error"
+
+
+class TestWaitForGpus:
+    """wait_for_gpus: async, bounded, works over SSH (REQ-G5)."""
+
+    @staticmethod
+    def _ssh_rt(available_seq):
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        it = iter(available_seq)
+        last = {"v": available_seq[-1]}
+
+        def snapshot():
+            try:
+                last["v"] = next(it)
+            except StopIteration:
+                pass
+            return {
+                "partition": None,
+                "total_gpus": 8,
+                "gpus_in_use": 8 - last["v"],
+                "gpus_available": last["v"],
+                "jobs_running": 0,
+                "nodes_total": 1,
+                "nodes_idle": 0,
+                "nodes_down": 0,
+            }
+
+        rt.job_ops.get_cluster_snapshot.side_effect = snapshot
+        return rt
+
+    @staticmethod
+    def _call(rt, closed=None, **kw):
+        import anyio
+
+        from srunx.mcp.tools.resources import wait_for_gpus
+
+        def open_(cluster):
+            return rt, (lambda: closed.append(cluster) if closed is not None else None)
+
+        async def main():
+            return await wait_for_gpus(**kw)
+
+        with patch("srunx.mcp.tools.resources.open_mcp_transport", open_):
+            return anyio.run(main)
+
+    def test_available_now_over_ssh(self):
+        closed: list = []
+        rt = self._ssh_rt([4])
+        result = self._call(rt, closed, cluster="prod", min_gpus=2, timeout_seconds=5)
+        assert result["success"] is True
+        assert result["available"] is True and result["timed_out"] is False
+        assert result["gpus_available"] == 4
+        assert closed == ["prod"]
+
+    def test_timeout_returns_last_observed(self):
+        rt = self._ssh_rt([1])
+        result = self._call(rt, cluster="prod", min_gpus=4, timeout_seconds=0)
+        assert result["success"] is True
+        assert result["available"] is False and result["timed_out"] is True
+        assert result["gpus_available"] == 1
+
+    def test_polls_until_enough(self):
+        rt = self._ssh_rt([0, 3])
+        result = self._call(
+            rt,
+            cluster="prod",
+            min_gpus=2,
+            timeout_seconds=30,
+            interval_seconds=1,
+        )
+        assert result["available"] is True
+        assert rt.job_ops.get_cluster_snapshot.call_count == 2
+
+    def test_partition_goes_to_get_resources(self):
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        rt.job_ops.get_resources.return_value = [
+            {
+                "partition": "gpu",
+                "total_gpus": 4,
+                "gpus_in_use": 0,
+                "gpus_available": 4,
+                "jobs_running": 0,
+                "nodes_total": 1,
+                "nodes_idle": 1,
+                "nodes_down": 0,
+            }
+        ]
+        result = self._call(
+            rt, cluster="prod", min_gpus=1, partition="gpu", timeout_seconds=1
+        )
+        assert result["available"] is True
+        rt.job_ops.get_resources.assert_called_with("gpu")
+
+    def test_local_uses_resource_monitor(self):
+        rt = MagicMock()
+        rt.transport_type = "local"
+        snap = MagicMock()
+        snap.gpus_available = 5
+        with patch(
+            "srunx.observability.monitoring.resource_monitor.ResourceMonitor"
+        ) as monitor_cls:
+            monitor_cls.return_value.get_partition_resources.return_value = snap
+            result = self._call(rt, cluster="local", min_gpus=2, timeout_seconds=1)
+        assert result["available"] is True and result["gpus_available"] == 5
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"timeout_seconds": 1801},
+            {"timeout_seconds": -1},
+            {"interval_seconds": 0.5},
+            {"min_gpus": 0},
+            {"partition": "a; b"},
+        ],
+    )
+    def test_bad_arguments_are_usage_errors(self, kw):
+        rt = self._ssh_rt([1])
+        args = {"cluster": "prod", "min_gpus": 1, "timeout_seconds": 1}
+        args.update(kw)
+        result = self._call(rt, **args)
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+        rt.job_ops.get_cluster_snapshot.assert_not_called()
+
+    def test_missing_cluster_is_usage_error(self):
+        import anyio
+
+        from srunx.mcp.tools.resources import wait_for_gpus
+
+        async def main():
+            return await wait_for_gpus(cluster=None, min_gpus=1, timeout_seconds=1)
+
+        result = anyio.run(main)
+        assert result["error_code"] == "usage_error"
