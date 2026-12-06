@@ -345,6 +345,9 @@ class TestRunWorkflowSweep:
     ) -> None:
         """A sweep with dry_run=True previews cells; it must not run them."""
         yaml_path = _write_workflow(tmp_path)
+        data = yaml.safe_load(yaml_path.read_text())
+        data["args"]["dataset"] = "cifar10"  # untouched by matrix and override
+        yaml_path.write_text(yaml.dump(data))
 
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
             result = run_workflow(
@@ -359,7 +362,10 @@ class TestRunWorkflowSweep:
         assert result["dry_run"] is True
         assert result["cell_count"] == 2
         # YAML args are the base, the ``args`` override wins, the matrix wins last.
-        assert result["cells"] == [{"lr": 0.1, "seed": 7}, {"lr": 0.01, "seed": 7}]
+        assert result["cells"] == [
+            {"lr": 0.1, "seed": 7, "dataset": "cifar10"},
+            {"lr": 0.01, "seed": 7, "dataset": "cifar10"},
+        ]
         orch_cls.return_value.run.assert_not_called()
 
     def test_python_prefix_rejected_in_sweep_matrix(
