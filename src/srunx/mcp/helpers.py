@@ -45,6 +45,15 @@ def err(message: str, *, code: str | None = None, **details: Any) -> dict[str, A
     return result
 
 
+def unavailable(message: str, detail: str) -> dict[str, Any]:
+    """The scheduler / accounting command could not give an answer.
+
+    Never an empty success: callers must tell "nothing matched" from "could
+    not ask".
+    """
+    return err(message, code="unavailable", detail=detail)
+
+
 def error_from_exception(exc: BaseException) -> dict[str, Any]:
     """Map an exception to a structured ``err`` payload.
 

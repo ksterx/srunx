@@ -1335,3 +1335,71 @@ class TestSubmitDefaultsFromConfig:
         assert job.resources.nodes == 3
         assert job.resources.partition == "gpu"
         assert job.resources.gpus_per_node == 2
+
+
+class TestGetJobStatusFields:
+    """get_job_status carries exit code, reason and times (REQ-E1, AC-E1)."""
+
+    @staticmethod
+    def _job(name="train"):
+        job = MagicMock()
+        job.name = name
+        job.job_id = "77"
+        job._status.value = "FAILED"
+        del job.script_path
+        del job.command
+        for attr in ("partition", "user", "nodes", "cpus", "gpus"):
+            setattr(job, attr, None)
+        job.partition = "gpu"
+        job.user = "alice"
+        job.nodelist = "n1"
+        job.elapsed_time = None
+        return job
+
+    def test_fields_from_snapshot(self):
+        from datetime import datetime
+
+        from srunx.slurm.protocols import JobSnapshot
+
+        rt = _make_rt("ssh")
+        rt.job_ops.status.return_value = self._job()
+        rt.job_ops.queue_by_ids.return_value = {
+            "77": JobSnapshot(
+                status="FAILED",
+                name="train",
+                exit_code="3:0",
+                reason="NonZeroExitCode",
+                started_at=datetime(2026, 1, 2, 3, 0, 0),
+                completed_at=datetime(2026, 1, 2, 4, 0, 0),
+                duration_secs=3600,
+            )
+        }
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = get_job_status(job_id="77", cluster="prod")
+        assert result["success"] is True
+        assert result["name"] == "train"
+        assert result["exit_code"] == "3:0"
+        assert result["reason"] == "NonZeroExitCode"
+        assert result["started_at"] == "2026-01-02T03:00:00"
+        assert result["completed_at"] == "2026-01-02T04:00:00"
+        assert result["elapsed"] == "01:00:00"
+        assert result["partition"] == "gpu"
+
+    def test_unknown_fields_are_null_not_missing(self):
+        rt = _make_rt("ssh")
+        rt.job_ops.status.return_value = self._job()
+        rt.job_ops.queue_by_ids.side_effect = RuntimeError("down")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = get_job_status(job_id="77", cluster="prod")
+        assert result["success"] is True
+        for key in ("exit_code", "reason", "started_at", "completed_at", "elapsed"):
+            assert key in result and result[key] is None
+
+    def test_not_found_is_structured(self):
+        from srunx.common.exceptions import JobNotFoundError
+
+        rt = _make_rt("ssh")
+        rt.job_ops.status.side_effect = JobNotFoundError("gone")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = get_job_status(job_id="77", cluster="prod")
+        assert result["error_code"] == "not_found"

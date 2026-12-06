@@ -31,6 +31,7 @@ from srunx.runtime.sbatch.plan import plan_sbatch, render_plan_script
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
 from srunx.slurm.logs import LogNotFoundError, read_log, resolve_log_paths
+from srunx.slurm.protocols import JobSnapshot
 from srunx.sync import approval
 from srunx.sync.errors import SyncNotApprovedError
 from srunx.transport import slurm_runner_for
@@ -401,22 +402,61 @@ def list_jobs(cluster: str | None = None) -> dict[str, Any]:
         return err(str(e))
 
 
+def _format_duration(seconds: int | None) -> str | None:
+    if seconds is None:
+        return None
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    prefix = f"{days}-" if days else ""
+    return f"{prefix}{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _status_snapshot(rt: Any, job_id: str) -> JobSnapshot | None:
+    """Exit code / reason / times for *job_id*; ``None`` when unavailable."""
+    try:
+        snap = rt.job_ops.queue_by_ids([job_id]).get(job_id)
+    except Exception as exc:  # noqa: BLE001 - extras are best effort
+        logger.debug("status details unavailable for {}: {}", job_id, exc)
+        return None
+    return snap if isinstance(snap, JobSnapshot) else None
+
+
 @blocking_tool()
 def get_job_status(job_id: str, cluster: str | None = None) -> dict[str, Any]:
     """Get the status of a specific SLURM job.
 
+    Returns ``name``, ``status``, ``exit_code``, ``reason``, ``started_at``,
+    ``completed_at`` (ISO timestamps), ``elapsed``, ``nodelist``,
+    ``partition`` and ``user``; a field SLURM does not know is ``null``.
+
     Args:
-        job_id: SLURM job ID to check
+        job_id: SLURM job ID to check (array task ids like ``123_4`` allowed)
         cluster: Cluster name (required; see ``list_clusters``).
     """
     try:
         job_id = validate_job_id(job_id)
         with mcp_transport(cluster) as rt:
             job = rt.job_ops.status(job_id)
+            data = job_to_dict(job)
+            snap = _status_snapshot(rt, job_id)
+            data["exit_code"] = snap.exit_code if snap else None
+            data["reason"] = snap.reason if snap else None
+            data["started_at"] = (
+                snap.started_at.isoformat() if snap and snap.started_at else None
+            )
+            data["completed_at"] = (
+                snap.completed_at.isoformat() if snap and snap.completed_at else None
+            )
+            data["elapsed"] = data.get("elapsed_time") or (
+                _format_duration(snap.duration_secs) if snap else None
+            )
+            if snap and snap.name:
+                data["name"] = snap.name
             # job_to_dict already carries job_id; don't double-pass it.
-            return ok(**job_to_dict(job))
+            return ok(**data)
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @blocking_tool()
