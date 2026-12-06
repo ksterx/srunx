@@ -143,7 +143,14 @@ class SweepOrchestrator:
         self._sweep_run_id = sweep_run_id
         from srunx.runtime.sweep.context import record_sweep_context
 
-        record_sweep_context(sweep_run_id)
+        try:
+            record_sweep_context(sweep_run_id)
+        except Exception as exc:  # noqa: BLE001 — the rows exist; return their id
+            # Raising here would leave committed rows behind an id the
+            # caller never learns, so nobody could finalize them.
+            logger.warning(
+                "could not record context for sweep {}: {!r}", sweep_run_id, exc
+            )
         return sweep_run_id
 
     def _materialize_happy_path(

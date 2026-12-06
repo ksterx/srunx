@@ -9,14 +9,18 @@ and reference workflow-layer types.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
+import contextvars
+import functools
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from srunx.common.logging import get_logger
-from srunx.mcp.app import blocking_tool, mcp
+from srunx.mcp.app import mcp
 from srunx.mcp.helpers import (
     err,
     error_from_exception,
@@ -24,6 +28,8 @@ from srunx.mcp.helpers import (
     reject_python_in_workflow,
     reject_python_prefix,
 )
+from srunx.runtime.workflow.background import BackgroundRun
+from srunx.runtime.workflow.control import RunControl, RunKind
 from srunx.runtime.workflow.prep import (
     PreparedWorkflow,
     load_yaml_sweep,
@@ -311,8 +317,12 @@ def _resolve_ssh_context(
     return context, profile
 
 
-@blocking_tool()
-def run_workflow(
+_MAX_WAIT_SECONDS = 300.0
+_WAIT_POLL_SECONDS = 0.1
+
+
+@mcp.tool()
+async def run_workflow(
     yaml_path: str,
     from_job: str | None = None,
     to_job: str | None = None,
@@ -327,14 +337,22 @@ def run_workflow(
     approve_new_target: bool = False,
     endpoint: str | None = None,
     preset: str = "terminal",
+    wait_seconds: float = 0,
 ) -> dict[str, Any]:
-    """Execute a SLURM workflow from a YAML file (blocks until it finishes).
+    """Start a SLURM workflow from a YAML file and return its run id at once.
 
-    Behaves like ``srunx flow run``. Jobs are executed in dependency order -
-    independent jobs run in parallel, dependent jobs wait for their
-    prerequisites. Over SSH every project mount the workflow touches is synced
-    once and locked for the whole run, and ShellJobs under a mount run in
-    place.
+    Behaves like ``srunx flow run``, but in the background: validation, the
+    ``python:`` guards, approval, mount locking and rsync happen inside this
+    call and their errors are returned here. The run itself continues in the
+    server after the call returns ``run_id`` (or ``sweep_run_id``); follow it
+    with ``get_workflow_run`` and stop it with ``cancel_workflow_run``.
+
+    Jobs are executed in dependency order - independent jobs run in
+    parallel, dependent jobs wait for their prerequisites. Over SSH every
+    project mount the workflow touches is synced once and locked until the
+    run ends, and ShellJobs under a mount run in place. While a run holds a
+    mount, ``submit_job`` / ``sync_files`` / another ``run_workflow`` on that
+    mount fail at once with ``error_code="mount_busy"``.
 
     Args:
         yaml_path: Path to the YAML workflow file
@@ -342,14 +360,13 @@ def run_workflow(
         to_job: Stop execution at this job (skip later jobs)
         single_job: Execute only this specific job, ignoring dependencies
         dry_run: If true, show what would be executed without actually running
-            (no transport, no lock, no database row)
+            (no transport, no lock, no database row, no background run)
         args: Optional mapping merged over the YAML ``args`` section before
             Jinja rendering. ``python:`` prefix values are rejected.
         sweep: Optional sweep spec: ``{"matrix": {...}, "fail_fast": bool,
             "max_parallel": int}``, merged with the YAML ``sweep:`` block (same
             rules as ``srunx flow run --sweep``). When a sweep results, the
-            request goes through :class:`SweepOrchestrator` and the response
-            contains ``sweep_run_id``.
+            response carries ``sweep_run_id`` instead of ``run_id``.
         cluster: Cluster name (required; see ``list_clusters``). Its
             configured defaults fill job fields the YAML leaves unset.
         project: Project root (directory holding ``.srunx/config.toml``);
@@ -369,38 +386,57 @@ def run_workflow(
             ``DeliveryPoller``. An unknown or disabled endpoint fails before
             anything is submitted.
         preset: ``terminal`` (default), ``running_and_terminal`` or ``all``.
+        wait_seconds: Wait up to this many seconds (max 300) for the run to
+            finish. A run that finished in time returns its final result
+            (``finished: true``); otherwise the ids come back with
+            ``finished: false``. 0 (default) returns at once.
+
+    Returns ``kind`` (``workflow`` / ``sweep``), ``run_id`` or
+    ``sweep_run_id``, ``status``, ``finished``, ``held_mounts`` and, once
+    finished, ``results`` / ``all_completed`` (plain run) or the cell counters
+    (sweep).
     """
-    try:
-        from srunx.common.config import activate_config, load_settings, project_scope
-        from srunx.mcp.transport import MCP_POLICY
-        from srunx.transport.registry import resolve_cluster_name
+    import anyio
+    import anyio.to_thread
 
-        with project_scope(project):
-            cluster_name, kind = resolve_cluster_name(
-                cluster=cluster, policy=MCP_POLICY
-            )
-            with activate_config(load_settings().effective(cluster_name)):
-                return _run_workflow_impl(
-                    yaml_path=yaml_path,
-                    from_job=from_job,
-                    to_job=to_job,
-                    single_job=single_job,
-                    dry_run=dry_run,
-                    args=args,
-                    sweep=sweep,
-                    cluster_name=cluster_name,
-                    profile_name=cluster_name if kind == "ssh" else None,
-                    mount=mount,
-                    sync=sync,
-                    approve_new_target=approve_new_target,
-                    endpoint=endpoint,
-                    preset=preset,
-                )
-    except Exception as e:
-        return _workflow_error(e)
+    if not 0 <= wait_seconds <= _MAX_WAIT_SECONDS:
+        return err(
+            f"wait_seconds must be between 0 and {_MAX_WAIT_SECONDS:g}",
+            code="usage_error",
+            param="wait_seconds",
+        )
+    started = await anyio.to_thread.run_sync(
+        functools.partial(
+            _start_run_workflow,
+            yaml_path=yaml_path,
+            from_job=from_job,
+            to_job=to_job,
+            single_job=single_job,
+            dry_run=dry_run,
+            args=args,
+            sweep=sweep,
+            cluster=cluster,
+            project=project,
+            mount=mount,
+            sync=sync,
+            approve_new_target=approve_new_target,
+            endpoint=endpoint,
+            preset=preset,
+        )
+    )
+    if isinstance(started, dict):
+        return started
+    if wait_seconds > 0:
+        deadline = anyio.current_time() + wait_seconds
+        while not started.done.is_set():
+            remaining = deadline - anyio.current_time()
+            if remaining <= 0:
+                break
+            await anyio.sleep(min(_WAIT_POLL_SECONDS, remaining))
+    return await anyio.to_thread.run_sync(run_response, started)
 
 
-def _workflow_error(exc: Exception) -> dict[str, Any]:
+def _workflow_error(exc: BaseException) -> dict[str, Any]:
     from srunx.mcp.tools.notifications import _ATTACH_ERROR_CODES
 
     for exc_type, code in _ATTACH_ERROR_CODES:
@@ -439,16 +475,17 @@ def _resolve_endpoint(endpoint: str, preset: str) -> int:
     return row.id
 
 
-def _create_watched_run(
+def _create_run_row(
     workflow_name: str,
+    yaml_path: str,
     args: dict[str, Any] | None,
-    endpoint_id: int,
+    endpoint_id: int | None,
     preset: str,
 ) -> int:
-    """Create the ``workflow_runs`` row with its watch and subscription.
+    """Create the ``workflow_runs`` row (``triggered_by='mcp'``), with its watch.
 
-    One transaction, so a failure leaves nothing behind. The row is created
-    here (not by the runner) because the watch needs the run id up front.
+    One transaction, so a failure leaves nothing behind. Created here, not by
+    the runner, because the call returns the id before the run starts.
     """
     from srunx.observability.storage.connection import (
         initialized_connection,
@@ -465,17 +502,35 @@ def _create_watched_run(
     with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
         run_id = WorkflowRunRepository(conn).create(
             workflow_name=workflow_name,
-            yaml_path=None,
+            yaml_path=yaml_path,
             args=args,
             triggered_by="mcp",
         )
-        watch_id = WatchRepository(conn).create(
-            kind="workflow_run", target_ref=f"workflow_run:{run_id}"
-        )
-        SubscriptionRepository(conn).create(
-            watch_id=watch_id, endpoint_id=endpoint_id, preset=preset
-        )
+        if endpoint_id is not None:
+            watch_id = WatchRepository(conn).create(
+                kind="workflow_run", target_ref=f"workflow_run:{run_id}"
+            )
+            SubscriptionRepository(conn).create(
+                watch_id=watch_id, endpoint_id=endpoint_id, preset=preset
+            )
     return run_id
+
+
+def _record_target(
+    kind: RunKind, run_id: int, *, cluster: str, scheduler_key: str, project: str | None
+) -> None:
+    """Remember the run's cluster so a cancel can verify it."""
+    if kind == "sweep":
+        from srunx.runtime.sweep.context import record_sweep_context
+
+        record_sweep_context(run_id, scheduler_key=scheduler_key)
+        return
+    from srunx.runtime.workflow.run_context import RunTarget, record_run_target
+
+    record_run_target(
+        run_id,
+        RunTarget(cluster=cluster, scheduler_key=scheduler_key, project_root=project),
+    )
 
 
 def _job_info(job: Any) -> dict[str, Any]:
@@ -525,7 +580,124 @@ def _close_transport(rt: Any, close: Any) -> None:
             logger.debug("MCP SSH adapter disconnect failed (non-fatal): {}", exc)
 
 
-def _run_workflow_impl(
+@dataclass
+class _Launch:
+    """Everything the background worker needs, built by the tool call."""
+
+    kind: RunKind
+    run_id: int
+    control: RunControl
+    held_mounts: tuple[tuple[str, str], ...]
+    target: Callable[[RunControl], dict[str, Any]]
+
+
+@dataclass
+class _StartState:
+    """Resources and rows created so far by one ``run_workflow`` call."""
+
+    stack: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+    created: tuple[RunKind, int] | None = None
+
+
+def _start_run_workflow(
+    *,
+    yaml_path: str,
+    from_job: str | None,
+    to_job: str | None,
+    single_job: str | None,
+    dry_run: bool,
+    args: dict[str, Any] | None,
+    sweep: dict[str, Any] | None,
+    cluster: str | None,
+    project: str | None,
+    mount: str | None,
+    sync: bool | None,
+    approve_new_target: bool,
+    endpoint: str | None,
+    preset: str,
+) -> dict[str, Any] | BackgroundRun:
+    """The synchronous part of ``run_workflow``; runs in a worker thread.
+
+    ``project_scope`` and ``activate_config`` are entered and exited here, in
+    this thread's context. Only transferable resources (transport close,
+    mount locks + their registry claims, the run lock) go to the background
+    worker, which activates the project and config itself. Returns a
+    response dict (dry run or error) or the started :class:`BackgroundRun`.
+    """
+    from srunx.common.config import activate_config, load_settings, project_scope
+    from srunx.mcp.transport import MCP_POLICY
+    from srunx.runtime.workflow.background import (
+        REGISTRY,
+        finalize_cancelled,
+        finalize_failed,
+    )
+    from srunx.transport.registry import resolve_cluster_name
+
+    state = _StartState()
+    try:
+        with project_scope(project):
+            cluster_name, transport_kind = resolve_cluster_name(
+                cluster=cluster, policy=MCP_POLICY
+            )
+            effective = load_settings().effective(cluster_name)
+            with activate_config(effective):
+                launch = _prepare_launch(
+                    state,
+                    yaml_path=yaml_path,
+                    from_job=from_job,
+                    to_job=to_job,
+                    single_job=single_job,
+                    dry_run=dry_run,
+                    args=args,
+                    sweep=sweep,
+                    cluster_name=cluster_name,
+                    profile_name=cluster_name if transport_kind == "ssh" else None,
+                    project=project,
+                    mount=mount,
+                    sync=sync,
+                    approve_new_target=approve_new_target,
+                    endpoint=endpoint,
+                    preset=preset,
+                )
+        # Both scopes are closed again; nothing scoped crosses to the worker.
+        if isinstance(launch, dict):
+            state.stack.close()
+            return launch
+
+        def target(control: RunControl) -> dict[str, Any]:
+            with project_scope(project), activate_config(effective):
+                return launch.target(control)
+
+        kind, run_id = launch.kind, launch.run_id
+        # Moved to a fresh stack, but ``stack`` still names it so the error
+        # path below can close it (a second close is a no-op).
+        state.stack = state.stack.pop_all()
+        return REGISTRY.start(
+            kind=kind,
+            run_id=run_id,
+            cluster=cluster_name,
+            held_mounts=launch.held_mounts,
+            control=launch.control,
+            resources=state.stack,
+            target=target,
+            on_failure=lambda exc: finalize_failed(kind, run_id, str(exc) or repr(exc)),
+            on_cancelled=lambda: finalize_cancelled(kind, run_id),
+            context=contextvars.copy_context(),
+        )
+    except Exception as exc:
+        # Rows that already exist must not stay non-terminal: finalize them
+        # while the run lock is still held, then release everything.
+        if state.created is not None:
+            try:
+                finalize_failed(*state.created, str(exc) or repr(exc))
+            except Exception as fin_exc:  # noqa: BLE001 — report the original error
+                logger.warning("could not finalize failed run: {!r}", fin_exc)
+        state.stack.close()
+        return _workflow_error(exc)
+
+
+def _prepare_launch(
+    state: _StartState,
     *,
     yaml_path: str,
     from_job: str | None,
@@ -536,12 +708,18 @@ def _run_workflow_impl(
     sweep: dict[str, Any] | None,
     cluster_name: str,
     profile_name: str | None,
+    project: str | None,
     mount: str | None,
     sync: bool | None,
     approve_new_target: bool,
     endpoint: str | None,
     preset: str,
-) -> dict[str, Any]:
+) -> dict[str, Any] | _Launch:
+    """Validate, lock, sync and create the rows; return what the worker runs.
+
+    Every resource taken goes on ``state.stack``; rows, once created, are
+    recorded in ``state.created`` so the caller can finalize them on error.
+    """
     import dataclasses
 
     from srunx.mcp.transport import MCP_POLICY
@@ -552,6 +730,7 @@ def _run_workflow_impl(
         sweep_locked_mounts,
         touched_mounts,
     )
+    from srunx.runtime.workflow.run_lock import acquire_run_lock, run_creation_lock
     from srunx.runtime.workflow.runner import WorkflowRunner
     from srunx.transport import open_transport
 
@@ -617,9 +796,10 @@ def _run_workflow_impl(
     # Resolved before anything is submitted: a bad endpoint must not leave a
     # half-started run behind.
     endpoint_id = _resolve_endpoint(endpoint, preset) if endpoint else None
+    scheduler_key = f"ssh:{cluster_name}" if profile_name is not None else "local"
+    stack = state.stack
 
     rt: Any = None
-    close = None
     if profile is not None:
         pool_size = max(1, min(sweep_spec.max_parallel, 8)) if sweep_spec else 8
         rt, close = open_transport(
@@ -629,6 +809,7 @@ def _run_workflow_impl(
             policy=MCP_POLICY,
             pool_size=pool_size,
         )
+        stack.callback(_close_transport, rt, close)
         # With an explicit ``mount`` workflow jobs default to the mount root:
         # swap in the context built for it (the transport's own leaves
         # default_work_dir unset). Without one, keep the transport's context:
@@ -642,124 +823,174 @@ def _run_workflow_impl(
             )
         submission_context = rt.submission_context
 
-    try:
-        hold: contextlib.AbstractContextManager[tuple[str, ...]]
-        if rt is not None:
-            if sweep_spec is not None:
-                mounts_for_hold = sweep_locked_mounts(rt, prepared.cell_args, yaml_file)
-            else:
-                mounts_for_hold = touched_mounts(rt, guard_workflow)
-            sync_flag = resolve_sync_flag(sync)
-            _require_workflow_sync_approval(
-                rt,
-                mounts_for_hold,
-                sync_required=sync_flag,
-                approve_new_target=approve_new_target,
-            )
-            hold = hold_workflow_mounts(
+    locked_names: tuple[str, ...] = ()
+    if rt is not None:
+        if sweep_spec is not None:
+            mounts_for_hold = sweep_locked_mounts(rt, prepared.cell_args, yaml_file)
+        else:
+            mounts_for_hold = touched_mounts(rt, guard_workflow)
+        sync_flag = resolve_sync_flag(sync)
+        _require_workflow_sync_approval(
+            rt,
+            mounts_for_hold,
+            sync_required=sync_flag,
+            approve_new_target=approve_new_target,
+        )
+        locked_names = stack.enter_context(
+            hold_workflow_mounts(
                 rt=rt,
                 workflow_for_mounts=guard_workflow,
                 sync_required=sync_flag,
                 explicit_mounts=mounts_for_hold if sweep_spec is not None else None,
                 assume_yes=approve_new_target,
             )
-        else:
-            hold = contextlib.nullcontext(())
-
-        with hold as locked_names:
-            if sweep_spec is not None:
-                return _run_sweep_cells(
-                    prepared=prepared,
-                    args=args,
-                    rt=rt,
-                    locked_names=locked_names,
-                    submission_context=submission_context,
-                    endpoint_id=endpoint_id,
-                    preset=preset,
-                )
-            runner = WorkflowRunner.from_yaml(
-                yaml_file,
-                single_job=single_job,
-                args_override=args or None,
-                executor_factory=rt.executor_factory if rt is not None else None,
-                submission_context=submission_context,
-            )
-            if rt is not None and locked_names:
-                in_place_ctx = in_place_context(rt, locked_mount_names=locked_names)
-                if in_place_ctx is not None:
-                    runner._submission_context = in_place_ctx  # noqa: SLF001
-            run_id = (
-                _create_watched_run(
-                    runner.workflow.name, runner.args or None, endpoint_id, preset
-                )
-                if endpoint_id is not None
-                else None
-            )
-            results = runner.run(
-                from_job=from_job,
-                to_job=to_job,
-                single_job=single_job,
-                workflow_run_id=run_id,
-                triggered_by="mcp",
-            )
-            completed = {
-                name: {"job_id": job.job_id, "status": job._status.value}
-                for name, job in results.items()
-            }
-            return ok(
-                workflow=runner.workflow.name,
-                results=completed,
-                all_completed=all(
-                    v["status"] == "COMPLETED" for v in completed.values()
-                ),
-            )
-    finally:
-        if rt is not None and close is not None:
-            _close_transport(rt, close)
-
-
-def _run_sweep_cells(
-    *,
-    prepared: PreparedWorkflow,
-    args: dict[str, Any] | None,
-    rt: Any,
-    locked_names: tuple[str, ...],
-    submission_context: SubmissionRenderContext | None,
-    endpoint_id: int | None,
-    preset: str,
-) -> dict[str, Any]:
-    """Run the sweep through :class:`SweepOrchestrator` with the locks held."""
-    from srunx.runtime.sweep.orchestrator import SweepOrchestrator
-    from srunx.runtime.workflow.mounts import in_place_context
-
-    assert prepared.sweep_spec is not None
-    effective_context = submission_context
+        )
+    held = tuple((cluster_name, name) for name in locked_names)
     # An empty lock set keeps ``allow_in_place`` off (nothing to run in place,
     # or the profile is unknown and no lock was taken).
     if rt is not None and locked_names:
-        effective_context = (
+        submission_context = (
             in_place_context(rt, locked_mount_names=locked_names) or submission_context
         )
-    orchestrator = SweepOrchestrator(
-        workflow_yaml_path=prepared.yaml_file,
-        workflow_data=prepared.workflow_data,
+    executor_factory = rt.executor_factory if rt is not None else None
+    workflow_name = str(prepared.workflow_data.get("name") or "unnamed")
+
+    if sweep_spec is not None:
+        from srunx.runtime.sweep.orchestrator import SweepOrchestrator
+
+        cancel_event = threading.Event()
+        orchestrator = SweepOrchestrator(
+            workflow_yaml_path=prepared.yaml_file,
+            workflow_data=prepared.workflow_data,
+            args_override=args or None,
+            sweep_spec=sweep_spec,
+            submission_source="mcp",
+            endpoint_id=endpoint_id,
+            preset=preset,
+            executor_factory=executor_factory,
+            submission_context=submission_context,
+            cancel_event=cancel_event,
+        )
+        # Ownership before visibility: the run lock is held before anyone
+        # following the creation-lock protocol can see the rows.
+        with run_creation_lock():
+            sweep_run_id = orchestrator.materialize()
+            state.created = ("sweep", sweep_run_id)
+            stack.callback(acquire_run_lock("sweep", sweep_run_id).release)
+        _record_target(
+            "sweep",
+            sweep_run_id,
+            cluster=cluster_name,
+            scheduler_key=scheduler_key,
+            project=project,
+        )
+
+        def sweep_target(control: RunControl) -> dict[str, Any]:
+            import anyio
+
+            sweep_run = anyio.run(orchestrator.arun_from_materialized, sweep_run_id)
+            return {
+                "status": sweep_run.status,
+                "cell_count": sweep_run.cell_count,
+                "cells_completed": sweep_run.cells_completed,
+                "cells_failed": sweep_run.cells_failed,
+                "cells_cancelled": sweep_run.cells_cancelled,
+            }
+
+        return _Launch(
+            kind="sweep",
+            run_id=sweep_run_id,
+            control=RunControl(
+                kind="sweep", run_id=sweep_run_id, cancel_event=cancel_event
+            ),
+            held_mounts=held,
+            target=sweep_target,
+        )
+
+    runner = WorkflowRunner.from_yaml(
+        yaml_file,
+        single_job=single_job,
         args_override=args or None,
-        sweep_spec=prepared.sweep_spec,
-        submission_source="mcp",
-        endpoint_id=endpoint_id,
-        preset=preset,
-        executor_factory=rt.executor_factory if rt is not None else None,
-        submission_context=effective_context,
+        executor_factory=executor_factory,
+        submission_context=submission_context,
     )
-    sweep_run = orchestrator.run()
-    return ok(
-        sweep_run_id=sweep_run.id,
-        status=sweep_run.status,
-        cell_count=sweep_run.cell_count,
-        cells_completed=sweep_run.cells_completed,
-        cells_failed=sweep_run.cells_failed,
-        cells_cancelled=sweep_run.cells_cancelled,
+    # Bad from/to/single job names are reported by this call, not the worker.
+    runner._get_jobs_to_execute(from_job, to_job, single_job)
+    run_args = {**(prepared.workflow_data.get("args") or {}), **(args or {})}
+    with run_creation_lock():
+        run_id = _create_run_row(
+            workflow_name, str(yaml_file), run_args or None, endpoint_id, preset
+        )
+        state.created = ("workflow", run_id)
+        stack.callback(acquire_run_lock("workflow", run_id).release)
+    _record_target(
+        "workflow",
+        run_id,
+        cluster=cluster_name,
+        scheduler_key=scheduler_key,
+        project=project,
     )
+
+    def plain_target(control: RunControl) -> dict[str, Any]:
+        results = runner.run(
+            from_job=from_job,
+            to_job=to_job,
+            single_job=single_job,
+            workflow_run_id=run_id,
+            triggered_by="mcp",
+            control=control,
+        )
+        completed = {
+            name: {"job_id": job.job_id, "status": job._status.value}
+            for name, job in results.items()
+        }
+        return {
+            "workflow": runner.workflow.name,
+            "results": completed,
+            "all_completed": all(
+                v["status"] == "COMPLETED" for v in completed.values()
+            ),
+        }
+
+    return _Launch(
+        kind="workflow",
+        run_id=run_id,
+        control=RunControl(kind="workflow", run_id=run_id),
+        held_mounts=held,
+        target=plain_target,
+    )
+
+
+def _run_row(kind: RunKind, run_id: int) -> dict[str, Any] | None:
+    from srunx.observability.storage.connection import initialized_connection
+
+    if kind == "sweep":
+        sql = "SELECT name AS workflow, status FROM sweep_runs WHERE id = ?"
+    else:
+        sql = "SELECT workflow_name AS workflow, status FROM workflow_runs WHERE id = ?"
+    with initialized_connection() as conn:
+        row = conn.execute(sql, (run_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def run_response(run: BackgroundRun) -> dict[str, Any]:
+    """The ``run_workflow`` answer for a started run, finished or not."""
+    row = _run_row(run.kind, run.run_id) or {}
+    finished = run.done.is_set()
+    base: dict[str, Any] = {
+        "kind": run.kind,
+        "sweep_run_id" if run.kind == "sweep" else "run_id": run.run_id,
+        "workflow": row.get("workflow"),
+        "status": row.get("status"),
+        "cluster": run.cluster,
+        "finished": finished,
+        "held_mounts": [name for _, name in run.held_mounts],
+    }
+    if finished and run.exception is not None:
+        return {**_workflow_error(run.exception), **base}
+    if finished and run.result is not None:
+        return ok(**{**base, **run.result, "status": row.get("status")})
+    return ok(**base)
 
 
 @mcp.tool()

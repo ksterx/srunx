@@ -7,10 +7,15 @@ sweep + mount-routing integration paths through ``run_workflow``.
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import threading
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 import yaml
 
@@ -18,9 +23,10 @@ from srunx.mcp.tools.workflows import (
     create_workflow,
     get_workflow,
     list_workflows,
-    run_workflow,
     validate_workflow,
 )
+from srunx.mcp.tools.workflows import run_workflow as run_workflow_tool
+from srunx.runtime.workflow.control import RunKind
 
 
 @pytest.fixture
@@ -56,6 +62,20 @@ class _FakeSweepRun:
     cells_completed = 3
     cells_failed = 0
     cells_cancelled = 0
+
+
+def run_workflow(*args: Any, wait_seconds: float = 30, **kwargs: Any) -> Any:
+    """Call the async tool from sync tests; by default wait for the run to end."""
+    return anyio.run(
+        functools.partial(run_workflow_tool, *args, wait_seconds=wait_seconds, **kwargs)
+    )
+
+
+def _mock_sweep(orchestrator: MagicMock) -> MagicMock:
+    """Configure a mocked ``SweepOrchestrator`` instance for ``run_workflow``."""
+    orchestrator.materialize.return_value = 77
+    orchestrator.arun_from_materialized = AsyncMock(return_value=_FakeSweepRun())
+    return orchestrator
 
 
 class TestValidateWorkflow:
@@ -320,7 +340,7 @@ class TestRunWorkflowSweep:
 
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
             mock_orch = MagicMock()
-            mock_orch.run.return_value = _FakeSweepRun()
+            _mock_sweep(mock_orch)
             orch_cls.return_value = mock_orch
 
             result = run_workflow(
@@ -493,6 +513,38 @@ class TestRunWorkflowDryRunIsInert:
         orch_cls.assert_not_called()
         assert self._row_counts() == (0, 0)
 
+    @pytest.mark.parametrize("sweep", [False, True])
+    def test_dry_run_starts_no_background_run_and_takes_no_run_lock(
+        self, tmp_path: Path, isolated_db: Path, sweep: bool
+    ) -> None:
+
+        yaml_path = _write_workflow(tmp_path)
+        extra: dict[str, Any] = {}
+        if sweep:
+            extra["sweep"] = {"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2}
+        threads_before = set(threading.enumerate())
+        with (
+            patch(
+                "srunx.runtime.workflow.background.BackgroundRunRegistry.start"
+            ) as start,
+            patch("srunx.runtime.workflow.run_lock.run_creation_lock") as creation,
+            patch("srunx.runtime.workflow.run_lock.acquire_run_lock") as acquire,
+        ):
+            result = run_workflow(
+                str(yaml_path), dry_run=True, cluster="local", **extra
+            )
+
+        assert result["success"] is True, result
+        assert result["dry_run"] is True
+        assert "run_id" not in result and "sweep_run_id" not in result
+        start.assert_not_called()
+        creation.assert_not_called()
+        acquire.assert_not_called()
+        new_threads = set(threading.enumerate()) - threads_before
+        assert not [t for t in new_threads if t.name.startswith("srunx-")]
+        assert _run_lock_files() == []
+        assert self._row_counts() == (0, 0)
+
 
 class TestRunWorkflowBackwardCompat:
     def test_positional_only_call_still_works(
@@ -639,7 +691,7 @@ class TestRunWorkflowClusterRouting:
             mock_pool = MagicMock()
             pool_cls.return_value = mock_pool
             mock_orch = MagicMock()
-            mock_orch.run.return_value = _FakeSweepRun()
+            _mock_sweep(mock_orch)
             orch_cls.return_value = mock_orch
 
             result = run_workflow(
@@ -827,7 +879,7 @@ class TestRunWorkflowParity:
     def test_yaml_sweep_alone_is_merged(self, tmp_path: Path, isolated_db: Path):
         yaml_path = _write_sweep_workflow(tmp_path)
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
-            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            _mock_sweep(orch_cls.return_value)
             result = run_workflow(str(yaml_path), cluster="local")
         assert result["success"] is True, result
         assert result["sweep_run_id"] == 77
@@ -839,7 +891,7 @@ class TestRunWorkflowParity:
     def test_tool_sweep_merges_over_yaml(self, tmp_path: Path, isolated_db: Path):
         yaml_path = _write_sweep_workflow(tmp_path)
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
-            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            _mock_sweep(orch_cls.return_value)
             result = run_workflow(
                 str(yaml_path),
                 sweep={"matrix": {"lr": [9], "seed": [1, 2]}, "fail_fast": True},
@@ -854,7 +906,7 @@ class TestRunWorkflowParity:
     def test_tool_sweep_defaults_max_parallel(self, tmp_path: Path, isolated_db: Path):
         yaml_path = _write_workflow(tmp_path)
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
-            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            _mock_sweep(orch_cls.return_value)
             run_workflow(
                 str(yaml_path), sweep={"matrix": {"lr": [1, 2]}}, cluster="local"
             )
@@ -920,7 +972,6 @@ class TestRunWorkflowParity:
     @pytest.fixture
     def ssh(self, tmp_path: Path, isolated_db: Path, monkeypatch: pytest.MonkeyPatch):
         """An SSH cluster ``pyxis`` with one mount and a recording sync session."""
-        import contextlib
         from types import SimpleNamespace
 
         from srunx.domain import JobStatus
@@ -1114,7 +1165,7 @@ class TestRunWorkflowParity:
             )
         )
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
-            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            _mock_sweep(orch_cls.return_value)
             result = run_workflow(
                 str(wf), cluster="pyxis", sync=False, approve_new_target=True
             )
@@ -1243,7 +1294,7 @@ class TestRunWorkflowNotification:
         eid = self._endpoint()
         yaml_path = _write_workflow(tmp_path)
         with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
-            orch_cls.return_value.run.return_value = _FakeSweepRun()
+            _mock_sweep(orch_cls.return_value)
             result = run_workflow(
                 str(yaml_path),
                 cluster="local",
@@ -1452,3 +1503,504 @@ class TestWorkflowToolsNoAmbientConfig:
         result = validate_workflow(str(env.yaml), cluster="nope")
         assert result["success"] is False
         assert "nope" in result["error"]
+
+
+# -- background runs (Phase 7) ----------------------------------------------
+
+
+def _background(kind: RunKind, run_id: int) -> Any:
+    from srunx.runtime.workflow.background import REGISTRY
+
+    run = REGISTRY.get(kind, run_id)
+    assert run is not None, (kind, run_id)
+    return run
+
+
+def _rows(sql: str, *params: Any) -> list[tuple[Any, ...]]:
+    from srunx.observability.storage.connection import open_connection
+
+    conn = open_connection()
+    try:
+        return [tuple(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _run_lock_files() -> list[str]:
+    from srunx.common import paths
+
+    locks = paths.locks_dir()
+    if not locks.exists():
+        return []
+    return sorted(p.name for p in locks.glob("run-*.lock"))
+
+
+class _BlockingRunner:
+    """Patched ``WorkflowRunner.run``: blocks until released, records its kwargs."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.calls: list[dict[str, Any]] = []
+        self.error = error
+
+    def __call__(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        self.started.set()
+        assert self.release.wait(10), "test never released the runner"
+        if self.error is not None:
+            raise self.error
+        return {}
+
+
+class TestRunWorkflowAsync:
+    """The tool returns the run id while the run continues in the background."""
+
+    def test_returns_run_id_while_runner_is_blocked(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        yaml_path = _write_workflow(tmp_path)
+        runner = _BlockingRunner()
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.run", side_effect=runner
+        ):
+            try:
+                result = run_workflow(str(yaml_path), cluster="local", wait_seconds=0)
+                assert result["success"] is True, result
+                assert result["kind"] == "workflow"
+                assert result["finished"] is False
+                assert result["cluster"] == "local"
+                run_id = result["run_id"]
+                assert _rows("SELECT triggered_by FROM workflow_runs") == [("mcp",)]
+                assert runner.started.wait(5)
+                assert is_run_lock_held("workflow", run_id) is True
+            finally:
+                runner.release.set()
+            run = _background("workflow", run_id)
+            assert run.done.wait(5)
+
+        assert is_run_lock_held("workflow", run_id) is False
+        call = runner.calls[0]
+        assert call["workflow_run_id"] == run_id
+        assert call["triggered_by"] == "mcp"
+        assert call["control"].run_id == run_id
+
+    def test_wait_seconds_returns_the_final_result(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.workflow.runner.WorkflowRunner.run", return_value={}):
+            result = run_workflow(str(yaml_path), cluster="local", wait_seconds=10)
+        assert result["success"] is True, result
+        assert result["finished"] is True
+        assert result["workflow"] == "mcp_wf"
+        assert result["results"] == {}
+        assert result["all_completed"] is True
+
+    def test_wait_seconds_elapses_with_finished_false(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        runner = _BlockingRunner()
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.run", side_effect=runner
+        ):
+            try:
+                result = run_workflow(str(yaml_path), cluster="local", wait_seconds=0.2)
+                assert result["success"] is True, result
+                assert result["finished"] is False
+            finally:
+                runner.release.set()
+            assert _background("workflow", result["run_id"]).done.wait(5)
+
+    @pytest.mark.parametrize("wait", [-1, 300.5, 3600])
+    def test_wait_seconds_out_of_range_is_rejected(
+        self, tmp_path: Path, isolated_db: Path, wait: float
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.workflow.runner.WorkflowRunner.run") as run:
+            result = run_workflow(str(yaml_path), cluster="local", wait_seconds=wait)
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+        assert result["param"] == "wait_seconds"
+        run.assert_not_called()
+        assert _rows("SELECT id FROM workflow_runs") == []
+
+    def test_sweep_returns_sweep_run_id_while_running(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+
+        import anyio.to_thread
+
+        yaml_path = _write_workflow(tmp_path)
+        release = threading.Event()
+
+        async def blocked(self: Any, sweep_run_id: int) -> _FakeSweepRun:
+            await anyio.to_thread.run_sync(release.wait, 10)
+            return _FakeSweepRun()
+
+        with patch(
+            "srunx.runtime.sweep.orchestrator.SweepOrchestrator.arun_from_materialized",
+            new=blocked,
+        ):
+            try:
+                result = run_workflow(
+                    str(yaml_path),
+                    sweep={"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2},
+                    cluster="local",
+                    wait_seconds=0,
+                )
+                assert result["success"] is True, result
+                assert result["kind"] == "sweep"
+                assert result["finished"] is False
+                sweep_id = result["sweep_run_id"]
+                assert _rows("SELECT id FROM sweep_runs") == [(sweep_id,)]
+            finally:
+                release.set()
+            run = _background("sweep", sweep_id)
+            assert run.done.wait(5)
+        assert run.result["cell_count"] == 3
+
+
+class TestRunWorkflowContextHandoff:
+    """Real transport / scopes / sync session; only SLURM and SSH I/O faked."""
+
+    @pytest.fixture
+    def env(self, tmp_path: Path, isolated_db: Path) -> Iterator[Any]:
+        from types import SimpleNamespace
+
+        from loguru import logger as loguru_logger
+
+        from srunx.common import config as config_mod
+        from srunx.domain import JobStatus
+
+        _write_user_config()
+        root = _write_project(tmp_path)
+        script = root / "step.sbatch"
+        script.write_text("#!/bin/bash\necho hi\n")
+        wf = tmp_path / "shell.yaml"
+        wf.write_text(
+            yaml.dump(
+                {"name": "shell_wf", "jobs": [{"name": "a", "path": str(script)}]}
+            )
+        )
+
+        seen: list[dict[str, Any]] = []
+        state: dict[str, Any] = {"error": None}
+
+        from srunx.runtime.workflow.runner import WorkflowRunner
+
+        real_runner_run = WorkflowRunner.run
+
+        def spying_runner_run(self: Any, *args: Any, **kwargs: Any) -> Any:
+            # The worker thread itself (job threads of the runner are not
+            # part of the handoff contract).
+            active = config_mod.active_config()
+            seen.append(
+                {
+                    "cluster": active.cluster if active else None,
+                    "project_root": active.project_root if active else None,
+                    "project": config_mod._project_override.get(),
+                    "thread": threading.current_thread().name,
+                }
+            )
+            return real_runner_run(self, *args, **kwargs)
+
+        def fake_run(job: Any, **kwargs: Any) -> Any:
+            if state["error"] is not None:
+                raise state["error"]
+            job.job_id = 7
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = MagicMock(name="executor")
+        executor.run.side_effect = fake_run
+        messages: list[str] = []
+        sink = loguru_logger.add(lambda m: messages.append(str(m)), level="DEBUG")
+        disconnects: list[bool] = []
+        try:
+            with (
+                patch(
+                    "srunx.slurm.clients.ssh.SlurmSSHClient.__init__", return_value=None
+                ),
+                patch(
+                    "srunx.slurm.clients.ssh.SlurmSSHClient.connection_spec",
+                    new=MagicMock(),
+                ),
+                patch(
+                    "srunx.slurm.clients.ssh.SlurmSSHClient.disconnect",
+                    new=lambda self: disconnects.append(True),
+                ),
+                patch("srunx.slurm.ssh_executor.SlurmSSHExecutorPool") as pool_cls,
+                patch.object(WorkflowRunner, "run", spying_runner_run),
+            ):
+                pool_cls.return_value.lease.side_effect = lambda: (
+                    contextlib.nullcontext(executor)
+                )
+                yield SimpleNamespace(
+                    yaml=wf,
+                    root=root,
+                    seen=seen,
+                    state=state,
+                    messages=messages,
+                    pool=pool_cls.return_value,
+                    disconnects=disconnects,
+                )
+        finally:
+            loguru_logger.remove(sink)
+
+    @staticmethod
+    def _call(env: Any) -> dict[str, Any]:
+        return run_workflow(
+            str(env.yaml), cluster="pyxis", project=str(env.root), sync=False
+        )
+
+    @staticmethod
+    def _assert_released(env: Any, result: dict[str, Any]) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+        from srunx.sync.lock import acquire_sync_lock
+
+        run = _background("workflow", result["run_id"])
+        assert run.done.wait(5)
+        assert not any("different Context" in m for m in env.messages), env.messages
+        assert not any("releasing resources" in m for m in env.messages)
+        env.pool.close.assert_called_once()
+        assert env.disconnects == [True]
+        assert is_run_lock_held("workflow", result["run_id"]) is False
+        with acquire_sync_lock("pyxis", "cookbook2", timeout=0.5):
+            pass
+
+    def test_worker_normal_exit(self, env: Any) -> None:
+        result = self._call(env)
+        assert result["success"] is True, result
+        assert result["finished"] is True
+        assert result["held_mounts"] == ["cookbook2"]
+        assert result["all_completed"] is True
+        self._assert_released(env, result)
+        assert _background("workflow", result["run_id"]).exception is None
+
+    def test_worker_exception_exit(self, env: Any) -> None:
+        env.state["error"] = RuntimeError("SLURM rejected the job")
+        result = self._call(env)
+        assert result["success"] is False
+        assert "SLURM rejected" in result["error"]
+        assert result["finished"] is True
+        self._assert_released(env, result)
+        assert _rows(
+            "SELECT status FROM workflow_runs WHERE id = ?", result["run_id"]
+        ) == [("failed",)]
+
+    def test_worker_sees_call_project_config(self, env: Any) -> None:
+
+        result = self._call(env)
+        assert result["success"] is True, result
+        assert len(env.seen) == 1
+        seen = env.seen[0]
+        assert seen["cluster"] == "pyxis"
+        assert seen["project_root"] == str(env.root.resolve())
+        assert seen["project"] == env.root.resolve()
+        assert seen["thread"] == f"srunx-workflow-run-{result['run_id']}"
+        assert seen["thread"] != threading.current_thread().name
+
+    def test_caller_context_restored(self, env: Any) -> None:
+        from srunx.common import config as config_mod
+        from srunx.common.config import SrunxConfig, activate_config, use_project
+        from srunx.mcp.tools.workflows import _start_run_workflow
+
+        outer = SrunxConfig()
+        other = env.root.parent / "outer"
+        (other / ".srunx").mkdir(parents=True)
+        (other / ".srunx" / "config.toml").write_text('name = "outer"\n')
+        with use_project(other), activate_config(outer):
+            before = (config_mod.active_config(), config_mod._project_override.get())
+            started = _start_run_workflow(
+                yaml_path=str(env.yaml),
+                from_job=None,
+                to_job=None,
+                single_job=None,
+                dry_run=False,
+                args=None,
+                sweep=None,
+                cluster="pyxis",
+                project=str(env.root),
+                mount=None,
+                sync=False,
+                approve_new_target=False,
+                endpoint=None,
+                preset="terminal",
+            )
+            after = (config_mod.active_config(), config_mod._project_override.get())
+            assert not isinstance(started, dict), started
+            assert started.done.wait(5)
+            # The worker exiting must not disturb the caller's context either.
+            final = (config_mod.active_config(), config_mod._project_override.get())
+        assert before[0] is outer and after[0] is outer and final[0] is outer
+        assert before[1] == after[1] == final[1] == other.resolve()
+        assert started.exception is None
+        assert env.seen[0]["project"] == env.root.resolve()
+
+
+class TestRunWorkflowFailureStates:
+    """Every row that becomes visible ends in a terminal state."""
+
+    def test_worker_exception_marks_plain_run_failed(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        yaml_path = _write_workflow(tmp_path)
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.run",
+            side_effect=RuntimeError("runner exploded"),
+        ):
+            result = run_workflow(str(yaml_path), cluster="local")
+        assert result["success"] is False
+        assert result["finished"] is True
+        assert "runner exploded" in result["error"]
+        assert _rows("SELECT status, error FROM workflow_runs") == [
+            ("failed", "runner exploded")
+        ]
+        assert is_run_lock_held("workflow", result["run_id"]) is False
+
+    def test_worker_exception_marks_sweep_failed(
+        self, tmp_path: Path, isolated_db: Path
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        with patch(
+            "srunx.runtime.sweep.orchestrator.SweepOrchestrator.arun_from_materialized",
+            new=AsyncMock(side_effect=RuntimeError("orchestrator crashed")),
+        ):
+            result = run_workflow(
+                str(yaml_path),
+                sweep={"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2},
+                cluster="local",
+            )
+        assert result["success"] is False
+        sweep_id = result["sweep_run_id"]
+        assert _rows("SELECT status, cells_pending, cells_running FROM sweep_runs") == [
+            ("failed", 0, 0)
+        ]
+        statuses = {
+            r[0]
+            for r in _rows(
+                "SELECT status FROM workflow_runs WHERE sweep_run_id = ?", sweep_id
+            )
+        }
+        assert statuses <= {"failed", "cancelled"}
+
+    @pytest.mark.parametrize("sweep", [False, True])
+    @pytest.mark.parametrize(
+        "failing",
+        [
+            "srunx.mcp.tools.workflows._record_target",
+            "srunx.runtime.workflow.background.BackgroundRunRegistry.start",
+        ],
+    )
+    def test_failure_after_rows_before_worker_marks_failed_and_releases(
+        self, tmp_path: Path, isolated_db: Path, sweep: bool, failing: str
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        yaml_path = _write_workflow(tmp_path)
+        extra: dict[str, Any] = {}
+        if sweep:
+            extra["sweep"] = {"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2}
+        with (
+            patch(failing, side_effect=RuntimeError("lost before the worker")),
+            patch("srunx.runtime.workflow.runner.WorkflowRunner.run") as run,
+        ):
+            result = run_workflow(str(yaml_path), cluster="local", **extra)
+
+        assert result["success"] is False
+        assert "lost before the worker" in result["error"]
+        run.assert_not_called()
+        if sweep:
+            ((sweep_id, status, pending),) = _rows(
+                "SELECT id, status, cells_pending FROM sweep_runs"
+            )
+            assert (status, pending) == ("failed", 0)
+            assert _rows("SELECT id FROM workflow_runs WHERE status = 'pending'") == []
+            assert is_run_lock_held("sweep", sweep_id) is False
+        else:
+            ((run_id, status),) = _rows("SELECT id, status FROM workflow_runs")
+            assert status == "failed"
+            assert is_run_lock_held("workflow", run_id) is False
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"from_job": "no_such_job"},
+            {"endpoint": "missing"},
+            {"sweep": {"matrix": {"lr": []}, "max_parallel": 2}},
+        ],
+    )
+    def test_preflight_error_leaves_no_row_and_no_lock(
+        self, tmp_path: Path, isolated_db: Path, kwargs: dict[str, Any]
+    ) -> None:
+        yaml_path = _write_workflow(tmp_path)
+        with (
+            patch("srunx.runtime.workflow.runner.WorkflowRunner.run") as run,
+            patch(
+                "srunx.runtime.workflow.background.BackgroundRunRegistry.start"
+            ) as start,
+        ):
+            result = run_workflow(str(yaml_path), cluster="local", **kwargs)
+        assert result["success"] is False, result
+        run.assert_not_called()
+        start.assert_not_called()
+        assert _rows("SELECT id FROM workflow_runs") == []
+        assert _rows("SELECT id FROM sweep_runs") == []
+        assert _run_lock_files() == []
+
+    @pytest.mark.parametrize("sweep", [False, True])
+    def test_run_lock_held_when_row_first_visible(
+        self, tmp_path: Path, isolated_db: Path, sweep: bool
+    ) -> None:
+
+        from srunx.runtime.workflow import run_lock as run_lock_mod
+
+        real_creation_lock = run_lock_mod.run_creation_lock
+        observed: list[tuple[str, Any]] = []
+
+        def visible() -> list[tuple[RunKind, int]]:
+            found: list[tuple[RunKind, int]] = [
+                ("sweep", r[0]) for r in _rows("SELECT id FROM sweep_runs")
+            ]
+            found += [
+                ("workflow", r[0])
+                for r in _rows(
+                    "SELECT id FROM workflow_runs WHERE sweep_run_id IS NULL"
+                )
+            ]
+            return found
+
+        @contextlib.contextmanager
+        def spying_creation_lock(*a: Any, **kw: Any) -> Iterator[None]:
+            with real_creation_lock(*a, **kw):
+                observed.append(("rows on entry", visible()))
+                yield
+                # Still inside the creation lock: every visible run is owned.
+                observed.append(
+                    (
+                        "held on exit",
+                        [run_lock_mod.is_run_lock_held(k, i) for k, i in visible()],
+                    )
+                )
+
+        yaml_path = _write_workflow(tmp_path)
+        extra: dict[str, Any] = {}
+        if sweep:
+            extra["sweep"] = {"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 2}
+        with (
+            patch.object(run_lock_mod, "run_creation_lock", spying_creation_lock),
+            patch("srunx.runtime.workflow.runner.WorkflowRunner.run", return_value={}),
+            patch(
+                "srunx.runtime.sweep.orchestrator.SweepOrchestrator.arun_from_materialized",
+                new=AsyncMock(return_value=_FakeSweepRun()),
+            ),
+        ):
+            result = run_workflow(str(yaml_path), cluster="local", **extra)
+        assert result["success"] is True, result
+        assert observed == [("rows on entry", []), ("held on exit", [True])]
