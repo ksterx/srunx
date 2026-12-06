@@ -10,8 +10,9 @@ shell calls.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from srunx.common.config import SrunxConfig, apply_unset, load_settings
 from srunx.common.logging import get_logger
@@ -29,8 +30,10 @@ from srunx.runtime.sbatch.errors import SbatchUsageError
 from srunx.runtime.sbatch.plan import plan_sbatch, render_plan_script
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
+from srunx.slurm.logs import LogNotFoundError, read_log, resolve_log_paths
 from srunx.sync import approval
 from srunx.sync.errors import SyncNotApprovedError
+from srunx.transport import slurm_runner_for
 
 logger = get_logger(__name__)
 
@@ -433,36 +436,145 @@ def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
         return err(str(e))
 
 
+_LOG_STREAMS = ("stdout", "stderr", "both")
+_MAX_LOG_BYTES = 1_048_576
+
+
+def _log_usage_error(message: str, param: str) -> dict[str, Any]:
+    return err(message, code="usage_error", param=param)
+
+
+def _check_log_args(
+    stream: str,
+    tail_lines: int | None,
+    max_bytes: int,
+    offset: int,
+    stderr_offset: int,
+) -> dict[str, Any] | None:
+    if stream not in _LOG_STREAMS:
+        return _log_usage_error(
+            f"stream must be one of {', '.join(_LOG_STREAMS)}, got {stream!r}",
+            "stream",
+        )
+    if tail_lines is not None and tail_lines <= 0:
+        return _log_usage_error("tail_lines must be positive", "tail_lines")
+    if not 0 < max_bytes <= _MAX_LOG_BYTES:
+        return _log_usage_error(
+            f"max_bytes must be between 1 and {_MAX_LOG_BYTES}", "max_bytes"
+        )
+    if offset < 0:
+        return _log_usage_error("offset must not be negative", "offset")
+    if stderr_offset < 0:
+        return _log_usage_error("stderr_offset must not be negative", "stderr_offset")
+    return None
+
+
+def _log_search_dirs(transport_type: str) -> list[str]:
+    """Absolute directories for the filename-pattern fallback (local only)."""
+    if transport_type != "local":
+        return []
+    dirs = [os.environ.get("SLURM_LOG_DIR", ""), os.getcwd()]
+    return [d for d in dirs if d.startswith("/")]
+
+
 @blocking_tool()
 def get_job_logs(
     job_id: str,
     job_name: str | None = None,
     cluster: str | None = None,
+    stream: str = "both",
+    tail_lines: int | None = 200,
+    max_bytes: int = 65536,
+    offset: int = 0,
+    stderr_offset: int = 0,
 ) -> dict[str, Any]:
-    """Get stdout/stderr logs for a SLURM job.
+    """Get stdout/stderr logs for a SLURM job (bounded, with real paths).
+
+    Log paths come from SLURM itself (scontrol, then squeue, then sacct),
+    falling back to a search under the job's working directory and common
+    filename patterns. Array task ids (``123_4``) are supported, including
+    ``%A`` / ``%a`` in ``--output``.
+
+    By default the last ``tail_lines`` lines of each stream are returned.
+    To follow a log, pass the returned ``next_offset`` back as ``offset``
+    (stdout) / ``stderr_offset`` (stderr); an offset above 0 reads forward
+    from that byte, up to ``max_bytes``. ``tail_lines=None`` with offset 0
+    reads forward from the start. ``truncated`` tells you more data exists
+    (forward read) or older data was left out (tail read).
+
+    Errors: ``log_not_found`` (with ``tried``, the sources consulted),
+    ``log_unreadable`` (with ``path``), ``usage_error``. An empty log file is
+    a success with ``empty: true``.
 
     Args:
-        job_id: SLURM job ID
-        job_name: Optional job name to help locate log files
+        job_id: SLURM job ID, or array task ID such as ``12345_4``
+        job_name: Optional job name, used by the filename-pattern fallback
         cluster: Cluster name (required; see ``list_clusters``).
+        stream: ``stdout``, ``stderr`` or ``both``
+        tail_lines: Lines to return from the end (default 200)
+        max_bytes: Byte cap per stream, applied on the cluster (default 65536)
+        offset: Byte offset for stdout (resume from a previous ``next_offset``)
+        stderr_offset: Byte offset for stderr
     """
     try:
         job_id = validate_job_id(job_id)
+        bad = _check_log_args(stream, tail_lines, max_bytes, offset, stderr_offset)
+        if bad is not None:
+            return bad
         with mcp_transport(cluster) as rt:
-            # Full-text log retrieval is the WorkflowJobExecutor face, which
-            # both the local client and the SSH adapter implement. It's not
-            # on the JobOperations Protocol that ``job_ops`` is typed as, so
-            # cast to the protocol that declares it (both concrete clients
-            # satisfy it).
-            from srunx.slurm.protocols import WorkflowJobExecutor
-
-            executor = cast(WorkflowJobExecutor, rt.job_ops)
-            details = executor.get_job_output_detailed(job_id, job_name)
-            return ok(
-                job_id=job_id,
-                stdout=details.get("output", ""),
-                stderr=details.get("error", ""),
-                log_files=details.get("found_files", []),
+            run = slurm_runner_for(rt)
+            loc = resolve_log_paths(
+                job_id,
+                run,
+                job_name=job_name,
+                search_dirs=_log_search_dirs(rt.transport_type),
             )
+            wanted = ("stdout", "stderr") if stream == "both" else (stream,)
+            paths = {"stdout": loc.stdout, "stderr": loc.stderr}
+            offsets = {"stdout": offset, "stderr": stderr_offset}
+            if stream != "both" and paths[stream] is None:
+                other = "stderr" if stream == "stdout" else "stdout"
+                raise LogNotFoundError(
+                    job_id,
+                    [f"{loc.source}: resolved a {other} path but no {stream} path"],
+                )
+            result: dict[str, Any] = {"job_id": job_id, "source": loc.source}
+            for name in wanted:
+                path = paths[name]
+                if path is None:
+                    result[name] = {
+                        "path": None,
+                        "content": "",
+                        "next_offset": offsets[name],
+                        "truncated": False,
+                        "empty": False,
+                    }
+                    continue
+                if name == "stderr" and path == loc.stdout and "stdout" in wanted:
+                    result[name] = {
+                        "path": path,
+                        "content": "",
+                        "next_offset": offsets[name],
+                        "truncated": False,
+                        "empty": False,
+                        "same_as_stdout": True,
+                    }
+                    continue
+                read = read_log(
+                    path,
+                    run,
+                    offset=offsets[name],
+                    max_bytes=max_bytes,
+                    tail_lines=tail_lines if offsets[name] == 0 else None,
+                    follow_symlinks=rt.transport_type != "local",
+                )
+                result[name] = {
+                    "path": path,
+                    "content": read.content,
+                    "next_offset": read.next_offset,
+                    "truncated": read.truncated,
+                    "empty": read.size == 0,
+                }
+            return ok(**result)
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)

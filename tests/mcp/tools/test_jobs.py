@@ -943,53 +943,269 @@ class TestCancelJob:
         assert "permission denied" in result["error"]
 
 
-class TestGetJobLogs:
-    """Test get_job_logs tool."""
+def _real_runner_with(fake):
+    """Runner answering ``fake(argv)`` when it returns a result, else really running argv."""
+    import subprocess
 
+    def run(argv):
+        answered = fake(argv)
+        if answered is not None:
+            return answered
+        p = subprocess.Popen(
+            list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        out, err = p.communicate()
+        return out, err, p.returncode
+
+    return run
+
+
+def _patch_logs(rt, runner):
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    stack.enter_context(
+        patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt))
+    )
+    stack.enter_context(
+        patch("srunx.mcp.tools.jobs.slurm_runner_for", lambda _rt: runner)
+    )
+    return stack
+
+
+def _scontrol(out_path, err_path, workdir="/w", extra=""):
+    text = (
+        f"JobId=55 JobName=train{extra}\n   UserId=alice(1000) GroupId=g(1)\n"
+        f"   WorkDir={workdir}\n   StdErr={err_path}\n   StdOut={out_path}\n"
+    )
+
+    def fake(argv):
+        if argv[0] == "scontrol":
+            return text, "", 0
+        return None
+
+    return fake
+
+
+class TestGetJobLogsBounded:
     def test_invalid_job_id(self):
         result = get_job_logs(job_id="bad_id")
         assert result["success"] is False
         assert "Invalid job ID" in result["error"]
 
-    def test_local_logs(self):
-        rt = _make_rt("local")
-        rt.job_ops.get_job_output_detailed.return_value = {
-            "output": "training started\n",
-            "error": "",
-            "found_files": ["logs/job-12345.out"],
-        }
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = get_job_logs(job_id="12345")
-        assert result["success"] is True
-        assert result["stdout"] == "training started\n"
-        assert result["log_files"] == ["logs/job-12345.out"]
-
-    def test_ssh_logs(self):
+    def test_both_streams_with_paths_and_source(self, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("hello\nworld\n")
+        err.write_text("boom\n")
         rt = _make_rt("ssh")
-        rt.job_ops.get_job_output_detailed.return_value = {
-            "output": "stdout content",
-            "error": "stderr content",
-            "found_files": ["a.out", "a.err"],
-        }
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = get_job_logs(job_id="12345", cluster="prod")
-        assert result["success"] is True
-        assert result["stdout"] == "stdout content"
-        assert result["stderr"] == "stderr content"
-        assert result["log_files"] == ["a.out", "a.err"]
+        with _patch_logs(rt, _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is True
+        assert r["job_id"] == "55"
+        assert r["source"] == "scontrol"
+        assert r["stdout"]["path"] == str(out)
+        assert r["stdout"]["content"] == "hello\nworld\n"
+        assert r["stdout"]["empty"] is False
+        assert r["stderr"]["content"] == "boom\n"
 
-    def test_logs_empty(self):
+    def test_single_stream(self, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("a\n")
+        err.write_text("b\n")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stderr")
+        assert "stdout" not in r
+        assert r["stderr"]["content"] == "b\n"
+
+    def test_tail_lines_default_and_override(self, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("".join(f"l{i}\n" for i in range(300)))
+        err.write_text("")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout")
+            r2 = get_job_logs(
+                job_id="55", cluster="prod", stream="stdout", tail_lines=2
+            )
+        assert r["stdout"]["content"].count("\n") == 200
+        assert r["stdout"]["truncated"] is True
+        assert r2["stdout"]["content"] == "l298\nl299\n"
+
+    def test_max_bytes_and_offset_continue(self, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("0123456789")
+        err.write_text("")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(
+                job_id="55",
+                cluster="prod",
+                stream="stdout",
+                tail_lines=None,
+                max_bytes=4,
+            )
+            assert (r["stdout"]["content"], r["stdout"]["next_offset"]) == ("0123", 4)
+            assert r["stdout"]["truncated"] is True
+            r = get_job_logs(
+                job_id="55",
+                cluster="prod",
+                stream="stdout",
+                offset=r["stdout"]["next_offset"],
+                max_bytes=100,
+            )
+        assert (r["stdout"]["content"], r["stdout"]["truncated"]) == ("456789", False)
+
+    def test_stderr_offset_independent(self, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("abcdef")
+        err.write_text("uvwxyz")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", offset=1, stderr_offset=3)
+        assert r["stdout"]["content"] == "bcdef"
+        assert r["stderr"]["content"] == "xyz"
+
+    def test_empty_file_flagged(self, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("")
+        err.write_text("x")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is True
+        assert r["stdout"]["empty"] is True
+        assert r["stderr"]["empty"] is False
+
+    def test_same_file_for_both_streams_read_once(self, tmp_path):
+        out = tmp_path / "o.out"
+        out.write_text("merged\n")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, out))):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["stdout"]["content"] == "merged\n"
+        assert r["stderr"]["content"] == ""
+        assert r["stderr"]["same_as_stdout"] is True
+
+    @pytest.mark.parametrize(
+        "kwargs, param",
+        [
+            ({"stream": "both2"}, "stream"),
+            ({"tail_lines": 0}, "tail_lines"),
+            ({"max_bytes": 0}, "max_bytes"),
+            ({"max_bytes": 10**9}, "max_bytes"),
+            ({"offset": -1}, "offset"),
+            ({"stderr_offset": -1}, "stderr_offset"),
+        ],
+    )
+    def test_bad_arguments_are_usage_errors(self, kwargs, param):
+        r = get_job_logs(job_id="55", cluster="prod", **kwargs)
+        assert r["success"] is False
+        assert r["error_code"] == "usage_error"
+        assert r["param"] == param
+
+
+class TestGetJobLogsNotFound:
+    def test_not_found_lists_tried(self):
+        with _patch_logs(_make_rt("ssh"), lambda argv: ("", "", 1)):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is False
+        assert r["error_code"] == "log_not_found"
+        joined = " ".join(r["tried"])
+        for source in ("scontrol", "squeue", "sacct", "workdir", "pattern"):
+            assert source in joined
+
+    def test_unreadable_reports_path(self, tmp_path):
+        missing = tmp_path / "gone.out"
+        with _patch_logs(
+            _make_rt("ssh"), _real_runner_with(_scontrol(missing, tmp_path / "e"))
+        ):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is False
+        assert r["error_code"] == "log_unreadable"
+        assert r["path"] == str(missing)
+
+    def test_requested_stream_without_path_is_not_found(self):
+        def fake(argv):
+            if argv[0] == "scontrol":
+                return "JobId=55 JobName=t\n   StdOut=/w/o.out\n", "", 0
+            return None
+
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(fake)):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stderr")
+        assert r["error_code"] == "log_not_found"
+
+    def test_error_mapping_for_log_errors(self):
+        from srunx.mcp.helpers import error_from_exception
+        from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
+
+        nf = error_from_exception(LogNotFoundError("5", ["a", "b"]))
+        assert nf["error_code"] == "log_not_found"
+        assert nf["tried"] == ["a", "b"]
+        un = error_from_exception(LogUnreadableError("/p", "denied"))
+        assert un["error_code"] == "log_unreadable"
+        assert un["path"] == "/p"
+
+
+class TestGetJobLogsLocal:
+    def test_local_cluster_resolves_through_local_runner(self, tmp_path, monkeypatch):
+        """Real local runner, no mocked transport: pattern search under SLURM_LOG_DIR."""
+        log = tmp_path / "train_77.log"
+        log.write_text("local line\n")
+        monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path))
+        r = get_job_logs(job_id="77", cluster="local")
+        assert r["success"] is True, r
+        assert r["source"] == "pattern"
+        assert r["stdout"]["path"] == str(log)
+        assert r["stdout"]["content"] == "local line\n"
+
+    def test_local_symlink_not_followed(self, tmp_path):
+        secret = tmp_path / "secret"
+        secret.write_text("secret")
+        link = tmp_path / "job.out"
+        link.symlink_to(secret)
         rt = _make_rt("local")
-        rt.job_ops.get_job_output_detailed.return_value = {
-            "output": "",
-            "error": "",
-            "found_files": [],
-        }
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = get_job_logs(job_id="12345")
-        assert result["success"] is True
-        assert result["stdout"] == ""
-        assert result["log_files"] == []
+        with _patch_logs(rt, _real_runner_with(_scontrol(link, link))):
+            r = get_job_logs(job_id="78", stream="stdout", cluster="local")
+        assert r["success"] is False
+        assert r["error_code"] == "log_unreadable"
+        assert "symlink" in r["error"]
+
+    def test_ssh_symlink_is_followed(self, tmp_path):
+        secret = tmp_path / "secret"
+        secret.write_text("data")
+        link = tmp_path / "job.out"
+        link.symlink_to(secret)
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(link, link))):
+            r = get_job_logs(job_id="78", stream="stdout", cluster="prod")
+        assert r["stdout"]["content"] == "data"
+
+    def test_only_stdout_found_reports_missing_stderr_path(self, tmp_path, monkeypatch):
+        (tmp_path / "train_79.log").write_text("x\n")
+        monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path))
+        r = get_job_logs(job_id="79", cluster="local")
+        assert r["success"] is True
+        assert r["stderr"]["path"] is None
+
+
+class TestGetJobLogsArray:
+    def test_array_task_with_a_and_a_pattern(self, tmp_path):
+        log = tmp_path / "slurm-123_4.out"
+        log.write_text("task four\n")
+
+        def fake(argv):
+            if argv[0] == "scontrol":
+                assert argv[-1] == "123_4"
+                return (
+                    "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobName=arr\n"
+                    f"   WorkDir={tmp_path}\n"
+                    f"   StdErr={tmp_path}/slurm-%A_%a.out\n"
+                    f"   StdOut={tmp_path}/slurm-%A_%a.out\n",
+                    "",
+                    0,
+                )
+            return None
+
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(fake)):
+            r = get_job_logs(job_id="123_4", cluster="prod", stream="stdout")
+        assert r["success"] is True
+        assert r["job_id"] == "123_4"
+        assert r["stdout"]["path"] == str(log)
+        assert r["stdout"]["content"] == "task four\n"
 
 
 class TestArrayJobIds:
@@ -1031,18 +1247,6 @@ class TestArrayJobIds:
         assert result["success"] is True
         assert result["job_id"] == "12345_7"
         rt.job_ops.cancel.assert_called_once_with("12345_7")
-
-    def test_logs_pass_array_id(self):
-        rt = _make_rt("local")
-        rt.job_ops.get_job_output_detailed.return_value = {
-            "output": "",
-            "error": "",
-            "found_files": [],
-        }
-        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = get_job_logs(job_id="12345_7")
-        assert result["success"] is True
-        assert rt.job_ops.get_job_output_detailed.call_args.args[0] == "12345_7"
 
     @pytest.mark.parametrize("bad", ["123+0", "12a", "1__2"])
     def test_malformed_and_hetjob_ids_rejected_without_calling_ops(self, bad):

@@ -60,6 +60,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         TransportError,
     )
     from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
+    from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
     from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
     from srunx.sync.approval import SyncNotApprovedError
     from srunx.sync.lock import SyncLockTimeoutError
@@ -88,6 +89,10 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         (SbatchSubmissionError, SbatchSubmitError, SubmissionError, TransportError),
     ):
         return err(message, code="submit_failed")
+    if isinstance(exc, LogNotFoundError):
+        return err(message, code="log_not_found", tried=list(exc.tried))
+    if isinstance(exc, LogUnreadableError):
+        return err(message, code="log_unreadable", path=exc.path)
     if isinstance(exc, JobNotFoundError):
         return err(message, code="not_found")
     if isinstance(exc, ValueError):  # includes TransportSelectionError
