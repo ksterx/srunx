@@ -23,29 +23,23 @@ from srunx.cli.workflow.guards import (
     _enforce_shell_script_roots_cli,
     _warn_missing_mounts,
 )
-from srunx.cli.workflow.loading import _load_yaml_sweep, _resolve_endpoint_id
+from srunx.cli.workflow.loading import _resolve_endpoint_id
 from srunx.cli.workflow.mounts import (
     _hold_workflow_mounts,
     _in_place_context,
     _resolve_sync_flag,
 )
 from srunx.cli.workflow.notifications import _build_workflow_callbacks
-from srunx.cli.workflow.sweep import (
-    _expand_sweep_cell_args,
-    _preview_sweep_dry_run,
-    _resolve_sweep_locked_mounts,
-    _run_sweep,
-    _validate_all_sweep_cells,
-)
+from srunx.cli.workflow.sweep import _preview_sweep_dry_run, _run_sweep
 from srunx.common.config import get_config
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import configure_workflow_logging, get_logger
 from srunx.domain import Job, ShellJob
-from srunx.runtime.sweep.expand import (
-    merge_sweep_specs,
-    parse_arg_flags,
-    parse_sweep_flags,
+from srunx.runtime.sweep.expand import parse_arg_flags, parse_sweep_flags
+from srunx.runtime.workflow.mounts import (
+    sweep_locked_mounts as _resolve_sweep_locked_mounts,
 )
+from srunx.runtime.workflow.prep import prepare_workflow, validate_all_sweep_cells
 from srunx.runtime.workflow.runner import WorkflowRunner
 
 logger = get_logger(__name__)
@@ -147,19 +141,19 @@ def _execute_workflow(
             k: list(v) for k, v in cli_sweep_axes_raw.items()
         }
 
-        workflow_data, yaml_sweep_spec = _load_yaml_sweep(yaml_file)
-
         # Only pass a bool when the user set --fail-fast; otherwise let
         # YAML decide (merge_sweep_specs treats ``None`` as "unset").
         cli_fail_fast: bool | None = True if fail_fast else None
 
-        sweep_spec = merge_sweep_specs(
-            yaml_sweep_spec,
-            cli_sweep_axes,
-            args_override,
-            cli_fail_fast,
-            max_parallel,
+        prepared = prepare_workflow(
+            yaml_file,
+            args_override=args_override,
+            sweep_axes=cli_sweep_axes,
+            fail_fast=cli_fail_fast,
+            max_parallel=max_parallel,
         )
+        workflow_data = prepared.workflow_data
+        sweep_spec = prepared.sweep_spec
 
         # Build callbacks BEFORE resolve_transport so the SSH adapter +
         # pool both see the full callback list at construction time (the
@@ -198,13 +192,7 @@ def _execute_workflow(
                     # Validate every matrix cell: a Jinja undefined or type
                     # error in a non-zero cell (e.g. only cell 3 references
                     # an undeclared arg) must still fail the validator.
-                    _validate_all_sweep_cells(
-                        yaml_file=yaml_file,
-                        workflow_data=workflow_data,
-                        args_override=args_override,
-                        sweep_spec=sweep_spec,
-                        callbacks=callbacks,
-                    )
+                    validate_all_sweep_cells(prepared, callbacks=callbacks)
                     logger.info("Workflow validation successful")
                     return
 
@@ -238,9 +226,7 @@ def _execute_workflow(
                 # the touched mounts so the lock-set covers every
                 # cell. Then it is safe to flip ``allow_in_place=True``
                 # for the sweep path.
-                cell_args_overrides = _expand_sweep_cell_args(
-                    workflow_data, args_override, sweep_spec
-                )
+                cell_args_overrides = prepared.cell_args
                 # Render every cell once, take the union of touched
                 # mounts, and feed the SAME list to both the lock-
                 # acquisition step and the SSH adapter's defence-in-
