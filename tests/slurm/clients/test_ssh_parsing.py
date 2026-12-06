@@ -135,8 +135,8 @@ class TestListJobsParsing:
         adapter = object.__new__(SlurmSSHClient)
         jobs = adapter.list_jobs()
 
-        assert jobs[0]["job_id"] == 18431
-        assert jobs[1]["job_id"] == 18477
+        assert jobs[0]["job_id"] == "18431"
+        assert jobs[1]["job_id"] == "18477"
 
     def test_parse_gpu_count_simple(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
@@ -317,7 +317,7 @@ class TestListJobsParsing:
         )
         adapter = object.__new__(SlurmSSHClient)
         jobs = adapter.list_jobs()
-        assert [j["job_id"] for j in jobs] == [18431]
+        assert [j["job_id"] for j in jobs] == ["18431"]
 
 
 # ── sacct Output Parsing ──────────────────────────
@@ -336,9 +336,9 @@ class TestGetJobParsing:
             lambda _a, _c: self.SAMPLE_SACCT,
         )
         adapter = object.__new__(SlurmSSHClient)
-        job = adapter.get_job(18431)
+        job = adapter.get_job("18431")
 
-        assert job["job_id"] == 18431
+        assert job["job_id"] == "18431"
         assert job["name"] == "qwen3-tts"
 
     def test_skips_substeps(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -347,7 +347,7 @@ class TestGetJobParsing:
             lambda _a, _c: self.SAMPLE_SACCT,
         )
         adapter = object.__new__(SlurmSSHClient)
-        job = adapter.get_job(18431)
+        job = adapter.get_job("18431")
 
         # Should return parent job, not .batch or .0
         assert job["name"] == "qwen3-tts"
@@ -358,7 +358,7 @@ class TestGetJobParsing:
             lambda _a, _c: self.SAMPLE_SACCT,
         )
         adapter = object.__new__(SlurmSSHClient)
-        job = adapter.get_job(18431)
+        job = adapter.get_job("18431")
 
         assert job["gpus"] == 8
 
@@ -671,10 +671,10 @@ class TestQueueByIdsScontrolFallback:
         monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake_run)
         adapter = object.__new__(SlurmSSHClient)
 
-        result = adapter.queue_by_ids([555])
+        result = adapter.queue_by_ids(["555"])
 
-        assert 555 in result
-        assert result[555].status == "COMPLETED"
+        assert "555" in result
+        assert result["555"].status == "COMPLETED"
 
     def test_scontrol_completed_with_nonzero_exit_is_failed(
         self, monkeypatch: pytest.MonkeyPatch
@@ -689,11 +689,11 @@ class TestQueueByIdsScontrolFallback:
         monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake_run)
         adapter = object.__new__(SlurmSSHClient)
 
-        result = adapter.queue_by_ids([556])
+        result = adapter.queue_by_ids(["556"])
 
-        assert 556 in result
+        assert "556" in result
         # ExitCode=2:0 → disambiguated to FAILED (not COMPLETED)
-        assert result[556].status == "FAILED"
+        assert result["556"].status == "FAILED"
 
     def test_all_three_empty_omits_id_from_results(
         self, monkeypatch: pytest.MonkeyPatch
@@ -708,6 +708,120 @@ class TestQueueByIdsScontrolFallback:
         monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake_run)
         adapter = object.__new__(SlurmSSHClient)
 
-        result = adapter.queue_by_ids([999])
+        result = adapter.queue_by_ids(["999"])
 
-        assert 999 not in result
+        assert "999" not in result
+
+
+# ── Array job ids ─────────────────────────────────
+
+
+class TestArrayJobIds:
+    """Array task ids stay strings; range rows are kept; unmodelled ids are skipped."""
+
+    SQUEUE = """\
+123_4|defq|arr|alice|RUNNING|0:10|UNLIMITED|1|4|n1|n1|gpu:1
+123_[5-7%2]|defq|arr|alice|PENDING|0:00|UNLIMITED|1|4|(Priority)||gpu:1
+124+0|defq|het|alice|RUNNING|0:10|UNLIMITED|1|4|n2|n2|gpu:1
+125|defq|plain|alice|RUNNING|0:10|UNLIMITED|1|4|n3|n3|gpu:1
+"""
+
+    def test_list_active_keeps_task_and_range_rows_and_skips_hetjob(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "srunx.slurm.clients._ssh_queries._run_slurm_cmd",
+            lambda _a, _c: self.SQUEUE,
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        jobs = adapter.list_jobs()
+
+        assert [j["job_id"] for j in jobs] == ["123_4", "123_[5-7%2]", "125"]
+        assert [j["is_array_range"] for j in jobs] == [False, True, False]
+
+    def test_queue_returns_array_ids_as_strings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "srunx.slurm.clients._ssh_queries._run_slurm_cmd",
+            lambda _a, _c: self.SQUEUE,
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        assert [j.job_id for j in adapter.queue()] == ["123_4", "123_[5-7%2]", "125"]
+
+    def test_sacct_row_task_id_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sacct = "123_4|arr|COMPLETED|defq|1|0:10|60|\n"
+
+        def fake(_a: object, cmd: str) -> str:
+            return "" if cmd.startswith("squeue") else sacct
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        jobs = adapter.list_jobs()
+        assert [j["job_id"] for j in jobs] == ["123_4"]
+
+    def test_queue_by_ids_keyed_by_task_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commands: list[str] = []
+
+        def fake(_a: object, cmd: str) -> str:
+            commands.append(cmd)
+            if cmd.startswith("squeue"):
+                return "123_4|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
+            return ""
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        result = adapter.queue_by_ids(["123_4"])
+
+        assert list(result) == ["123_4"]
+        assert result["123_4"].status == "RUNNING"
+        assert "--jobs 123_4 " in commands[0]
+
+    def test_range_row_never_answers_for_task_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake(_a: object, cmd: str) -> str:
+            if cmd.startswith("squeue"):
+                return "123_[4-6]|PENDING|N/A|0:00|\n"
+            if cmd.startswith("sacct"):
+                return "123_[4-6]|COMPLETED|N/A|N/A|0:00|\n"
+            raise RuntimeError("no scontrol record")
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        assert adapter.queue_by_ids(["123_4"]) == {}
+
+    def test_range_row_requested_by_its_own_id_is_flagged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake(_a: object, cmd: str) -> str:
+            if cmd.startswith("squeue"):
+                return "123_[4-6]|PENDING|N/A|0:00|\n"
+            return ""
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        result = adapter.queue_by_ids(["123_[4-6]"])
+        assert result["123_[4-6]"].is_array_range is True
+
+    def test_queue_by_ids_rejects_malformed_id(self) -> None:
+        adapter = object.__new__(SlurmSSHClient)
+        with pytest.raises(ValueError):
+            adapter.queue_by_ids(["12a"])
+
+    def test_cancel_quotes_array_range_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commands: list[str] = []
+        monkeypatch.setattr(
+            "srunx.slurm.clients.ssh._run_slurm_cmd",
+            lambda _a, cmd: commands.append(cmd) or "",
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        adapter.cancel("123_4")
+        adapter.cancel("123_[1-5]")
+        assert commands == ["scancel 123_4", "scancel '123_[1-5]'"]
+        with pytest.raises(ValueError):
+            adapter.cancel("1; ls")

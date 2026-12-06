@@ -98,7 +98,7 @@ def test_submit_remote_sbatch_fires_on_job_submitted_callback(
     )
 
     assert result is job  # mutated in place
-    assert job.job_id == 12345
+    assert job.job_id == "12345"
     # The callback fired against the real Job object the caller owns.
     assert cb.submitted == ["train"]
 
@@ -135,7 +135,7 @@ def test_submit_remote_sbatch_records_to_db(
     assert call["scheduler_key"] == "ssh:ml-cluster"
     assert call["submission_source"] == "cli"
     assert call["job"] is job
-    assert job.job_id == 98765
+    assert job.job_id == "98765"
 
 
 def test_submit_remote_sbatch_no_profile_falls_back_to_default_record(

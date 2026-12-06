@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 from srunx.callbacks import Callback
 from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import normalize_job_id
 
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
 # are referenced in default-value position on ``_record_job_submission``,
@@ -432,15 +433,15 @@ class SlurmSSHClient:
     def list_jobs(self, user: str | None = None) -> list[dict[str, Any]]:
         return _list_jobs_impl(self, user)
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         return _queue_by_ids_impl(self, job_ids)
 
-    def get_job(self, job_id: int) -> dict[str, Any]:
+    def get_job(self, job_id: str) -> dict[str, Any]:
         return _get_job(self, job_id)
 
     # ── Legacy aliases retained for pre-Protocol callers ──
 
-    def cancel_job(self, job_id: int) -> None:
+    def cancel_job(self, job_id: str) -> None:
         """Cancel a SLURM job via scancel.
 
         Legacy alias retained for pre-Protocol callers
@@ -451,7 +452,7 @@ class SlurmSSHClient:
         alias will remain until the remaining web router call sites
         are migrated.
         """
-        _run_slurm_cmd(self, f"scancel {job_id}")
+        _run_slurm_cmd(self, f"scancel {shlex.quote(normalize_job_id(job_id))}")
 
     def submit_job(
         self,
@@ -486,7 +487,7 @@ class SlurmSSHClient:
             raise RuntimeError("sbatch submission failed")
         return {
             "name": result.name or job_name or "job",
-            "job_id": int(result.job_id) if result.job_id else None,
+            "job_id": result.job_id or None,
             "status": "PENDING",
             "depends_on": [],
             "command": [],
@@ -557,7 +558,7 @@ class SlurmSSHClient:
             raise SbatchIndeterminateError(
                 "remote sbatch submission failed: no job id returned"
             )
-        job_id = int(result.job_id)
+        job_id = result.job_id
 
         # Bind the result to a Job-shaped object so DB recording +
         # callbacks have a real object to pass around. When the caller
@@ -611,7 +612,7 @@ class SlurmSSHClient:
 
     def get_job_output(
         self,
-        job_id: int,
+        job_id: str,
         job_name: str | None = None,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
@@ -644,7 +645,7 @@ class SlurmSSHClient:
                 last_n=last_n,
             )
 
-    def get_job_status(self, job_id: int) -> str:
+    def get_job_status(self, job_id: str) -> str:
         """Get job status string.
 
         Legacy alias retained for callers that want just the raw SLURM
@@ -824,7 +825,7 @@ class SlurmSSHClient:
         if result is None or not result.job_id:
             raise SubmissionError(f"sbatch rejected submission for job '{job.name}'")
 
-        job.job_id = int(result.job_id)
+        job.job_id = result.job_id
         job.status = JobStatus.PENDING
 
         # Record submission with SSH transport metadata. The client
@@ -847,7 +848,7 @@ class SlurmSSHClient:
 
         return job
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: str) -> None:
         """Cancel *job_id* on the remote cluster.
 
         Raises :class:`~srunx.common.exceptions.JobNotFoundError` when ``scancel``
@@ -867,7 +868,7 @@ class SlurmSSHClient:
         )
 
         try:
-            _run_slurm_cmd(self, f"scancel {int(job_id)}")
+            _run_slurm_cmd(self, f"scancel {shlex.quote(normalize_job_id(job_id))}")
         except paramiko.AuthenticationException as exc:
             raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
         except TimeoutError as exc:
@@ -886,7 +887,7 @@ class SlurmSSHClient:
                 ) from exc
             raise RemoteCommandError(str(exc)) from exc
 
-    def status(self, job_id: int) -> BaseJob:
+    def status(self, job_id: str) -> BaseJob:
         """Return a snapshot :class:`BaseJob` for *job_id*.
 
         Uses :meth:`queue_by_ids` (already Protocol-compliant) so both
@@ -908,8 +909,9 @@ class SlurmSSHClient:
         from srunx.common.exceptions import JobNotFoundError
         from srunx.domain import BaseJob, JobStatus
 
-        info_map = self.queue_by_ids([int(job_id)])
-        info = info_map.get(int(job_id))
+        job_id = normalize_job_id(job_id)
+        info_map = self.queue_by_ids([job_id])
+        info = info_map.get(job_id)
         if info is None:
             raise JobNotFoundError(f"Job {job_id} not found on remote cluster")
 
@@ -920,7 +922,7 @@ class SlurmSSHClient:
 
         job = BaseJob(
             name=f"job_{job_id}",
-            job_id=int(job_id),
+            job_id=job_id,
             nodelist=info.nodelist,
         )
         job.status = status_enum
@@ -956,10 +958,7 @@ class SlurmSSHClient:
                 status_enum = JobStatus(status_str)
             except ValueError:
                 status_enum = JobStatus.UNKNOWN
-            try:
-                job_id_val = int(entry["job_id"]) if entry.get("job_id") else None
-            except (TypeError, ValueError):
-                continue
+            job_id_val = str(entry["job_id"]) if entry.get("job_id") else None
             job = BaseJob(
                 name=str(entry.get("name", "job")),
                 job_id=job_id_val,
@@ -979,7 +978,7 @@ class SlurmSSHClient:
 
     def tail_log_incremental(
         self,
-        job_id: int,
+        job_id: str,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
@@ -1007,7 +1006,7 @@ class SlurmSSHClient:
 
         try:
             stdout, stderr, new_stdout_offset, new_stderr_offset = self.get_job_output(
-                int(job_id),
+                normalize_job_id(job_id),
                 stdout_offset=stdout_offset,
                 stderr_offset=stderr_offset,
                 last_n=last_n,
@@ -1232,7 +1231,7 @@ class SlurmSSHClient:
                 )
             if result is None or not result.job_id:
                 raise RuntimeError(f"Failed to submit job '{job.name}' via SSH")
-            job_id = int(result.job_id)
+            job_id = result.job_id
             job.job_id = job_id
             job.status = JobStatus.PENDING
 
@@ -1326,7 +1325,7 @@ class SlurmSSHClient:
 
     def _monitor_until_terminal(
         self,
-        job_id: int,
+        job_id: str,
         poll_interval: int = 10,
         *,
         timeout: float | None = -1.0,
@@ -1406,7 +1405,7 @@ class SlurmSSHClient:
             metadata=metadata,
         )
 
-    def _record_completion_safe(self, job_id: int, status: JobStatus) -> None:
+    def _record_completion_safe(self, job_id: str, status: JobStatus) -> None:
         _record_completion_safe_impl(job_id, status, scheduler_key=self.scheduler_key)
 
     # ── Resource Operations (delegated to _ssh_resources) ───

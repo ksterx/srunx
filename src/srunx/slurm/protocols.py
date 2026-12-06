@@ -26,11 +26,14 @@ class JobSnapshot(BaseModel):
     for jobs that have already left the queue.
     """
 
-    status: str
+    status: str  # may be ``"UNKNOWN"`` (non-terminal) when state cannot be read
     started_at: datetime | None = None
     completed_at: datetime | None = None
     duration_secs: int | None = None
     nodelist: str | None = None
+    # True for an aggregate range row such as ``123_[1-5]``; such a row never
+    # decides the terminal state of a single task id.
+    is_array_range: bool = False
 
 
 class LogChunk(BaseModel):
@@ -137,11 +140,11 @@ class JobOperations(Protocol):
         """
         ...
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: str) -> None:
         """Cancel *job_id*. Raises :class:`JobNotFoundError` if unknown."""
         ...
 
-    def status(self, job_id: int) -> BaseJob:
+    def status(self, job_id: str) -> BaseJob:
         """Return a snapshot of *job_id*'s current status.
 
         Raises :class:`JobNotFoundError` if unknown. The returned ``BaseJob``
@@ -162,7 +165,7 @@ class JobOperations(Protocol):
 
     def tail_log_incremental(
         self,
-        job_id: int,
+        job_id: str,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
@@ -193,7 +196,7 @@ class Client(Protocol):
     notification poller wraps invocations in ``anyio.to_thread.run_sync``).
     """
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         """Return a mapping of ``job_id`` to :class:`JobSnapshot`.
 
         Active jobs are looked up via ``squeue``; jobs that are no longer

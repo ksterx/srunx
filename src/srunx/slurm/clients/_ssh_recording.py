@@ -75,7 +75,7 @@ def record_job_submission(
 
 
 def record_completion_safe(
-    job_id: int, status: JobStatus, *, scheduler_key: str
+    job_id: str, status: JobStatus, *, scheduler_key: str
 ) -> None:
     """Record terminal status in ``jobs`` / ``job_state_transitions``.
 

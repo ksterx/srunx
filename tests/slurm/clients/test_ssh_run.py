@@ -126,7 +126,7 @@ class TestSSHAdapterRun:
         result = adapter.run(job, workflow_name="wf", workflow_run_id=7)
 
         assert result is job
-        assert result.job_id == 42
+        assert result.job_id == "42"
         assert result.status == JobStatus.COMPLETED
         assert len(submit_calls) == 1
         assert submit_calls[0]["name"] == "happy"
@@ -823,7 +823,7 @@ class TestSSHAdapterRunSubmissionContext:
 
         assert returned is original
         assert original.status == JobStatus.COMPLETED
-        assert original.job_id == 4242
+        assert original.job_id == "4242"
 
 
 class TestAdapterFromSpec:

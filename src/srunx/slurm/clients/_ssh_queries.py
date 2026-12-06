@@ -10,9 +10,11 @@ makes the parsing rules independently reviewable and testable.
 
 from __future__ import annotations
 
+import shlex
 from typing import TYPE_CHECKING, Any
 
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import is_array_range, normalize_job_id, try_parse_job_id
 from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd, _validate_identifier
 from srunx.slurm.parsing import GPU_TRES_RE
 from srunx.slurm.protocols import (
@@ -30,7 +32,7 @@ logger = get_logger(__name__)
 
 def list_active_jobs(
     client: SlurmSSHClient, user: str | None = None, me: bool = False
-) -> tuple[list[dict[str, Any]], set[int]]:
+) -> tuple[list[dict[str, Any]], set[str]]:
     """Return active (PENDING / RUNNING / ...) jobs from ``squeue`` only.
 
     Split out from :func:`list_jobs` so :meth:`SlurmSSHClient.queue` (the
@@ -67,7 +69,7 @@ def list_active_jobs(
 
     output = _run_slurm_cmd(client, cmd)
     jobs: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
+    seen_ids: set[str] = set()
 
     for line in output.strip().splitlines():
         parts = line.split("|")
@@ -80,9 +82,10 @@ def list_active_jobs(
         if len(parts) != 12:
             continue
 
-        try:
-            job_id = int(parts[0].strip())
-        except ValueError:
+        # Ids srunx does not model (e.g. heterogeneous ``123+0``) are
+        # skipped, never raised.
+        job_id = try_parse_job_id(parts[0].strip())
+        if job_id is None:
             continue
 
         partition = parts[1].strip()
@@ -114,6 +117,7 @@ def list_active_jobs(
             {
                 "name": name,
                 "job_id": job_id,
+                "is_array_range": is_array_range(job_id),
                 "status": state,
                 "depends_on": [],
                 "command": [],
@@ -171,9 +175,8 @@ def list_jobs(client: SlurmSSHClient, user: str | None = None) -> list[dict[str,
             if "." in parts[0]:
                 continue
 
-            try:
-                job_id = int(parts[0].strip())
-            except ValueError:
+            job_id = try_parse_job_id(parts[0].strip())
+            if job_id is None:
                 continue
 
             if job_id in seen_ids:
@@ -200,6 +203,7 @@ def list_jobs(client: SlurmSSHClient, user: str | None = None) -> list[dict[str,
                 {
                     "name": parts[1].strip(),
                     "job_id": job_id,
+                    "is_array_range": is_array_range(job_id),
                     "status": status,
                     "depends_on": [],
                     "command": [],
@@ -224,8 +228,8 @@ def list_jobs(client: SlurmSSHClient, user: str | None = None) -> list[dict[str,
     return jobs
 
 
-def queue_by_ids(client: SlurmSSHClient, job_ids: list[int]) -> dict[int, JobSnapshot]:
-    """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for active jobs.
+def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSnapshot]:
+    """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
     Implements :class:`Client`. Active jobs are queried via
     ``squeue --jobs=...``; jobs no longer in the queue fall back to
@@ -233,22 +237,24 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[int]) -> dict[int, JobSna
     where slurmdbd is unreachable but the in-memory job record is still
     fresh (within ``MinJobAge``). Jobs found in none of the three
     sources are omitted.
+
+    Keys are exactly the requested ids. A task id (``123_4``) is answered
+    only by its own row: a range row (``123_[1-5]``) never stands in for it,
+    so an aggregate row cannot make a single task look terminal.
     """
     if not job_ids:
         return {}
 
-    for jid in job_ids:
-        if jid <= 0:
-            raise ValueError(f"Invalid job_id: {jid}")
-
-    id_arg = ",".join(str(i) for i in job_ids)
-    results: dict[int, JobSnapshot] = {}
+    ids = [normalize_job_id(j) for j in job_ids]
+    wanted = set(ids)
+    id_arg = ",".join(ids)
+    results: dict[str, JobSnapshot] = {}
 
     # --- squeue: active jobs ---
     try:
         squeue_out = _run_slurm_cmd(
             client,
-            f'squeue --jobs {id_arg} --format "%i|%T|%S|%M|%N" --noheader',
+            f'squeue --jobs {shlex.quote(id_arg)} --format "%i|%T|%S|%M|%N" --noheader',
         )
     except RuntimeError:
         # squeue may fail if NO job IDs are currently in the queue;
@@ -259,25 +265,25 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[int]) -> dict[int, JobSna
         parts = line.split("|")
         if len(parts) < 5:
             continue
-        try:
-            jid = int(parts[0].strip())
-        except ValueError:
+        jid = try_parse_job_id(parts[0].strip())
+        if jid is None or jid not in wanted:
             continue
         results[jid] = JobSnapshot(
             status=parts[1].strip(),
             started_at=parse_slurm_datetime(parts[2]),
             duration_secs=parse_slurm_duration(parts[3]),
             nodelist=(parts[4].strip() or None),
+            is_array_range=is_array_range(jid),
         )
 
     # --- sacct fallback: terminal jobs ---
-    missing = [j for j in job_ids if j not in results]
+    missing = [j for j in ids if j not in results]
     if missing:
-        missing_arg = ",".join(str(i) for i in missing)
+        missing_arg = ",".join(missing)
         try:
             sacct_out = _run_slurm_cmd(
                 client,
-                f"sacct --jobs {missing_arg} "
+                f"sacct --jobs {shlex.quote(missing_arg)} "
                 f"--format=JobID,State,Start,End,Elapsed,NodeList "
                 f"--noheader --parsable2",
             )
@@ -291,11 +297,8 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[int]) -> dict[int, JobSna
             raw_id = parts[0].strip()
             if "." in raw_id:
                 continue
-            try:
-                jid = int(raw_id)
-            except ValueError:
-                continue
-            if jid in results:
+            jid = try_parse_job_id(raw_id)
+            if jid is None or jid not in wanted or jid in results:
                 continue
             raw_state = parts[1].strip()
             status = raw_state.split()[0] if raw_state else "UNKNOWN"
@@ -305,6 +308,7 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[int]) -> dict[int, JobSna
                 completed_at=parse_slurm_datetime(parts[3]),
                 duration_secs=parse_slurm_duration(parts[4]),
                 nodelist=(parts[5].strip() or None),
+                is_array_range=is_array_range(jid),
             )
 
     # --- scontrol fallback: pyxis clusters where sacct is unreachable ---
@@ -316,26 +320,27 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[int]) -> dict[int, JobSna
     # tail, not the full active set.
     from srunx.ssh.core.utils import parse_scontrol_job_state
 
-    still_missing = [j for j in job_ids if j not in results]
+    still_missing = [j for j in ids if j not in results]
     for jid in still_missing:
         try:
             scontrol_out = _run_slurm_cmd(
-                client, f"scontrol show job {jid} 2>/dev/null"
+                client, f"scontrol show job {shlex.quote(jid)} 2>/dev/null"
             )
         except RuntimeError:
             continue
         parsed = parse_scontrol_job_state(scontrol_out)
         if parsed is None:
             continue
-        results[jid] = JobSnapshot(status=parsed)
+        results[jid] = JobSnapshot(status=parsed, is_array_range=is_array_range(jid))
 
     return results
 
 
-def get_job(client: SlurmSSHClient, job_id: int) -> dict[str, Any]:
+def get_job(client: SlurmSSHClient, job_id: str) -> dict[str, Any]:
     """Get detailed job info via sacct."""
+    job_id = normalize_job_id(job_id)
     cmd = (
-        f"sacct -j {job_id} "
+        f"sacct -j {shlex.quote(job_id)} "
         "--format=JobID,JobName,State,Partition,NNodes,NCPUS,Elapsed,TimelimitRaw,AllocTRES "
         "--noheader --parsable2"
     )
