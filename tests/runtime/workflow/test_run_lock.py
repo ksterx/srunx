@@ -10,6 +10,7 @@ import pytest
 from srunx.runtime.workflow.run_lock import (
     RunCreationLockTimeout,
     acquire_run_lock,
+    claim_run_lock,
     is_run_lock_held,
     run_creation_lock,
     try_acquire_run_lock,
@@ -46,6 +47,61 @@ class TestRunLock:
         assert is_run_lock_held("workflow", 5) is True
         lock.release()
         assert is_run_lock_held("workflow", 5) is False  # file stays
+
+    def test_probe_never_creates_a_lock_file(self) -> None:
+        from srunx.runtime.workflow.run_lock import run_lock_path
+
+        assert is_run_lock_held("sweep", 6) is None
+        assert not run_lock_path("sweep", 6).exists()
+
+    def test_claim_of_a_lockless_run_leaves_no_file(self) -> None:
+        claim = claim_run_lock("sweep", 7)
+        assert claim is not None
+        assert is_run_lock_held("sweep", 7) is True
+        assert claim_run_lock("sweep", 7) is None
+        claim.release()
+        assert is_run_lock_held("sweep", 7) is None  # never had an owner lock
+
+    def test_claim_of_an_owned_run_keeps_its_file(self) -> None:
+        owner = acquire_run_lock("sweep", 8)
+        assert claim_run_lock("sweep", 8) is None  # live owner
+        owner.release()
+        claim = claim_run_lock("sweep", 8)  # orphaned: claimed for a resume
+        assert claim is not None
+        claim.release()
+        assert is_run_lock_held("sweep", 8) is False  # still orphan-detectable
+
+    def test_probe_racing_a_removing_release(self) -> None:
+        """A probe that opened the file just before it was removed sees no lock."""
+        import os
+
+        from srunx.runtime.workflow import run_lock as run_lock_mod
+
+        claim = claim_run_lock("sweep", 11)
+        assert claim is not None
+        real_open = os.open
+        opened = threading.Event()
+        released = threading.Event()
+
+        def open_then_wait(path, flags, *args):  # type: ignore[no-untyped-def]
+            fd = real_open(path, flags, *args)
+            opened.set()
+            assert released.wait(5)
+            return fd
+
+        result: list[bool | None] = []
+        probe = threading.Thread(
+            target=lambda: result.append(is_run_lock_held("sweep", 11))
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(run_lock_mod.os, "open", open_then_wait)
+            probe.start()
+            assert opened.wait(5)
+        claim.release()
+        released.set()
+        probe.join(5)
+        assert result == [None]
+        assert not run_lock_mod.run_lock_path("sweep", 11).exists()
 
     def test_release_from_another_thread(self) -> None:
         lock = acquire_run_lock("sweep", 3)

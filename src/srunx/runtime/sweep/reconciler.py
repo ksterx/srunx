@@ -29,8 +29,8 @@ from srunx.runtime.sweep.orchestrator import SweepOrchestrator
 from srunx.runtime.workflow.run_lock import (
     RunCreationLockTimeout,
     RunLock,
+    claim_run_lock,
     run_creation_lock,
-    try_acquire_run_lock,
 )
 from srunx.slurm.protocols import WorkflowJobExecutorFactory
 
@@ -179,7 +179,10 @@ class SweepReconciler:
         without a lock, as before: their running cells finish and the
         aggregator finalizes them.
 
-        The caller releases each lock when that sweep's resume ends.
+        The caller releases each lock when that sweep's resume ends. A lock
+        file created for the claim (a CLI / Web sweep never had one) is
+        removed on release, so a sweep this pass does not resume, or once
+        its resume ends, is never left looking orphaned.
         """
         claimed: list[tuple[SweepRun, RunLock]] = []
         try:
@@ -193,7 +196,7 @@ class SweepReconciler:
                             sweep.id,
                         )
                         continue
-                    lock = try_acquire_run_lock("sweep", sweep.id)
+                    lock = claim_run_lock("sweep", sweep.id)
                     if lock is None:
                         logger.info(
                             "reconciler: sweep {} is owned by a live run, "

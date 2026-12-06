@@ -721,7 +721,77 @@ class TestReconcilerRunLock:
         monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
         _run_scan(mode)
         assert during == [True]
+        # A CLI sweep never had a lock: the one held for the resume is gone.
+        assert is_run_lock_held("sweep", sweep_id) is None
+
+    def test_resumed_orphan_keeps_its_lock_file(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import acquire_run_lock, is_run_lock_held
+
+        sweep_id = _resumable_sweep(tmp_path)
+        acquire_run_lock("sweep", sweep_id).release()  # its MCP owner died
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        _run_scan(mode)
+        assert resumed == [sweep_id]
         assert is_run_lock_held("sweep", sweep_id) is False
+
+    def test_live_cli_sweep_is_not_made_orphaned(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        """A CLI sweep running elsewhere, not resumed (no headroom).
+
+        Afterwards it must still look lockless, so status reports no orphan
+        and a cancel leaves its running cell to the live CLI process.
+        """
+        from srunx.runtime.workflow.cancel import cancel_sweep_run
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        sweep_id = _seed_sweep(
+            yaml_path=str(_write_yaml(tmp_path)),
+            status="running",
+            cell_count=2,
+            cells_pending=1,
+            cells_running=1,
+            max_parallel=1,
+        )
+        running, _pending = _seed_cells(sweep_id, ["running", "pending"])
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        _run_scan(mode)
+        assert resumed == []
+        assert is_run_lock_held("sweep", sweep_id) is None
+
+        cancel_sweep_run(sweep_id, cancel_job=lambda job_id: None)
+        conn = open_connection()
+        try:
+            status = conn.execute(
+                "SELECT status FROM workflow_runs WHERE id = ?", (running,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert status == "running"  # the CLI process finishes it
 
     def test_acquires_under_creation_lock(
         self,
