@@ -64,10 +64,10 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     """
     from srunx.common.exceptions import (
         JobNotFoundError,
-        WorkflowValidationError,
         SbatchSubmitError,
         SubmissionError,
         TransportError,
+        WorkflowValidationError,
     )
     from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
     from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
