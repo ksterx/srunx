@@ -299,6 +299,26 @@ class TestPlanSbatch:
         wrap_plan = _plan(tmp_path, SbatchRequest(wrap="x", sbatch_args=sbatch_args))
         assert wrap_plan.is_array is bool(sbatch_args and sbatch_args[0] != "--qos=q")
 
+    def test_is_array_from_configured_sbatch_default(self, tmp_path: Path) -> None:
+        append_user_config('[defaults.sbatch]\narray = "1-4"\n')
+        wrap = _plan(tmp_path, SbatchRequest(wrap="x"))
+        assert "--array=1-4" in wrap.extra_sbatch_args
+        assert wrap.is_array is True
+        script = _plan(tmp_path, SbatchRequest(script=_script(tmp_path)))
+        assert script.is_array is True
+
+    def test_is_array_from_custom_template_directive(self, tmp_path: Path) -> None:
+        template = tmp_path / "t.jinja"
+        template.write_text("#!/bin/bash\n#SBATCH --array=1-3\nsrun {{ command }}\n")
+        plan = _plan(tmp_path, SbatchRequest(wrap="x", template=str(template)))
+        assert plan.is_array is True
+        plain = tmp_path / "p.jinja"
+        plain.write_text("#!/bin/bash\nsrun {{ command }}\n")
+        assert (
+            _plan(tmp_path, SbatchRequest(wrap="x", template=str(plain))).is_array
+            is False
+        )
+
     def test_container_rules(self, tmp_path: Path) -> None:
         append_user_config(
             '[defaults.environment.container]\nimage = "cfg.sqsh"\n'

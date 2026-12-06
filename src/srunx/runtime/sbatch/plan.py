@@ -331,35 +331,37 @@ def _plan(
         extra_sbatch_args = (
             inherited + merge.sbatch_args + typed_args + list(passthrough)
         )
+        own_directives = script_options(script_text or "")
     else:
         # The rendered template carries the resources; only the configured
         # ``defaults.sbatch`` options (minus what the caller provided or a
         # custom template's own ``#SBATCH`` lines set) join the passthrough.
+        template_directives = _template_options(
+            request.template,
+            job,
+            [
+                *(config_option_token(k, v) for k, v in config.sbatch.items()),
+                *passthrough,
+            ],
+        )
         merge = merge_script_defaults(
             config,
             {},
             explicit_options=explicit_options,
             # Render as submitted: configured options such as
             # ``cpus-per-gpu`` change what the template itself emits.
-            script_opts=_template_options(
-                request.template,
-                job,
-                [
-                    *(config_option_token(k, v) for k, v in config.sbatch.items()),
-                    *passthrough,
-                ],
-            ),
+            script_opts=template_directives,
         )
         extra_sbatch_args = merge.sbatch_args + list(passthrough)
         if request.gres is not None:
             extra_sbatch_args.insert(0, f"--gres={request.gres}")
+        own_directives = template_directives
 
-    if script is not None:
-        is_array = "--array" in option_names(
-            passthrough
-        ) or "--array" in script_options(script_text or "")
-    else:
-        is_array = "--array" in option_names(passthrough)
+    # Decided from what will actually be sent (configured defaults, typed
+    # options, passthrough) plus the directives of the script or template.
+    is_array = "--array" in option_names(extra_sbatch_args) or (
+        "--array" in own_directives
+    )
 
     in_place_mount: MountRef | None = None
     if (
