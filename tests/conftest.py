@@ -1,6 +1,7 @@
 """Pytest configuration and fixtures."""
 
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -148,6 +149,17 @@ def mock_subprocess_run(monkeypatch):
     return mock_result
 
 
+def _fake_ssh_g(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    """``ssh -G`` output for *cmd* against an empty config (no Host blocks)."""
+    import getpass
+
+    host = cmd[-1]
+    user = cmd[cmd.index("-l") + 1] if "-l" in cmd else getpass.getuser()
+    port = cmd[cmd.index("-p") + 1] if "-p" in cmd else "22"
+    out = f"host {host}\nuser {user}\nhostname {host}\nport {port}\n"
+    return subprocess.CompletedProcess(cmd, 0, out, "")
+
+
 @pytest.fixture(autouse=True)
 def reset_config():
     """Reset global configuration and ensure clean test environment."""
@@ -177,6 +189,10 @@ def reset_config():
                 result.stdout = "12345|PENDING\n"
                 result.returncode = 0
                 return result
+            elif args and list(args[0][:2]) == ["ssh", "-G"]:
+                # ``resolve_ssh_host``: answer as an empty ~/.ssh/config
+                # would, so no test depends on the developer's real config.
+                return _fake_ssh_g(list(args[0]))
             else:
                 # For other subprocess calls, simulate command not found
                 from subprocess import CalledProcessError

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from srunx.common.logging import get_logger
 from srunx.ssh.core.config import MountConfig
+from srunx.ssh.core.ssh_config import KeyFilename
 
 logger = get_logger(__name__)
 
@@ -68,7 +69,7 @@ class SlurmSSHClientSpec:
     profile_name: str | None
     hostname: str
     username: str
-    key_filename: str | None
+    key_filename: KeyFilename
     port: int
     proxy_jump: str | None = None
     proxy_command: str | None = None

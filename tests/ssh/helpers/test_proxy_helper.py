@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from srunx.ssh.core.ssh_config import SSHHost
+from srunx.ssh.core.ssh_config import SSHConfigError, SSHHost
 from srunx.ssh.helpers.proxy_helper import (
     check_connectivity,
     main,
@@ -17,12 +17,11 @@ class TestProxyHelper:
             hostname="dgx.example.com",
             user="researcher",
             port=22,
-            identity_file="~/.ssh/dgx_key",
             proxy_jump="bastion.example.com",
         )
 
         with patch(
-            "srunx.ssh.helpers.proxy_helper.get_ssh_config_host", return_value=mock_host
+            "srunx.ssh.helpers.proxy_helper.resolve_ssh_host", return_value=mock_host
         ):
             suggest_port_forwarding("dgx1")
 
@@ -35,18 +34,9 @@ class TestProxyHelper:
         mock_host = SSHHost(hostname="dgx.example.com", user="researcher")
 
         with patch(
-            "srunx.ssh.helpers.proxy_helper.get_ssh_config_host", return_value=mock_host
+            "srunx.ssh.helpers.proxy_helper.resolve_ssh_host", return_value=mock_host
         ):
             suggest_port_forwarding("dgx1")
-
-        captured = capsys.readouterr()
-        assert "does not use ProxyJump" in captured.out
-
-    def test_suggest_port_forwarding_host_not_found(self, capsys):
-        with patch(
-            "srunx.ssh.helpers.proxy_helper.get_ssh_config_host", return_value=None
-        ):
-            suggest_port_forwarding("nonexistent")
 
         captured = capsys.readouterr()
         assert "does not use ProxyJump" in captured.out
@@ -77,7 +67,6 @@ class TestProxyHelper:
             hostname="dgx.example.com",
             user="researcher",
             port=22,
-            identity_file="~/.ssh/dgx_key",
             proxy_jump="bastion.example.com",
         )
 
@@ -85,7 +74,7 @@ class TestProxyHelper:
 
         with patch("sys.argv", test_args):
             with patch(
-                "srunx.ssh.helpers.proxy_helper.get_ssh_config_host",
+                "srunx.ssh.helpers.proxy_helper.resolve_ssh_host",
                 return_value=mock_host,
             ):
                 main()
@@ -100,14 +89,13 @@ class TestProxyHelper:
             hostname="dgx.example.com",
             user="researcher",
             port=22,
-            identity_file="~/.ssh/dgx_key",
         )
 
         test_args = ["proxy_helper.py", "dgx1"]
 
         with patch("sys.argv", test_args):
             with patch(
-                "srunx.ssh.helpers.proxy_helper.get_ssh_config_host",
+                "srunx.ssh.helpers.proxy_helper.resolve_ssh_host",
                 return_value=mock_host,
             ):
                 main()
@@ -121,27 +109,27 @@ class TestProxyHelper:
 
         with patch("sys.argv", test_args):
             with patch(
-                "srunx.ssh.helpers.proxy_helper.get_ssh_config_host", return_value=None
+                "srunx.ssh.helpers.proxy_helper.resolve_ssh_host",
+                side_effect=SSHConfigError("ssh -G failed"),
             ):
                 with pytest.raises(SystemExit):
                     main()
 
         captured = capsys.readouterr()
-        assert "Host 'nonexistent' not found in SSH config" in captured.err
+        assert "Error: ssh -G failed" in captured.err
 
     def test_main_with_test_connection_success(self, capsys):
         mock_host = SSHHost(
             hostname="dgx.example.com",
             user="researcher",
             port=22,
-            identity_file="~/.ssh/dgx_key",
         )
 
         test_args = ["proxy_helper.py", "dgx1", "--test-connection"]
 
         with patch("sys.argv", test_args):
             with patch(
-                "srunx.ssh.helpers.proxy_helper.get_ssh_config_host",
+                "srunx.ssh.helpers.proxy_helper.resolve_ssh_host",
                 return_value=mock_host,
             ):
                 with patch(
@@ -159,14 +147,13 @@ class TestProxyHelper:
             hostname="dgx.example.com",
             user="researcher",
             port=22,
-            identity_file="~/.ssh/dgx_key",
         )
 
         test_args = ["proxy_helper.py", "dgx1", "--test-connection"]
 
         with patch("sys.argv", test_args):
             with patch(
-                "srunx.ssh.helpers.proxy_helper.get_ssh_config_host",
+                "srunx.ssh.helpers.proxy_helper.resolve_ssh_host",
                 return_value=mock_host,
             ):
                 with patch(
@@ -186,10 +173,10 @@ class TestProxyHelper:
 
         with patch("sys.argv", test_args):
             with patch(
-                "srunx.ssh.helpers.proxy_helper.get_ssh_config_host",
+                "srunx.ssh.helpers.proxy_helper.resolve_ssh_host",
                 return_value=mock_host,
             ) as mock_get:
                 main()
 
         # Verify that custom ssh config path was passed
-        mock_get.assert_called_with("dgx1", "/custom/ssh/config")
+        mock_get.assert_called_with("dgx1", config_path="/custom/ssh/config")

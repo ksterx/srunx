@@ -174,6 +174,16 @@ class TestBuildSshCmd:
         )
         assert "ProxyCommand=nc %h %p" in client.ssh_command()
 
+    def test_several_identity_files_each_get_dash_i(self):
+        client = _make_rsync_client(
+            hostname="h", username="u", key_filename=("/a", "/b")
+        )
+        cmd = client._build_ssh_cmd()
+        assert [cmd[i + 1] for i, part in enumerate(cmd) if part == "-i"] == [
+            "/a",
+            "/b",
+        ]
+
     def test_ssh_config(self):
         client = _make_rsync_client(
             hostname="h", username="u", ssh_config_path="/my/ssh/config"

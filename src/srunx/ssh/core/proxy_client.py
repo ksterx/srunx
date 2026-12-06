@@ -5,7 +5,13 @@ import paramiko
 
 from srunx.common.logging import get_logger
 
-from .ssh_config import SSHHost, get_ssh_config_host
+from .ssh_config import (
+    KeyFilename,
+    SSHHost,
+    key_files,
+    parse_jump,
+    resolve_ssh_host,
+)
 from .utils import configure_host_key_verification
 
 _logger = get_logger(__name__)
@@ -35,8 +41,8 @@ class ProxySSHClient:
                 "port": proxy_host_config.port,
             }
 
-            if proxy_host_config.identity_file:
-                proxy_connect_kwargs["key_filename"] = proxy_host_config.identity_file
+            if proxy_host_config.key_filename:
+                proxy_connect_kwargs["key_filename"] = proxy_host_config.key_filename
 
             self.logger.info(f"Connecting to proxy host: {proxy_host_config.hostname}")
             self.proxy_client.connect(**proxy_connect_kwargs)
@@ -72,12 +78,12 @@ class ProxySSHClient:
     ) -> tuple[paramiko.SSHClient, paramiko.Channel]:
         """Connect to target host through proxy"""
 
-        # Get proxy host configuration
-        proxy_host_config = get_ssh_config_host(
-            proxy_host_name, ssh_config_path, alias=True
+        # A single hop ``[user@]host[:port]``: the host part is resolved by
+        # OpenSSH, and an explicit user / port in the spec wins, as in ssh.
+        jump_user, jump_host, jump_port = parse_jump(proxy_host_name)
+        proxy_host_config = resolve_ssh_host(
+            jump_host, user=jump_user, port=jump_port, config_path=ssh_config_path
         )
-        if not proxy_host_config:
-            raise ValueError(f"Proxy host '{proxy_host_name}' not found in SSH config")
 
         # Check for nested ProxyJump (not supported yet)
         if proxy_host_config.proxy_jump:
@@ -100,37 +106,34 @@ class ProxySSHClient:
         target_transport = paramiko.Transport(proxy_channel)
         target_transport.start_client()
 
-        # Authenticate with target host
-        if target_host_config.identity_file:
-            try:
-                key = paramiko.RSAKey.from_private_key_file(
-                    target_host_config.identity_file
-                )
-                target_transport.auth_publickey(target_host_config.user, key)
-            except paramiko.SSHException:
-                try:
-                    key = paramiko.Ed25519Key.from_private_key_file(
-                        target_host_config.identity_file
-                    )
-                    target_transport.auth_publickey(target_host_config.user, key)
-                except paramiko.SSHException:
-                    try:
-                        key = paramiko.ECDSAKey.from_private_key_file(
-                            target_host_config.identity_file
-                        )
-                        target_transport.auth_publickey(target_host_config.user, key)
-                    except paramiko.SSHException as e:
-                        self.close_proxy()
-                        raise Exception(
-                            f"Failed to authenticate with any key type: {e}"
-                        ) from e
-        else:
+        # Authenticate with target host: try each identity file in order, as
+        # OpenSSH tries its IdentityFile entries.
+        # OpenSSH's built-in key files when the config names none: this path
+        # has no agent fallback.
+        keys = (
+            target_host_config.identity_files
+            or target_host_config.default_identity_files
+        )
+        if not keys:
             self.close_proxy()
             raise ValueError("No identity file specified for target host")
-
+        last_error: Exception | None = None
+        for path in keys:
+            try:
+                key = paramiko.PKey.from_path(path)
+                target_transport.auth_publickey(target_host_config.user, key)
+                break
+            # Any load or auth failure moves on to the next key, as OpenSSH
+            # does: paramiko raises non-SSHException errors for encrypted keys
+            # without a passphrase (TypeError), FIDO keys
+            # (UnsupportedAlgorithm) and unknown key types (UnknownKeyType).
+            except Exception as e:  # noqa: BLE001
+                last_error = e
         if not target_transport.is_authenticated():
             self.close_proxy()
-            raise Exception("Authentication failed")
+            raise Exception(
+                f"Failed to authenticate with any identity file: {last_error}"
+            ) from last_error
 
         # Create SSH client over the transport
         target_client._transport = target_transport
@@ -144,7 +147,7 @@ class ProxySSHClient:
 def create_proxy_aware_connection(
     hostname: str,
     username: str,
-    key_filename: str,
+    key_filename: KeyFilename,
     port: int = 22,
     proxy_jump: str | None = None,
     ssh_config_path: str | None = None,
@@ -162,10 +165,11 @@ def create_proxy_aware_connection(
         return client, None
 
     # ProxyJump connection
-    from .ssh_config import SSHHost
-
     target_host_config = SSHHost(
-        hostname=hostname, user=username, port=port, identity_file=key_filename
+        hostname=hostname,
+        user=username,
+        port=port,
+        identity_files=tuple(key_files(key_filename)),
     )
 
     proxy_client = ProxySSHClient(logger)

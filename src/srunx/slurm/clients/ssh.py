@@ -26,7 +26,6 @@ connection lock + lifecycle.
 
 from __future__ import annotations
 
-import getpass
 import shlex
 import threading
 from collections.abc import Sequence
@@ -75,9 +74,9 @@ from srunx.ssh.core.config import (
     ConfigManager,
     MountConfig,
     ProxySettings,
-    select_proxy,
+    connection_params,
 )
-from srunx.ssh.core.ssh_config import SSHConfigParser
+from srunx.ssh.core.ssh_config import KeyFilename
 
 if TYPE_CHECKING:
     from srunx.domain import BaseJob, JobStatus, RunnableJobType
@@ -101,7 +100,7 @@ class SlurmSSHClient:
         profile_name: str | None = None,
         hostname: str | None = None,
         username: str | None = None,
-        key_filename: str | None = None,
+        key_filename: KeyFilename = None,
         port: int = 22,
         proxy_jump: str | None = None,
         proxy_command: str | None = None,
@@ -131,7 +130,7 @@ class SlurmSSHClient:
         self._profile_name: str | None = profile_name
         self._hostname: str = ""
         self._username: str = ""
-        self._key_filename: str | None = None
+        self._key_filename: KeyFilename = None
         self._port: int = port
         self._proxy: ProxySettings = ProxySettings()
         # ``None`` = resolve the current project's mounts on demand (they
@@ -150,67 +149,30 @@ class SlurmSSHClient:
             if not profile:
                 raise ValueError(f"SSH cluster '{profile_name}' not found")
 
-            # Resolve connection: ssh_host (from ~/.ssh/config) or direct fields.
-            if profile.ssh_host:
-                parser = SSHConfigParser()
-                ssh_host = parser.get_host(profile.ssh_host, alias=True)
-                if not ssh_host:
-                    raise ValueError(
-                        f"SSH host '{profile.ssh_host}' not found in ~/.ssh/config"
-                    )
-                self._hostname = ssh_host.hostname or profile.ssh_host
-                # A Host block without ``User`` means the local user (OpenSSH);
-                # resolve it here so connection_spec / from_spec carry it.
-                self._username = ssh_host.user or getpass.getuser()
-                self._key_filename = ssh_host.identity_file
-                self._port = ssh_host.port or 22
-                self._proxy = select_proxy(None, ssh_host)
-                self._client = SSHSlurmClient(
-                    hostname=self._hostname,
-                    username=self._username,
-                    key_filename=self._key_filename,
-                    port=self._port,
-                    profile_name=profile_name,
-                    proxy_jump=self._proxy.proxy_jump,
-                    proxy_command=self._proxy.proxy_command,
-                    host_key_alias=self._proxy.host_key_alias,
-                    user_known_hosts_file=self._proxy.user_known_hosts_file,
-                )
-            else:
-                # Resolve hostname via ~/.ssh/config if it's an alias.
-                resolved_hostname = profile.hostname
-                resolved_key = profile.key_filename
-                resolved_port = profile.port
-                resolved_proxy = ProxySettings(proxy_jump=profile.proxy_jump)
-
-                parser = SSHConfigParser()
-                ssh_host = parser.get_host(profile.hostname)
-                if ssh_host and ssh_host.hostname:
-                    resolved_hostname = ssh_host.hostname
-                    if ssh_host.identity_file and not resolved_key:
-                        resolved_key = ssh_host.identity_file
-                    # Same rule as connection_params: an explicit cluster port
-                    # wins; SSHHost.port defaults to 22 even when unset.
-                    if ssh_host.port and resolved_port == 22:
-                        resolved_port = ssh_host.port
-                    resolved_proxy = select_proxy(profile.proxy_jump, ssh_host)
-
-                self._hostname = resolved_hostname
-                self._username = profile.username
-                self._key_filename = resolved_key
-                self._port = resolved_port
-                self._proxy = resolved_proxy
-                self._client = SSHSlurmClient(
-                    hostname=resolved_hostname,
-                    username=profile.username,
-                    key_filename=resolved_key,
-                    port=resolved_port,
-                    profile_name=profile_name,
-                    proxy_jump=self._proxy.proxy_jump,
-                    proxy_command=self._proxy.proxy_command,
-                    host_key_alias=self._proxy.host_key_alias,
-                    user_known_hosts_file=self._proxy.user_known_hosts_file,
-                )
+            # One resolver for every SSH entry point (``ssh -G``); see
+            # ``connection_params`` for the precedence rules.
+            params = connection_params(profile)
+            self._hostname = params["hostname"]
+            self._username = params["username"]
+            self._key_filename = params["key_filename"]
+            self._port = params["port"]
+            self._proxy = ProxySettings(
+                proxy_jump=params["proxy_jump"],
+                proxy_command=params["proxy_command"],
+                host_key_alias=params["host_key_alias"],
+                user_known_hosts_file=params["user_known_hosts_file"],
+            )
+            self._client = SSHSlurmClient(
+                hostname=self._hostname,
+                username=self._username,
+                key_filename=self._key_filename,
+                port=self._port,
+                profile_name=profile_name,
+                proxy_jump=self._proxy.proxy_jump,
+                proxy_command=self._proxy.proxy_command,
+                host_key_alias=self._proxy.host_key_alias,
+                user_known_hosts_file=self._proxy.user_known_hosts_file,
+            )
         elif hostname and username:
             self._hostname = hostname
             self._username = username
