@@ -574,6 +574,92 @@ CREATE INDEX idx_jobs_scheduler_key   ON jobs(scheduler_key);
 
 
 # ---------------------------------------------------------------------------
+# V7: ``jobs.job_id`` becomes TEXT.
+#
+# SLURM array task ids (``123_4``) and range rows (``123_[1-5]``) are not
+# integers; storing job ids as INTEGER forced ``int()`` conversions that
+# turned ``123_4`` into ``1234``. The table is rebuilt (SQLite cannot alter a
+# column type) with ``job_id TEXT``; existing integers convert losslessly via
+# CAST and ids that were already mangled are not repaired. ``id`` values are
+# preserved so FK references from workflow_run_jobs / job_state_transitions
+# stay valid, and the AUTOINCREMENT high-water mark is saved across the
+# rebuild (a rebuild would otherwise reset it to the largest surviving id,
+# letting a deleted row's id be reused).
+# ---------------------------------------------------------------------------
+
+SCHEMA_V7 = """
+CREATE TABLE jobs_v7 (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id            TEXT NOT NULL CHECK (job_id <> ''),
+    transport_type    TEXT NOT NULL DEFAULT 'local'
+                        CHECK (transport_type IN ('local','ssh')),
+    profile_name      TEXT,
+    scheduler_key     TEXT NOT NULL DEFAULT 'local',
+    name              TEXT NOT NULL,
+    command           TEXT,
+    status            TEXT NOT NULL,
+    nodes             INTEGER,
+    gpus_per_node     INTEGER,
+    memory_per_node   TEXT,
+    time_limit        TEXT,
+    partition         TEXT,
+    nodelist          TEXT,
+    conda             TEXT,
+    venv              TEXT,
+    container         TEXT,
+    env_vars          TEXT,
+    submitted_at      TEXT NOT NULL,
+    started_at        TEXT,
+    completed_at      TEXT,
+    duration_secs     INTEGER,
+    workflow_run_id   INTEGER REFERENCES workflow_runs(id) ON DELETE SET NULL,
+    submission_source TEXT NOT NULL
+                        CHECK (submission_source IN ('cli','web','workflow','mcp')),
+    log_file          TEXT,
+    metadata          TEXT,
+    UNIQUE (scheduler_key, job_id),
+    CHECK (
+        (transport_type = 'local' AND profile_name IS NULL AND scheduler_key = 'local')
+        OR
+        (transport_type = 'ssh'   AND profile_name IS NOT NULL
+                                  AND scheduler_key = 'ssh:' || profile_name)
+    ),
+    CHECK (profile_name IS NULL OR instr(profile_name, ':') = 0)
+);
+CREATE TEMP TABLE _v7_seq AS SELECT seq FROM sqlite_sequence WHERE name = 'jobs';
+INSERT INTO jobs_v7 (
+    id, job_id, transport_type, profile_name, scheduler_key,
+    name, command, status,
+    nodes, gpus_per_node, memory_per_node, time_limit,
+    partition, nodelist, conda, venv, container, env_vars,
+    submitted_at, started_at, completed_at, duration_secs,
+    workflow_run_id, submission_source, log_file, metadata
+)
+    SELECT
+        id, CAST(job_id AS TEXT), transport_type, profile_name, scheduler_key,
+        name, command, status,
+        nodes, gpus_per_node, memory_per_node, time_limit,
+        partition, nodelist, conda, venv, container, env_vars,
+        submitted_at, started_at, completed_at, duration_secs,
+        workflow_run_id, submission_source, log_file, metadata
+    FROM jobs;
+DROP TABLE jobs;
+ALTER TABLE jobs_v7 RENAME TO jobs;
+CREATE INDEX idx_jobs_status          ON jobs(status);
+CREATE INDEX idx_jobs_submitted_at    ON jobs(submitted_at);
+CREATE INDEX idx_jobs_workflow_run_id ON jobs(workflow_run_id);
+CREATE INDEX idx_jobs_scheduler_key   ON jobs(scheduler_key);
+UPDATE sqlite_sequence
+   SET seq = MAX(seq, COALESCE((SELECT MAX(seq) FROM _v7_seq), 0))
+ WHERE name = 'jobs';
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'jobs', seq FROM _v7_seq
+     WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'jobs');
+DROP TABLE _v7_seq;
+"""
+
+
+# ---------------------------------------------------------------------------
 # Migration registry
 # ---------------------------------------------------------------------------
 
@@ -625,6 +711,12 @@ MIGRATIONS: list[Migration] = [
         version=6,
         name="v6_widen_submission_source_mcp",
         sql=SCHEMA_V6,
+        requires_fk_off=True,
+    ),
+    Migration(
+        version=7,
+        name="v7_jobs_job_id_text",
+        sql=SCHEMA_V7,
         requires_fk_off=True,
     ),
 ]
@@ -828,6 +920,13 @@ def _apply_fk_off_migration(conn: sqlite3.Connection, mig: Migration) -> bool:
                     "VALUES (?, ?, ?)",
                     (mig.version, mig.name, _now_iso()),
                 )
+                # A rebuild that left dangling references must not commit.
+                violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise sqlite3.IntegrityError(
+                        f"Migration {mig.name} left {len(violations)} "
+                        "foreign key violation(s)"
+                    )
                 conn.commit()
                 return True
             except BaseException:
