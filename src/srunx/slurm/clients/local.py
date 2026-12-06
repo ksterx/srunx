@@ -465,7 +465,7 @@ class LocalClient:
 
         Local SLURM has no concept of "mount-resident path" — the
         whole point of in-place execution is that the script lives on
-        a synced remote mount. The CLI's ``_submit_via_transport``
+        a synced remote mount. ``srunx.runtime.sbatch.submit.submit_sbatch``
         only routes to this method on the SSH transport (the planner
         always returns ``TEMP_UPLOAD`` for local), so calling this
         here is a programmer error worth raising loudly.
