@@ -340,9 +340,8 @@ def _attach_notification(
     job_id: str, endpoint_name: str, preset: str, *, scheduler_key: str
 ) -> dict[str, Any]:
     """Attach a watch to the submitted job; failures are returned, not raised."""
+    from srunx.mcp.tools.notifications import attach_by_endpoint_name
     from srunx.observability.notifications import attach as attach_mod
-    from srunx.observability.storage.connection import initialized_connection
-    from srunx.observability.storage.repositories.endpoints import EndpointRepository
 
     codes: tuple[tuple[type[Exception], str], ...] = (
         (attach_mod.EndpointNotFoundError, "endpoint_not_found"),
@@ -351,37 +350,18 @@ def _attach_notification(
         (attach_mod.UnsupportedPresetError, "unsupported_preset"),
     )
     try:
-        with initialized_connection() as conn:
-            endpoint = EndpointRepository(conn).get_by_name(
-                "slack_webhook", endpoint_name
-            )
-            if endpoint is None or endpoint.id is None:
-                return {
-                    "attached": False,
-                    "error_code": "endpoint_not_found",
-                    "error": f"Endpoint {endpoint_name!r} not found.",
-                }
-            # One transaction for endpoint validation + watch/subscription
-            # insert, like the CLI and the web router.
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                attached = attach_mod.attach_job_notification(
-                    conn=conn,
-                    job_id=job_id,
-                    endpoint_id=endpoint.id,
-                    preset=preset,
-                    scheduler_key=scheduler_key,
-                )
-            except BaseException:
-                conn.rollback()
-                raise
-            conn.commit()
-            return {
-                "attached": True,
-                "subscription_id": attached.subscription_id,
-                "created": attached.created,
-                "preset": preset,
-            }
+        attached = attach_by_endpoint_name(
+            job_id=job_id,
+            endpoint_name=endpoint_name,
+            preset=preset,
+            scheduler_key=scheduler_key,
+        )
+        return {
+            "attached": True,
+            "subscription_id": attached.subscription_id,
+            "created": attached.created,
+            "preset": preset,
+        }
     except Exception as exc:  # noqa: BLE001 — never fail a submitted job
         for exc_type, code in codes:
             if isinstance(exc, exc_type):
