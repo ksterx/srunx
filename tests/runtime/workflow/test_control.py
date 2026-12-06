@@ -120,6 +120,17 @@ class TestRunControl:
         now[0] += 5.0
         assert control.is_cancelled() is True
 
+    def test_fresh_read_bypasses_the_throttle(self, db: Path) -> None:
+        run_id = _create_run()
+        control = RunControl(
+            kind="workflow", run_id=run_id, db_poll_seconds=5.0, clock=lambda: 0.0
+        )
+        assert control.is_cancelled() is False
+        _set_run_status(run_id, "cancelled")
+        assert control.is_cancelled() is False  # cached
+        assert control.is_cancelled(fresh=True) is True
+        assert control.is_cancelled() is True  # remembered afterwards
+
     def test_sweep_cell_sees_sweep_cancel_request(self, db: Path) -> None:
         sweep_id = _create_sweep()
         cell_id = _create_run(sweep_run_id=sweep_id)

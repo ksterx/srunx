@@ -437,6 +437,15 @@ class WorkflowRunner:
             if control is not None:
                 self._cancel_submitted(control)
             raise
+        except Exception as exc:
+            # A failure caused by a cancel from another process (its scancel
+            # ended a job) is the cancel, whichever path raised it.
+            if control is not None and control.is_cancelled(fresh=True):
+                self._cancel_submitted(control)
+                raise WorkflowCancelled(
+                    f"workflow {self.workflow.name} stopped: the run was cancelled"
+                ) from exc
+            raise
 
     def _cancel_submitted(self, control: RunControl) -> None:
         """``scancel`` every job this run submitted (best effort).
@@ -589,11 +598,35 @@ class WorkflowRunner:
             except Exception as e:
                 logger.warning(f"Failed to retrieve job logs: {e}")
 
-        def wait_before_retry(delay: float) -> None:
+        def wait_before_retry(job: RunnableJobType) -> None:
+            """Wait ``retry_delay``; raise :class:`WorkflowCancelled` on a cancel."""
+            if job.retry_delay > 0:
+                logger.info(f"⏳ Waiting {job.retry_delay}s before retry...")
             if control is None:
-                time.sleep(delay)
-            else:
-                control.wait(delay)
+                if job.retry_delay > 0:
+                    time.sleep(job.retry_delay)
+                return
+            if control.wait(job.retry_delay) or control.is_cancelled(fresh=True):
+                raise WorkflowCancelled(
+                    f"job {job.name} not retried: the run was cancelled"
+                )
+
+        def raise_if_failure_is_cancel(job: RunnableJobType) -> None:
+            if control is not None and control.is_cancelled(fresh=True):
+                raise WorkflowCancelled(
+                    f"job {job.name} stopped: the run was cancelled"
+                )
+
+        def transition_failed(error: str) -> None:
+            """Record the run ``failed`` unless it was cancelled meanwhile."""
+            if control is not None and control.is_cancelled(fresh=True):
+                raise WorkflowCancelled(
+                    f"workflow {self.workflow.name} stopped: the run was cancelled"
+                )
+            if workflow_run_id is not None:
+                _transition_workflow_run(
+                    workflow_run_id, "running", "failed", error=error
+                )
 
         def execute_job(job: RunnableJobType) -> RunnableJobType:
             """Execute a single job."""
@@ -624,7 +657,8 @@ class WorkflowRunner:
             except Exception as e:
                 # A job scancelled by the cancel ends CANCELLED and the
                 # executor raises: that is the cancel, not a job failure.
-                if control is not None and control.is_cancelled():
+                # Read the DB now: the throttled read may predate the cancel.
+                if control is not None and control.is_cancelled(fresh=True):
                     raise WorkflowCancelled(
                         f"job {job.name} stopped: the run was cancelled"
                     ) from e
@@ -643,6 +677,7 @@ class WorkflowRunner:
                     if result.status == JobStatus.COMPLETED:
                         job.reset_retry()
                         return result
+                    raise_if_failure_is_cancel(job)
 
                     # If job failed and can be retried
                     if result.status == JobStatus.FAILED and job.can_retry():
@@ -652,12 +687,7 @@ class WorkflowRunner:
                             f"⚠️  Job {job.name} failed, retrying {retry_msg}"
                         )
 
-                        # Wait before retrying
-                        if job.retry_delay > 0:
-                            logger.info(
-                                f"⏳ Waiting {job.retry_delay}s before retry..."
-                            )
-                            wait_before_retry(job.retry_delay)
+                        wait_before_retry(job)
 
                         # Reset job_id for retry
                         job.job_id = None
@@ -681,11 +711,7 @@ class WorkflowRunner:
                             f"⚠️  Job {job.name} error: {e}, retrying {retry_msg}"
                         )
 
-                        if job.retry_delay > 0:
-                            logger.info(
-                                f"⏳ Waiting {job.retry_delay}s before retry..."
-                            )
-                            wait_before_retry(job.retry_delay)
+                        wait_before_retry(job)
 
                         # Reset job state for retry
                         job.job_id = None
@@ -706,13 +732,7 @@ class WorkflowRunner:
 
                 if result.status == JobStatus.FAILED:
                     logger.error(f"❌ Job {single_job} failed")
-                    if workflow_run_id is not None:
-                        _transition_workflow_run(
-                            workflow_run_id,
-                            "running",
-                            "failed",
-                            error=f"Job {single_job} failed",
-                        )
+                    transition_failed(f"Job {single_job} failed")
                     raise RuntimeError(f"Job {single_job} failed")
 
                 logger.success(f"🎉 Job {single_job} completed!!")
@@ -729,10 +749,7 @@ class WorkflowRunner:
                 raise
             except Exception as e:
                 logger.error(f"❌ Job {single_job} failed: {e}")
-                if workflow_run_id is not None:
-                    _transition_workflow_run(
-                        workflow_run_id, "running", "failed", error=str(e)
-                    )
+                transition_failed(str(e))
                 raise
 
         # Build reverse dependency map for efficient lookups (only for jobs we're executing)
@@ -934,24 +951,12 @@ class WorkflowRunner:
 
         if failed_jobs:
             logger.error(f"❌ Jobs failed: {failed_jobs}")
-            if workflow_run_id is not None:
-                _transition_workflow_run(
-                    workflow_run_id,
-                    "running",
-                    "failed",
-                    error=f"Jobs failed: {failed_jobs}",
-                )
+            transition_failed(f"Jobs failed: {failed_jobs}")
             raise RuntimeError(f"Workflow execution failed: {failed_jobs}")
 
         if incomplete_jobs:
             logger.error(f"❌ Jobs did not complete: {incomplete_jobs}")
-            if workflow_run_id is not None:
-                _transition_workflow_run(
-                    workflow_run_id,
-                    "running",
-                    "failed",
-                    error=f"Jobs did not complete: {incomplete_jobs}",
-                )
+            transition_failed(f"Jobs did not complete: {incomplete_jobs}")
             raise RuntimeError(f"Workflow execution incomplete: {incomplete_jobs}")
 
         logger.success(f"🎉 Workflow {self.workflow.name} completed!!")

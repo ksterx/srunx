@@ -2,8 +2,8 @@
 
 Wraps ``POST /api/workflows/runs/{run_id}/cancel`` around the shared
 runtime service (:func:`srunx.runtime.workflow.cancel.cancel_workflow_run`):
-best-effort ``scancel`` of every job the run is known to have, then a single
-atomic terminal transition via ``WorkflowRunStateService``. This module only
+a single atomic terminal transition via ``WorkflowRunStateService``, then a
+best-effort ``scancel`` of every job the run is known to have. This module only
 maps the outcome to HTTP and hops to a worker thread.
 """
 

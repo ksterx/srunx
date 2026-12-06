@@ -9,8 +9,8 @@ and its id are recorded).
 
 A cancel is seen in two ways: the in-process event (set by
 :meth:`RunControl.request_cancel`), and the run's DB row, read at most every
-``db_poll_seconds``, so a cancel issued by the Web UI or another MCP process
-stops the run too.
+``db_poll_seconds`` (or at once with ``fresh=True``), so a cancel issued by
+the Web UI or another MCP process stops the run too.
 """
 
 from __future__ import annotations
@@ -69,13 +69,20 @@ class RunControl:
     def cancel_event(self) -> threading.Event:
         return self._event
 
-    def is_cancelled(self) -> bool:
-        """True once the event is set or the DB row says the run is cancelled."""
+    def is_cancelled(self, *, fresh: bool = False) -> bool:
+        """True once the event is set or the DB row says the run is cancelled.
+
+        ``fresh=True`` reads the DB now instead of within ``db_poll_seconds``
+        of the last read. Use it before treating a job failure as a failure:
+        a cancel from another process is persisted before its ``scancel``, so
+        a job ended by that ``scancel`` is always seen as the cancel.
+        """
         if self._event.is_set() or self._db_cancelled:
             return True
         now = self._clock()
         if (
-            self._last_db_read is not None
+            not fresh
+            and self._last_db_read is not None
             and now - self._last_db_read < self._db_poll_seconds
         ):
             return False
@@ -84,8 +91,8 @@ class RunControl:
             self._db_cancelled = True
         return self._db_cancelled
 
-    def raise_if_cancelled(self) -> None:
-        if self.is_cancelled():
+    def raise_if_cancelled(self, *, fresh: bool = False) -> None:
+        if self.is_cancelled(fresh=fresh):
             raise WorkflowCancelled(f"{self.kind} run {self.run_id} was cancelled")
 
     def wait(self, seconds: float) -> bool:

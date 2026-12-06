@@ -281,23 +281,33 @@ class TestCancelWorkflowRun:
         assert len(events) == 1
         assert closed is not None
 
-    def test_retries_once_when_the_status_moved(self) -> None:
-        run_id = _run("pending")
+    def test_retries_once_when_the_status_moved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.runtime.workflow import cancel as cancel_mod
+
+        run_id = _run("running")
         _job("10", run_id)
+        real = cancel_mod._run_status
+        reads: list[str | None] = []
 
-        def flip_to_running(job_id: str) -> None:
-            conn = _conn()
-            try:
-                conn.execute(
-                    "UPDATE workflow_runs SET status='running' WHERE id = ?", (run_id,)
-                )
-                conn.commit()
-            finally:
-                conn.close()
+        def stale_first(conn, kind, rid):  # read "pending"; the runner moved on
+            value = "pending" if not reads else real(conn, kind, rid)
+            reads.append(value)
+            return value
 
-        result = cancel_workflow_run(run_id, cancel_job=flip_to_running)
+        monkeypatch.setattr(cancel_mod, "_run_status", stale_first)
+        result = cancel_workflow_run(run_id, cancel_job=_Scheduler())
         assert result.status == "cancelled"
         assert _status(run_id) == "cancelled"
+
+    def test_run_is_cancelled_before_any_scancel(self) -> None:
+        run_id = _run()
+        _job("10", run_id)
+        seen: list[str] = []
+
+        cancel_workflow_run(run_id, cancel_job=lambda jid: seen.append(_status(run_id)))
+        assert seen == ["cancelled"]
 
     def test_not_found_and_terminal(self) -> None:
         with pytest.raises(RunNotFoundError):

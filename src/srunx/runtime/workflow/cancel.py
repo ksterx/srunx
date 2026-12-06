@@ -1,10 +1,12 @@
 """Cancel a workflow run or sweep: shared by the Web API and the MCP server.
 
-The recipe for a plain run: collect every job id the run is known to have
-(``workflow_run_jobs`` memberships, ``jobs.workflow_run_id`` and, when the
-run executes in this process, ``RunControl.submitted_ids``), ``scancel`` each
-(failures become warnings), then move the row to ``cancelled`` through
-:class:`WorkflowRunStateService` and close its open watches.
+The recipe for a plain run: move the row to ``cancelled`` through
+:class:`WorkflowRunStateService` and close its open watches, then collect
+every job id the run is known to have (``workflow_run_jobs`` memberships,
+``jobs.workflow_run_id`` and, when the run executes in this process,
+``RunControl.submitted_ids``) and ``scancel`` each (failures become
+warnings). The row is written first so a runner in another process that
+sees a job end ``CANCELLED`` finds the cancel when it re-reads the row.
 
 A sweep: stop new cells (the live orchestrator's ``request_cancel`` when it
 runs in this process, otherwise the DB stamp + drain of pending cells), then
@@ -255,6 +257,10 @@ def cancel_workflow_run(
         if status in terminal_statuses:
             raise RunAlreadyTerminalError(f"Run is already {status}", status=status)
 
+        # Persist the cancel before any scancel: a runner in another process
+        # that sees one of its jobs end CANCELLED re-reads the row and must
+        # find the cancel there, or it would record a job failure.
+        _finalize_cancelled(c, run_id, status, terminal_statuses)
         if control is not None:
             control.request_cancel()  # waits out an in-flight submission
         jobs = _run_jobs(c, [run_id])
@@ -264,7 +270,6 @@ def cancel_workflow_run(
                 (jid, jid, "") for jid in control.submitted_ids if jid not in known
             ]
         cancelled, warnings = _cancel_jobs(jobs, cancel_job)
-        _finalize_cancelled(c, run_id, status, terminal_statuses)
         final = _run_status(c, "workflow", run_id) or "cancelled"
     return CancelResult(
         run_id=run_id,
