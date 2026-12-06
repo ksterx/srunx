@@ -2090,3 +2090,65 @@ class TestCooperativeCancel:
         assert executor.runs == ["a", "b"]
         assert all("control" not in kw for kw in executor.kwargs)
         assert self._status(run_id) == "completed"
+
+
+class TestExecutorPoolSize:
+    """Every job holds an executor lease while it is monitored."""
+
+    def test_pool_covers_independent_jobs_monitored_at_once(self) -> None:
+        from contextlib import contextmanager
+
+        from srunx.runtime.workflow.runner import executor_pool_size
+
+        both_running = threading.Barrier(2)
+
+        class _Executor:
+            def run(self, job, **kwargs):
+                # Monitoring: job "a" is still running when "b" starts.
+                both_running.wait(5)
+                job.status = JobStatus.COMPLETED
+                return job
+
+            def get_job_output_detailed(self, *a, **k):
+                return {}
+
+        class _Pool:
+            """Bounded like SlurmSSHExecutorPool, but fails at once when empty."""
+
+            def __init__(self, size: int) -> None:
+                self.free = size
+                self.lock = threading.Lock()
+
+            @contextmanager
+            def lease(self):
+                with self.lock:
+                    if self.free == 0:
+                        raise TimeoutError("no free pooled client")
+                    self.free -= 1
+                try:
+                    yield _Executor()
+                finally:
+                    with self.lock:
+                        self.free += 1
+
+        a = Job(name="a", command=["echo", "a"])
+        b = Job(name="b", command=["echo", "b"])
+        pool = _Pool(executor_pool_size(2))
+        results = WorkflowRunner(
+            Workflow(name="wf", jobs=[a, b]), executor_factory=pool.lease
+        ).run()
+        assert {r.status for r in results.values()} == {JobStatus.COMPLETED}
+
+    def test_size_per_run_and_cap(self) -> None:
+        from srunx.runtime.workflow.runner import (
+            EXECUTOR_POOL_CAP,
+            MAX_PARALLEL_JOBS,
+            executor_pool_size,
+        )
+
+        assert executor_pool_size(1) == 1
+        assert executor_pool_size(0) == 1
+        assert executor_pool_size(2, parallel_runs=1) == 2
+        assert executor_pool_size(3, parallel_runs=2) == 6
+        assert executor_pool_size(50) == MAX_PARALLEL_JOBS
+        assert executor_pool_size(50, parallel_runs=50) == EXECUTOR_POOL_CAP

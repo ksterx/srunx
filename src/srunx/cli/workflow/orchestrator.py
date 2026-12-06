@@ -40,7 +40,7 @@ from srunx.runtime.workflow.mounts import (
     sweep_locked_mounts as _resolve_sweep_locked_mounts,
 )
 from srunx.runtime.workflow.prep import prepare_workflow, validate_all_sweep_cells
-from srunx.runtime.workflow.runner import WorkflowRunner
+from srunx.runtime.workflow.runner import WorkflowRunner, executor_pool_size
 
 logger = get_logger(__name__)
 
@@ -179,11 +179,17 @@ def _execute_workflow(
         # manager closes any SSH pool on exit. Validation / dry-run /
         # sweep / single-run all branch inside this scope so every path
         # sees the same executor_factory + submission_context.
+        # Every job a run (or sweep cell) monitors holds a pooled SSH client.
+        pool_size = executor_pool_size(
+            len(workflow_data.get("jobs") or []),
+            parallel_runs=sweep_spec.max_parallel if sweep_spec is not None else 1,
+        )
         with resolve_transport(
             cluster=cluster,
             quiet=quiet,
             callbacks=callbacks,
             submission_source="cli",
+            pool_size=pool_size,
         ) as rt:
             _warn_missing_mounts(rt)
 

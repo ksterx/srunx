@@ -803,7 +803,13 @@ def _prepare_launch(
 
     rt: Any = None
     if profile is not None:
-        pool_size = max(1, min(sweep_spec.max_parallel, 8)) if sweep_spec else 8
+        from srunx.runtime.workflow.runner import executor_pool_size
+
+        # Every job a cell monitors holds a pooled client until it ends.
+        pool_size = executor_pool_size(
+            len(prepared.workflow_data.get("jobs") or []),
+            parallel_runs=sweep_spec.max_parallel if sweep_spec else 1,
+        )
         rt, close = open_transport(
             cluster=cluster_name,
             banner=False,

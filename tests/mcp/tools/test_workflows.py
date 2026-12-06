@@ -1176,6 +1176,29 @@ class TestRunWorkflowParity:
         assert ctx.locked_mount_names == ("ml", "other")
         assert ssh.built[0]["pool_size"] == 2
 
+    def test_sweep_pool_covers_independent_jobs_of_a_cell(self, ssh):
+        wf = ssh.tmp / "sweep_two_jobs.yaml"
+        wf.write_text(
+            yaml.dump(
+                {
+                    "name": "sw",
+                    "args": {"lr": 0.1},
+                    "jobs": [
+                        {"name": "a", "command": ["echo", "a"]},
+                        {"name": "b", "command": ["echo", "b"]},
+                    ],
+                    "sweep": {"matrix": {"lr": [0.1, 0.01]}, "max_parallel": 1},
+                }
+            )
+        )
+        with patch("srunx.runtime.sweep.orchestrator.SweepOrchestrator") as orch_cls:
+            _mock_sweep(orch_cls.return_value)
+            result = run_workflow(
+                str(wf), cluster="pyxis", sync=False, approve_new_target=True
+            )
+        assert result["success"] is True, result
+        assert ssh.built[0]["pool_size"] == 2
+
     def test_mount_held_by_another_run_is_busy_before_any_lock(self, ssh):
         from srunx.runtime.workflow.background import REGISTRY, MountOwner
 

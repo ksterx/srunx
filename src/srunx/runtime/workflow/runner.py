@@ -52,6 +52,24 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+#: Jobs one run executes at once (its job thread pool). Each holds an executor
+#: lease from submission until it ends: the monitor loop polls through it.
+MAX_PARALLEL_JOBS = 8
+#: Most executor leases (SSH sessions) :func:`executor_pool_size` asks for.
+EXECUTOR_POOL_CAP = 32
+
+
+def executor_pool_size(job_count: int, *, parallel_runs: int = 1) -> int:
+    """Pool size that lets *parallel_runs* runs of a *job_count*-job workflow
+    hold a lease for every job they monitor at once.
+
+    A smaller pool makes a ready job wait for another job to end and fail
+    once the pool's lease timeout passes. Capped at :data:`EXECUTOR_POOL_CAP`;
+    the SSH pool opens sessions only on demand, so the size is a ceiling.
+    """
+    per_run = max(1, min(MAX_PARALLEL_JOBS, job_count))
+    return max(1, min(per_run * max(1, parallel_runs), EXECUTOR_POOL_CAP))
+
 
 def submit_in_context[**P, T](
     executor: ThreadPoolExecutor,
@@ -856,7 +874,7 @@ class WorkflowRunner:
             return newly_ready
 
         # Execute workflow with ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=8) as executor:
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL_JOBS) as executor:
             # Submit initial ready jobs
             if ignore_dependencies:
                 # For partial execution, start with all jobs (dependencies are ignored or filtered)
