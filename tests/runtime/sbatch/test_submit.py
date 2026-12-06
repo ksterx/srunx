@@ -398,7 +398,12 @@ class TestSubmitErrors:
     def test_unapproved_target_propagates_unchanged(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        error = SyncNotApprovedError("First sync to gold:/r/proj needs approval.")
+        error = SyncNotApprovedError(
+            "First sync to gold:/r/proj needs approval.",
+            cluster="gold",
+            local="/l",
+            remote="/r/proj",
+        )
 
         @contextmanager
         def _session(**_kw: Any) -> Iterator[Any]:

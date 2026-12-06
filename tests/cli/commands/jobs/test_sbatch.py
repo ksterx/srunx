@@ -789,7 +789,14 @@ class TestServiceErrorsMapToCliExits:
         from srunx.sync.approval import SyncNotApprovedError
 
         result = self._invoke(
-            runner, tmp_path, SyncNotApprovedError("First sync needs approval.")
+            runner,
+            tmp_path,
+            SyncNotApprovedError(
+                "First sync needs approval.",
+                cluster="gold",
+                local="/l",
+                remote="/r/proj",
+            ),
         )
         assert result.exit_code == 2
         assert "First sync needs approval." in result.output

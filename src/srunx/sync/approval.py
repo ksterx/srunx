@@ -13,10 +13,14 @@ import sys
 
 from srunx.common import paths
 from srunx.common.statefile import read_json, update_json
+from srunx.sync.errors import SyncNotApprovedError
 
-
-class SyncNotApprovedError(RuntimeError):
-    """The sync target has not been approved and no prompt was possible."""
+__all__ = [
+    "SyncNotApprovedError",
+    "approve",
+    "ensure_approved",
+    "is_approved",
+]
 
 
 def _path():
@@ -52,7 +56,10 @@ def ensure_approved(
     if not sys.stdin.isatty():
         raise SyncNotApprovedError(
             f"First sync to {cluster}:{remote} needs approval. "
-            "Re-run interactively or pass --yes."
+            "Re-run interactively or pass --yes.",
+            cluster=cluster,
+            local=local,
+            remote=remote,
         )
     import typer
 
@@ -61,4 +68,9 @@ def ensure_approved(
     ):
         approve(cluster, remote)
         return
-    raise SyncNotApprovedError(f"Sync to {cluster}:{remote} was not approved.")
+    raise SyncNotApprovedError(
+        f"Sync to {cluster}:{remote} was not approved.",
+        cluster=cluster,
+        local=local,
+        remote=remote,
+    )

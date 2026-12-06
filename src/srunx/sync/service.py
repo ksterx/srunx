@@ -27,6 +27,7 @@ from pathlib import Path
 from srunx.common.config import SyncDefaults
 from srunx.common.logging import get_logger
 from srunx.ssh.core.config import MountConfig, ServerProfile
+from srunx.sync.errors import SyncAbortedError
 from srunx.sync.lock import acquire_sync_lock
 from srunx.sync.mount_helpers import (
     build_rsync_client,
@@ -36,16 +37,15 @@ from srunx.sync.mount_helpers import (
 )
 from srunx.sync.owner_marker import OwnerMismatch, check_owner, write_owner_marker
 
+__all__ = [
+    "SyncAbortedError",
+    "SyncOutcome",
+    "ensure_mount_synced",
+    "is_dirty_git_worktree",
+    "mount_sync_session",
+]
+
 logger = get_logger(__name__)
-
-
-class SyncAbortedError(RuntimeError):
-    """Raised when sync is refused — the CLI should abort submission.
-
-    Subclassing :class:`RuntimeError` keeps it distinct from the
-    underlying ``subprocess.CalledProcessError`` / rsync failures, so
-    the CLI layer can pick an appropriate exit code and message.
-    """
 
 
 @dataclass(frozen=True)
@@ -162,14 +162,10 @@ def mount_sync_session(
     sync_required = sync_required and mount.sync
     warnings: list[str] = []
     if sync_required:
-        from srunx.sync.approval import SyncNotApprovedError, ensure_approved
+        from srunx.sync.approval import ensure_approved
 
-        try:
-            ensure_approved(
-                profile_name, mount.local, mount.remote, assume_yes=assume_yes
-            )
-        except SyncNotApprovedError as exc:
-            raise SyncAbortedError(str(exc)) from exc
+        # Raises the structured SyncNotApprovedError (a SyncAbortedError).
+        ensure_approved(profile_name, mount.local, mount.remote, assume_yes=assume_yes)
         local_root = Path(mount.local).expanduser()
         if config.warn_dirty or config.require_clean:
             dirty, summary = is_dirty_git_worktree(local_root)

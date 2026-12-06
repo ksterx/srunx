@@ -256,7 +256,9 @@ class TestErrorFromException:
         from srunx.sync.lock import SyncLockTimeoutError
         from srunx.sync.service import SyncAbortedError
 
-        assert self._map(SyncNotApprovedError("x"))["error_code"] == "needs_approval"
+        r = self._map(SyncNotApprovedError("x", cluster="c", local="/l", remote="/r"))
+        assert r["error_code"] == "needs_approval"
+        assert r["target"] == {"cluster": "c", "local": "/l", "remote": "/r"}
         r = self._map(SyncLockTimeoutError(Path("/tmp/l.lock"), 1.0))
         assert r["error_code"] == "lock_timeout"
         assert r["lock_path"] == "/tmp/l.lock"

@@ -70,7 +70,11 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     if isinstance(exc, SbatchUsageError):
         return err(message, code="usage_error", param=hint)
     if isinstance(exc, SyncNotApprovedError):
-        return err(message, code="needs_approval")
+        return err(
+            message,
+            code="needs_approval",
+            target={"cluster": exc.cluster, "local": exc.local, "remote": exc.remote},
+        )
     if isinstance(exc, SyncLockTimeoutError):
         return err(message, code="lock_timeout", lock_path=str(exc.lock_path))
     if isinstance(exc, SyncAbortedError):
