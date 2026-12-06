@@ -9,7 +9,7 @@ explicit ``project`` root instead of guessing from the server's cwd.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from srunx.common.config import project_scope
@@ -17,6 +17,7 @@ from srunx.common.logging import get_logger
 from srunx.transport import (
     ResolvedTransport,
     TransportPolicy,
+    open_transport,
     resolve_transport,
 )
 
@@ -71,3 +72,23 @@ def mcp_transport(
                         logger.debug(
                             "MCP SSH adapter disconnect failed (non-fatal): {}", exc
                         )
+
+
+def open_mcp_transport(
+    cluster: str | None,
+) -> tuple[ResolvedTransport, Callable[[], None]]:
+    """Open a transport for an async tool that outlives one worker-thread hop.
+
+    Same policy as :func:`mcp_transport` (explicit cluster only, no banner,
+    ``submission_source='mcp'``), but enters no ``ContextVar`` scope, so the
+    result can be used across ``await`` points and from worker threads. The
+    caller must call the returned ``close`` (idempotent, never raises); it
+    also disconnects the SSH adapter. Blocks while connecting: call it from a
+    worker thread.
+    """
+    return open_transport(
+        cluster=cluster,
+        banner=False,
+        submission_source="mcp",
+        policy=MCP_POLICY,
+    )

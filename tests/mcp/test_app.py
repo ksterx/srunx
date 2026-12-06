@@ -63,3 +63,92 @@ class TestBlockingTool:
 
         anyio.run(main)
         assert seen["tool"] != seen["loop"]
+
+
+class TestToolsDoNotBlock:
+    """A pending wait must not stop the server answering other tool calls."""
+
+    def test_second_call_returns_while_wait_for_job_is_pending(self):
+        import time
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock, patch
+
+        from srunx.mcp import server  # noqa: F401 - registers every tool
+        from srunx.slurm.protocols import JobSnapshot
+
+        wait_rt = MagicMock()
+        wait_rt.transport_type = "ssh"
+        wait_rt.job_ops.queue_by_ids.side_effect = lambda ids: {
+            ids[0]: JobSnapshot(status="RUNNING")
+        }
+        polls = {"n": 0}
+        orig = wait_rt.job_ops.queue_by_ids.side_effect
+
+        def counting(ids):
+            polls["n"] += 1
+            return orig(ids)
+
+        wait_rt.job_ops.queue_by_ids.side_effect = counting
+
+        status_rt = MagicMock()
+        status_rt.transport_type = "ssh"
+        job = MagicMock()
+        job.name = "j"
+        job.job_id = "5"
+        job._status.value = "RUNNING"
+        del job.script_path
+        del job.command
+        for attr in (
+            "partition",
+            "user",
+            "elapsed_time",
+            "nodes",
+            "nodelist",
+            "cpus",
+            "gpus",
+        ):
+            setattr(job, attr, None)
+        status_rt.job_ops.status.return_value = job
+
+        @contextmanager
+        def fake_transport(cluster, **kw):
+            # A slow, blocking cluster call: it must run off the event loop.
+            time.sleep(0.2)
+            yield status_rt
+
+        finished: dict[str, float] = {}
+
+        async def main() -> None:
+            async def wait_call() -> None:
+                await mcp.call_tool(
+                    "wait_for_job",
+                    {
+                        "job_id": "5",
+                        "cluster": "c",
+                        "timeout_seconds": 30,
+                        "interval_seconds": 1,
+                    },
+                )
+                finished["wait"] = time.monotonic()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(wait_call)
+                while polls["n"] == 0:  # the wait is now in flight
+                    await anyio.sleep(0.01)
+                with anyio.fail_after(5):
+                    await mcp.call_tool(
+                        "get_job_status", {"job_id": "5", "cluster": "c"}
+                    )
+                finished["second"] = time.monotonic()
+                assert "wait" not in finished
+                tg.cancel_scope.cancel()
+
+        with (
+            patch(
+                "srunx.mcp.tools.jobs.open_mcp_transport",
+                lambda cluster: (wait_rt, lambda: None),
+            ),
+            patch("srunx.mcp.tools.jobs.mcp_transport", fake_transport),
+        ):
+            anyio.run(main)
+        assert "second" in finished and "wait" not in finished

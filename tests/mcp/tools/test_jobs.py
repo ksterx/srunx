@@ -1472,3 +1472,107 @@ class TestListJobsFilters:
         result = self._run(rt, include=["("])
         assert result["success"] is False
         assert result["error_code"] == "usage_error"
+
+
+class TestWaitForJob:
+    """wait_for_job: bounded, async, array ids pass through (REQ-G5)."""
+
+    @staticmethod
+    def _open(statuses, closed=None):
+        from srunx.slurm.protocols import JobSnapshot
+
+        it = iter(statuses)
+        last = {"v": statuses[-1]}
+
+        def query_by_ids(ids):
+            try:
+                last["v"] = next(it)
+            except StopIteration:
+                pass
+            return {ids[0]: JobSnapshot(status=last["v"])}
+
+        rt = _make_rt("ssh")
+        rt.job_ops.queue_by_ids.side_effect = query_by_ids
+
+        def open_(cluster):
+            return rt, (lambda: closed.append(cluster) if closed is not None else None)
+
+        return rt, open_
+
+    @staticmethod
+    def _call(**kw):
+        import anyio
+
+        from srunx.mcp.tools.jobs import wait_for_job
+
+        async def main():
+            return await wait_for_job(**kw)
+
+        return anyio.run(main)
+
+    def test_returns_at_terminal_state_and_closes_transport(self):
+        closed: list = []
+        rt, open_ = self._open(["COMPLETED"], closed)
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(job_id="123_4", cluster="prod", timeout_seconds=5)
+        assert result["success"] is True
+        assert (result["job_id"], result["status"]) == ("123_4", "COMPLETED")
+        assert result["terminal"] is True and result["timed_out"] is False
+        rt.job_ops.queue_by_ids.assert_called_with(["123_4"])
+        assert closed == ["prod"]
+
+    def test_timeout_returns_last_state(self):
+        rt, open_ = self._open(["RUNNING"])
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(job_id="9", cluster="prod", timeout_seconds=0)
+        assert result["success"] is True
+        assert result["timed_out"] is True and result["terminal"] is False
+        assert result["status"] == "RUNNING"
+
+    def test_polls_until_terminal(self):
+        rt, open_ = self._open(["PENDING", "COMPLETED"])
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(
+                job_id="9", cluster="prod", timeout_seconds=30, interval_seconds=1
+            )
+        assert result["status"] == "COMPLETED"
+        assert rt.job_ops.queue_by_ids.call_count == 2
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"timeout_seconds": 1801},
+            {"timeout_seconds": -1},
+            {"interval_seconds": 0},
+            {"job_id": "12a"},
+        ],
+    )
+    def test_bad_arguments_are_usage_errors_and_open_nothing(self, kw):
+        opened: list = []
+
+        def open_(cluster):
+            opened.append(cluster)
+            raise AssertionError("must not open")
+
+        args = {"job_id": "9", "cluster": "prod", "timeout_seconds": 1}
+        args.update(kw)
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(**args)
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+        assert opened == []
+
+    def test_missing_cluster_is_usage_error(self):
+        result = self._call(job_id="9", cluster=None, timeout_seconds=1)
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+
+    def test_transport_failure_is_reported(self):
+        from srunx.common.exceptions import TransportError
+
+        def open_(cluster):
+            raise TransportError("ssh down")
+
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(job_id="9", cluster="prod", timeout_seconds=1)
+        assert result["error_code"] == "submit_failed"

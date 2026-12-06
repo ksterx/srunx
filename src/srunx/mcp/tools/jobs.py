@@ -17,7 +17,7 @@ from typing import Any
 from srunx.common.config import SrunxConfig, apply_unset, load_settings
 from srunx.common.logging import get_logger
 from srunx.domain import Job
-from srunx.mcp.app import blocking_tool
+from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     err,
     error_from_exception,
@@ -25,7 +25,7 @@ from srunx.mcp.helpers import (
     ok,
     validate_job_id,
 )
-from srunx.mcp.transport import mcp_transport
+from srunx.mcp.transport import mcp_transport, open_mcp_transport
 from srunx.runtime.sbatch.errors import SbatchUsageError
 from srunx.runtime.sbatch.plan import plan_sbatch, render_plan_script
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
@@ -37,6 +37,7 @@ from srunx.slurm.queue_filters import (
     filter_by_job_ids,
     filter_queue_jobs,
 )
+from srunx.slurm.waits import MAX_WAIT_SECONDS, wait_for_terminal
 from srunx.sync import approval
 from srunx.sync.errors import SyncNotApprovedError
 from srunx.transport import slurm_runner_for
@@ -483,6 +484,70 @@ def get_job_status(job_id: str, cluster: str | None = None) -> dict[str, Any]:
                 data["name"] = snap.name
             # job_to_dict already carries job_id; don't double-pass it.
             return ok(**data)
+    except Exception as e:
+        return error_from_exception(e)
+
+
+@mcp.tool()
+async def wait_for_job(
+    job_id: str,
+    cluster: str | None = None,
+    timeout_seconds: float = 60,
+    interval_seconds: float = 10,
+) -> dict[str, Any]:
+    """Wait (bounded) until a job reaches a terminal state.
+
+    Returns as soon as the job is COMPLETED / FAILED / CANCELLED / TIMEOUT /
+    NODE_FAIL / PREEMPTED / OUT_OF_MEMORY. At ``timeout_seconds`` it returns
+    the last observed status with ``timed_out: true`` (call again to keep
+    waiting). ``UNKNOWN`` and a job SLURM cannot see yet are not terminal.
+    The server keeps answering other tool calls while this waits.
+
+    Args:
+        job_id: SLURM job ID (array task ids like ``123_4`` allowed).
+        cluster: Cluster name (required; see ``list_clusters``).
+        timeout_seconds: How long to wait, 0 to 1800 (default 60).
+        interval_seconds: Seconds between polls, at least 1 (default 10).
+    """
+    import anyio
+    import anyio.to_thread
+
+    try:
+        job_id = validate_job_id(job_id)
+        if not 0 <= timeout_seconds <= MAX_WAIT_SECONDS:
+            raise ValueError(
+                f"timeout_seconds must be between 0 and {MAX_WAIT_SECONDS}"
+            )
+        if interval_seconds < 1:
+            raise ValueError("interval_seconds must be at least 1")
+
+        # Connecting blocks, so it happens in a worker thread; the transport
+        # then stays open for the whole wait (no ContextVar scope involved).
+        rt, close = await anyio.to_thread.run_sync(open_mcp_transport, cluster)
+        try:
+
+            job_ops: Any = rt.job_ops  # queue_by_ids is on Client, not the Protocol
+
+            def query() -> JobSnapshot | None:
+                snap = job_ops.queue_by_ids([job_id]).get(job_id)
+                return snap if isinstance(snap, JobSnapshot) else None
+
+            outcome = await wait_for_terminal(
+                query,
+                job_id,
+                timeout=timeout_seconds,
+                interval=interval_seconds,
+            )
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(close)
+        return ok(
+            job_id=outcome.job_id,
+            status=outcome.status,
+            terminal=outcome.terminal,
+            timed_out=outcome.timed_out,
+            elapsed_seconds=round(outcome.elapsed_seconds, 1),
+        )
     except Exception as e:
         return error_from_exception(e)
 
