@@ -120,7 +120,7 @@ _SCONTROL_EXITCODE_RE = re.compile(r"ExitCode=(\d+):(\d+)")
 # Matches a SLURM job id (optionally with array / step suffix). Shared by
 # the 3-stage status-query helper so both the facade and the component
 # class reject shell-unsafe input identically.
-_JOB_ID_RE = re.compile(r"^[0-9]+([._][A-Za-z0-9_-]+)?$")
+_JOB_ID_RE = re.compile(r"[0-9]+([._][A-Za-z0-9_-]+)?")
 
 
 def quote_shell_path(path: str) -> str:
@@ -216,7 +216,7 @@ def query_slurm_job_state(
     for the critical post-completion window.
     """
     try:
-        if not _JOB_ID_RE.match(job_id):
+        if not _JOB_ID_RE.fullmatch(job_id):
             logger.error(f"Invalid job_id format: {job_id!r}")
             return "ERROR"
 

@@ -4,6 +4,7 @@ import paramiko
 
 from srunx.ssh.core.utils import (
     configure_host_key_verification,
+    query_slurm_job_state,
     quote_shell_path,
 )
 
@@ -86,3 +87,19 @@ class TestKnownHostsOverride:
         reloaded = paramiko.HostKeys(str(known))
         assert reloaded.lookup("other") is not None
         assert reloaded.lookup("compute.1") is not None
+
+
+class TestQuerySlurmJobStateIdValidation:
+    def test_trailing_newline_rejected_before_any_command(self) -> None:
+        calls: list[str] = []
+
+        def execute(cmd: str) -> tuple[str, str, int]:
+            calls.append(cmd)
+            return "", "", 0
+
+        class _Log:
+            def error(self, *args: object, **kwargs: object) -> None:
+                pass
+
+        assert query_slurm_job_state("123\n", execute, _Log()) == "ERROR"
+        assert calls == []
