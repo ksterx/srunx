@@ -1072,7 +1072,7 @@ class LocalClient:
         except Exception as e:
             console.print(f"[red]❌ Error reading log file: {e}[/red]")
 
-    def _get_job_gpu_count(self, job_id: int) -> int | None:
+    def _get_job_gpu_count(self, job_id: str) -> int | None:
         """
         Get GPU count for a job by parsing scontrol output.
 

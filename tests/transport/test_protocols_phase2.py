@@ -25,19 +25,25 @@ class TestSlurmProtocolCompliance:
 
     def test_status_delegates_to_retrieve(self) -> None:
         """``status`` is a thin alias for ``retrieve`` on the happy path."""
+        from srunx.domain import BaseJob
+
         s = Slurm()
-        with patch.object(s, "retrieve", return_value="mock_result") as m:
-            assert s.status(12345) == "mock_result"
-            m.assert_called_once_with(12345)
+        job = BaseJob(name="j", job_id="12345")
+        with patch.object(s, "retrieve", return_value=job) as m:
+            assert s.status("12345") is job
+            m.assert_called_once_with("12345")
 
     def test_status_wraps_unknown_id_into_job_not_found(self) -> None:
         """``retrieve`` raises ValueError on missing jobs; status converts it."""
         from srunx.common.exceptions import JobNotFoundError
 
         s = Slurm()
-        with patch.object(s, "retrieve", side_effect=ValueError("no such job")):
+        with (
+            patch.object(s, "retrieve", side_effect=ValueError("no such job")),
+            patch.object(s, "queue_by_ids", return_value={}),
+        ):
             with pytest.raises(JobNotFoundError):
-                s.status(99999)
+                s.status("99999")
 
 
 class TestSlurmTailLogIncremental:
@@ -45,7 +51,7 @@ class TestSlurmTailLogIncremental:
         """If the log file doesn't exist yet, return empty LogChunk at same offset."""
         s = Slurm()
         with patch.object(Slurm, "_find_log_paths", return_value=(None, None)):
-            chunk = s.tail_log_incremental(job_id=1, stdout_offset=0, stderr_offset=0)
+            chunk = s.tail_log_incremental(job_id=1, stdout_offset=0, stderr_offset=0)  # type: ignore[arg-type]
             assert isinstance(chunk, LogChunk)
             assert chunk.stdout == ""
             assert chunk.stderr == ""
@@ -59,7 +65,7 @@ class TestSlurmTailLogIncremental:
         s = Slurm()
         with patch.object(Slurm, "_find_log_paths", return_value=(str(log), str(log))):
             # Fresh read: offset 0 → all bytes.
-            chunk = s.tail_log_incremental(job_id=1, stdout_offset=0, stderr_offset=0)
+            chunk = s.tail_log_incremental(job_id=1, stdout_offset=0, stderr_offset=0)  # type: ignore[arg-type]
             assert chunk.stdout == "line1\nline2\n"
             assert chunk.stdout_offset == len(b"line1\nline2\n")
             # When stderr is the same path as stdout, we don't double-count.
@@ -70,7 +76,7 @@ class TestSlurmTailLogIncremental:
         """Return value is a Pydantic LogChunk, not a tuple or dict."""
         s = Slurm()
         with patch.object(Slurm, "_find_log_paths", return_value=(None, None)):
-            chunk = s.tail_log_incremental(job_id=1)
+            chunk = s.tail_log_incremental(job_id=1)  # type: ignore[arg-type]
         assert isinstance(chunk, LogChunk)
 
 
@@ -113,13 +119,13 @@ class TestSlurmSSHClientProtocolCompliance:
         with patch.object(
             SlurmSSHClient,
             "queue_by_ids",
-            return_value={99: JobSnapshot(status="RUNNING")},
+            return_value={"99": JobSnapshot(status="RUNNING")},
         ):
             # Bypass __init__ entirely — we only test the status() path shape.
             adapter = SlurmSSHClient.__new__(SlurmSSHClient)
-            result = adapter.status(99)
+            result = adapter.status("99")
         assert isinstance(result, BaseJob)
-        assert result.job_id == 99
+        assert result.job_id == "99"
         assert result._status == JobStatus.RUNNING
 
     def test_ssh_adapter_status_raises_job_not_found(self) -> None:
@@ -130,7 +136,7 @@ class TestSlurmSSHClientProtocolCompliance:
         with patch.object(SlurmSSHClient, "queue_by_ids", return_value={}):
             adapter = SlurmSSHClient.__new__(SlurmSSHClient)
             with pytest.raises(JobNotFoundError):
-                adapter.status(99999)
+                adapter.status("99999")
 
     def test_ssh_adapter_queue_returns_list_base_job(self) -> None:
         """``queue`` adapts active-squeue dicts into Pydantic BaseJob instances.
@@ -169,7 +175,7 @@ class TestSlurmSSHClientProtocolCompliance:
         assert isinstance(out, list)
         assert len(out) == 1
         assert isinstance(out[0], BaseJob)
-        assert out[0].job_id == 101
+        assert out[0].job_id == "101"
         assert out[0]._status == JobStatus.RUNNING
         # Regression guard — queue must NOT pull the sacct merge path.
         list_jobs_mock.assert_not_called()
@@ -186,7 +192,9 @@ class TestSlurmSSHClientProtocolCompliance:
         ):
             adapter = SlurmSSHClient.__new__(SlurmSSHClient)
             chunk = adapter.tail_log_incremental(
-                job_id=1, stdout_offset=0, stderr_offset=0
+                job_id=1,  # type: ignore[arg-type]
+                stdout_offset=0,
+                stderr_offset=0,  # type: ignore[arg-type]
             )
         assert isinstance(chunk, LogChunk)
         assert chunk.stdout == "stdout bytes"

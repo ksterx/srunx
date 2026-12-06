@@ -96,7 +96,7 @@ def test_submit_via_snapshot_creates_readonly_tree_and_binds_lease(
         seen["remote_path"] = remote_path
         seen["kw"] = kw
         seen["env"] = dict(callbacks_job.environment.env_vars)
-        callbacks_job.job_id = 4242
+        callbacks_job.job_id = "4242"
         return callbacks_job
 
     rt = MagicMock()
@@ -137,4 +137,4 @@ def test_submit_via_snapshot_creates_readonly_tree_and_binds_lease(
     assert bound["lease_id"] == seen["during"]["lease_id"]
     assert bound["sha"] == plan.sha
     assert not list(remote_root.glob("*/.lock"))
-    assert submitted.job_id == 4242
+    assert submitted.job_id == "4242"

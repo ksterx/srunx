@@ -131,7 +131,7 @@ class _FakeExecutor:
         submission_context: object = None,
     ) -> RunnableJobType:
         self.calls.append(job.name)
-        job.job_id = 999
+        job.job_id = "999"
         job._status = self.final_status
         return job
 

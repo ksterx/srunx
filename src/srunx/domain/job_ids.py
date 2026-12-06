@@ -39,6 +39,11 @@ def base_job_id(job_id: str) -> str:
     return job_id.split("_", 1)[0]
 
 
+def has_positive_base(job_id: str) -> bool:
+    """True when the base id is greater than zero (``"0"`` / ``"00_1"`` are not)."""
+    return base_job_id(job_id).strip("0") != ""
+
+
 def array_task(job_id: str) -> str | None:
     """``"123_4"`` -> ``"4"``, ``"123_[1-5]"`` -> ``"[1-5]"``, ``"123"`` -> ``None``."""
     _, sep, task = job_id.partition("_")

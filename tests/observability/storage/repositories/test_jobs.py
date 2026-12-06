@@ -30,7 +30,7 @@ def repo(conn: sqlite3.Connection) -> JobRepository:
 
 def test_record_submission_roundtrip(repo: JobRepository) -> None:
     row_id = repo.record_submission(
-        job_id=101,
+        job_id=101,  # type: ignore[arg-type]
         name="train",
         status="PENDING",
         submission_source="cli",
@@ -46,7 +46,7 @@ def test_record_submission_roundtrip(repo: JobRepository) -> None:
     )
     assert row_id > 0
 
-    job = repo.get(101, scheduler_key="local")
+    job = repo.get(101, scheduler_key="local")  # type: ignore[arg-type]
     assert job is not None
     assert job.job_id == "101"
     assert job.name == "train"
@@ -72,19 +72,22 @@ def test_record_submission_duplicate_job_id_is_noop(
     ``lastrowid=0`` and can decide explicitly what to do.
     """
     first_row_id = repo.record_submission(
-        job_id=202, name="first", status="PENDING", submission_source="web"
+        job_id=202,  # type: ignore[arg-type]
+        name="first",
+        status="PENDING",
+        submission_source="web",  # type: ignore[arg-type]
     )
     assert first_row_id > 0
 
     second_row_id = repo.record_submission(
-        job_id=202,
+        job_id=202,  # type: ignore[arg-type]
         name="second",
         status="RUNNING",
         submission_source="workflow",
     )
     assert second_row_id == 0  # INSERT OR IGNORE → no row inserted
 
-    job = repo.get(202, scheduler_key="local")
+    job = repo.get(202, scheduler_key="local")  # type: ignore[arg-type]
     assert job is not None
     # Original fields preserved — not clobbered to "second" / RUNNING.
     assert job.name == "first"
@@ -102,7 +105,10 @@ def test_record_submission_ignore_preserves_fk_references(
     preserves.
     """
     repo.record_submission(
-        job_id=210, name="fk-test", status="PENDING", submission_source="web"
+        job_id=210,  # type: ignore[arg-type]
+        name="fk-test",
+        status="PENDING",
+        submission_source="web",  # type: ignore[arg-type]
     )
     # Resolve the jobs.id (AUTOINCREMENT PK) so the transition points
     # at the correct V5 FK target.
@@ -121,7 +127,7 @@ def test_record_submission_ignore_preserves_fk_references(
 
     # A second (spurious) record_submission for the same job_id.
     repo.record_submission(
-        job_id=210,
+        job_id=210,  # type: ignore[arg-type]
         name="fk-test",
         status="PENDING",
         submission_source="web",
@@ -136,17 +142,20 @@ def test_record_submission_ignore_preserves_fk_references(
 
 def test_update_status_fills_optional_fields(repo: JobRepository) -> None:
     repo.record_submission(
-        job_id=303, name="j", status="PENDING", submission_source="web"
+        job_id=303,  # type: ignore[arg-type]
+        name="j",
+        status="PENDING",
+        submission_source="web",  # type: ignore[arg-type]
     )
     updated = repo.update_status(
-        303,
+        303,  # type: ignore[arg-type]
         "RUNNING",
         scheduler_key="local",
         started_at="2026-04-19T01:00:00.000Z",
         nodelist="node01",
     )
     assert updated is True
-    job = repo.get(303, scheduler_key="local")
+    job = repo.get(303, scheduler_key="local")  # type: ignore[arg-type]
     assert job is not None
     assert job.status == "RUNNING"
     assert job.nodelist == "node01"
@@ -154,25 +163,25 @@ def test_update_status_fills_optional_fields(repo: JobRepository) -> None:
 
 
 def test_update_status_returns_false_for_missing(repo: JobRepository) -> None:
-    assert repo.update_status(99999, "RUNNING", scheduler_key="local") is False
+    assert repo.update_status(99999, "RUNNING", scheduler_key="local") is False  # type: ignore[arg-type]
 
 
 def test_update_completion_computes_duration(repo: JobRepository) -> None:
     repo.record_submission(
-        job_id=404,
+        job_id=404,  # type: ignore[arg-type]
         name="t",
         status="PENDING",
         submission_source="cli",
         submitted_at="2026-04-19T10:00:00.000Z",
     )
     ok = repo.update_completion(
-        404,
+        404,  # type: ignore[arg-type]
         "COMPLETED",
         completed_at="2026-04-19T11:00:00.000Z",
         scheduler_key="local",
     )
     assert ok is True
-    job = repo.get(404, scheduler_key="local")
+    job = repo.get(404, scheduler_key="local")  # type: ignore[arg-type]
     assert job is not None
     assert job.status == "COMPLETED"
     assert job.duration_secs == 3600
@@ -182,10 +191,13 @@ def test_update_completion_defaults_completed_at_to_now(
     repo: JobRepository,
 ) -> None:
     repo.record_submission(
-        job_id=405, name="t", status="PENDING", submission_source="cli"
+        job_id=405,  # type: ignore[arg-type]
+        name="t",
+        status="PENDING",
+        submission_source="cli",  # type: ignore[arg-type]
     )
-    assert repo.update_completion(405, "COMPLETED", scheduler_key="local") is True
-    job = repo.get(405, scheduler_key="local")
+    assert repo.update_completion(405, "COMPLETED", scheduler_key="local") is True  # type: ignore[arg-type]
+    job = repo.get(405, scheduler_key="local")  # type: ignore[arg-type]
     assert job is not None and job.completed_at is not None
 
 
@@ -197,14 +209,14 @@ def test_list_all_orders_and_filters(repo: JobRepository) -> None:
     )
     for jid in (501, 502, 503):
         repo.record_submission(
-            job_id=jid,
+            job_id=jid,  # type: ignore[arg-type]
             name=f"j{jid}",
             status="PENDING",
             submission_source="cli",
             submitted_at=f"2026-04-19T0{jid - 500}:00:00.000Z",
         )
     repo.record_submission(
-        job_id=504,
+        job_id=504,  # type: ignore[arg-type]
         name="w",
         status="PENDING",
         submission_source="workflow",
@@ -223,7 +235,7 @@ def test_list_all_orders_and_filters(repo: JobRepository) -> None:
 def test_list_all_respects_limit_and_offset(repo: JobRepository) -> None:
     for jid in range(601, 606):
         repo.record_submission(
-            job_id=jid,
+            job_id=jid,  # type: ignore[arg-type]
             name=f"j{jid}",
             status="PENDING",
             submission_source="cli",
@@ -238,14 +250,14 @@ def test_list_all_respects_limit_and_offset(repo: JobRepository) -> None:
 def test_count_by_status_in_range(repo: JobRepository) -> None:
     for jid, status in [(701, "COMPLETED"), (702, "COMPLETED"), (703, "FAILED")]:
         repo.record_submission(
-            job_id=jid,
+            job_id=jid,  # type: ignore[arg-type]
             name=f"j{jid}",
             status=status,
             submission_source="cli",
             submitted_at="2026-04-19T12:00:00.000Z",
         )
     repo.record_submission(
-        job_id=704,
+        job_id=704,  # type: ignore[arg-type]
         name="j704",
         status="COMPLETED",
         submission_source="cli",
@@ -260,14 +272,14 @@ def test_count_by_status_in_range(repo: JobRepository) -> None:
 
 def test_count_by_status_in_range_filters_statuses(repo: JobRepository) -> None:
     repo.record_submission(
-        job_id=801,
+        job_id=801,  # type: ignore[arg-type]
         name="a",
         status="COMPLETED",
         submission_source="cli",
         submitted_at="2026-04-19T00:00:00Z",
     )
     repo.record_submission(
-        job_id=802,
+        job_id=802,  # type: ignore[arg-type]
         name="b",
         status="FAILED",
         submission_source="cli",
@@ -291,14 +303,14 @@ def test_count_by_status_in_range_uses_timestamp_field(repo: JobRepository) -> N
     # Submitted long ago, completed inside the window → counted under
     # completed_at, missed under submitted_at.
     repo.record_submission(
-        job_id=901,
+        job_id=901,  # type: ignore[arg-type]
         name="long_running",
         status="COMPLETED",
         submission_source="cli",
         submitted_at="2026-01-01T00:00:00Z",
     )
     repo.update_status(
-        901,
+        901,  # type: ignore[arg-type]
         "COMPLETED",
         scheduler_key="local",
         completed_at="2026-04-19T12:00:00Z",
@@ -307,7 +319,7 @@ def test_count_by_status_in_range_uses_timestamp_field(repo: JobRepository) -> N
     # Submitted inside the window, not yet completed → excluded under
     # completed_at because ``completed_at >= ?`` is false when it's NULL.
     repo.record_submission(
-        job_id=902,
+        job_id=902,  # type: ignore[arg-type]
         name="still_running",
         status="RUNNING",
         submission_source="cli",
@@ -345,14 +357,17 @@ def test_count_by_status_in_range_rejects_bad_field(repo: JobRepository) -> None
 
 def test_delete_existing_returns_true(repo: JobRepository) -> None:
     repo.record_submission(
-        job_id=901, name="t", status="PENDING", submission_source="cli"
+        job_id=901,  # type: ignore[arg-type]
+        name="t",
+        status="PENDING",
+        submission_source="cli",  # type: ignore[arg-type]
     )
-    assert repo.delete(901, scheduler_key="local") is True
-    assert repo.get(901, scheduler_key="local") is None
+    assert repo.delete(901, scheduler_key="local") is True  # type: ignore[arg-type]
+    assert repo.get(901, scheduler_key="local") is None  # type: ignore[arg-type]
 
 
 def test_delete_missing_returns_false(repo: JobRepository) -> None:
-    assert repo.delete(99999, scheduler_key="local") is False
+    assert repo.delete(99999, scheduler_key="local") is False  # type: ignore[arg-type]
 
 
 class TestStringJobIds:

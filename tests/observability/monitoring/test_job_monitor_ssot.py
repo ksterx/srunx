@@ -94,7 +94,7 @@ def test_transitions_recorded_with_cli_monitor_source(
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
-    monitor = JobMonitor(job_ids=[job_id], client=client, transition_repo=repo)
+    monitor = JobMonitor(job_ids=[job_id], client=client, transition_repo=repo)  # type: ignore[list-item]
 
     _drive_states(
         monitor,
@@ -102,7 +102,7 @@ def test_transitions_recorded_with_cli_monitor_source(
         iter([JobStatus.PENDING, JobStatus.RUNNING, JobStatus.COMPLETED]),
     )
 
-    history = repo.history_for_job(job_id, scheduler_key="local")
+    history = repo.history_for_job(job_id, scheduler_key="local")  # type: ignore[arg-type]
     # First observation (previous=None) is NOT recorded; only the real
     # transitions are persisted.
     assert [(t.from_status, t.to_status) for t in history] == [
@@ -120,11 +120,11 @@ def test_first_observation_is_not_recorded(
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
-    monitor = JobMonitor(job_ids=[job_id], client=client, transition_repo=repo)
+    monitor = JobMonitor(job_ids=[job_id], client=client, transition_repo=repo)  # type: ignore[list-item]
 
     _drive_states(monitor, client, iter([JobStatus.PENDING]))
 
-    assert repo.history_for_job(job_id, scheduler_key="local") == []
+    assert repo.history_for_job(job_id, scheduler_key="local") == []  # type: ignore[arg-type]
 
 
 def test_duplicate_status_does_not_produce_extra_rows(
@@ -135,7 +135,7 @@ def test_duplicate_status_does_not_produce_extra_rows(
     _seed_job(db_conn, job_id)
 
     client = MagicMock()
-    monitor = JobMonitor(job_ids=[job_id], client=client, transition_repo=repo)
+    monitor = JobMonitor(job_ids=[job_id], client=client, transition_repo=repo)  # type: ignore[list-item]
 
     _drive_states(
         monitor,
@@ -151,7 +151,7 @@ def test_duplicate_status_does_not_produce_extra_rows(
         ),
     )
 
-    history = repo.history_for_job(job_id, scheduler_key="local")
+    history = repo.history_for_job(job_id, scheduler_key="local")  # type: ignore[arg-type]
     assert [(t.from_status, t.to_status) for t in history] == [
         ("PENDING", "RUNNING"),
         ("RUNNING", "COMPLETED"),
@@ -166,7 +166,7 @@ def test_multiple_jobs_tracked_independently(
     _seed_job(db_conn, 200)
 
     client = MagicMock()
-    monitor = JobMonitor(job_ids=[100, 200], client=client, transition_repo=repo)
+    monitor = JobMonitor(job_ids=[100, 200], client=client, transition_repo=repo)  # type: ignore[list-item]
 
     # Per-cycle statuses: job 100 goes PENDING->RUNNING->COMPLETED,
     # job 200 stays PENDING then jumps straight to FAILED.
@@ -183,8 +183,8 @@ def test_multiple_jobs_tracked_independently(
         )
         monitor._notify_callbacks("state_changed")
 
-    hist_100 = repo.history_for_job(100, scheduler_key="local")
-    hist_200 = repo.history_for_job(200, scheduler_key="local")
+    hist_100 = repo.history_for_job(100, scheduler_key="local")  # type: ignore[arg-type]
+    hist_200 = repo.history_for_job(200, scheduler_key="local")  # type: ignore[arg-type]
 
     assert [(t.from_status, t.to_status) for t in hist_100] == [
         ("PENDING", "RUNNING"),
@@ -217,7 +217,7 @@ def test_no_repo_injected_no_writes_no_errors(
 
     client = MagicMock()
     # Deliberately omit ``transition_repo`` — default is None.
-    monitor = JobMonitor(job_ids=[job_id], client=client)
+    monitor = JobMonitor(job_ids=[job_id], client=client)  # type: ignore[list-item]
 
     # Should not raise even with callbacks absent and real transitions.
     _drive_states(
@@ -227,7 +227,7 @@ def test_no_repo_injected_no_writes_no_errors(
     )
 
     # Only the terminal transition is mirrored by the history dual-write.
-    history = repo.history_for_job(job_id, scheduler_key="local")
+    history = repo.history_for_job(job_id, scheduler_key="local")  # type: ignore[arg-type]
     assert [(t.from_status, t.to_status) for t in history] == [
         (None, "COMPLETED"),
     ]
@@ -251,7 +251,7 @@ def test_repo_insert_failure_is_logged_and_monitor_continues() -> None:
     callback = MagicMock()
     client = MagicMock()
     monitor = JobMonitor(
-        job_ids=[777],
+        job_ids=[777],  # type: ignore[list-item]
         client=client,
         callbacks=[callback],
         transition_repo=failing_repo,
@@ -277,7 +277,7 @@ def test_repo_insert_called_with_expected_arguments() -> None:
     spy_repo.insert.return_value = 1
 
     client = MagicMock()
-    monitor = JobMonitor(job_ids=[321], client=client, transition_repo=spy_repo)
+    monitor = JobMonitor(job_ids=[321], client=client, transition_repo=spy_repo)  # type: ignore[list-item]
 
     _drive_states(monitor, client, iter([JobStatus.PENDING, JobStatus.RUNNING]))
 

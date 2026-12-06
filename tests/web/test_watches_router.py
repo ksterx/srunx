@@ -76,7 +76,7 @@ def _seed_job(db_path: Path, *, job_id: int = 123) -> None:
     conn = open_connection(db_path)
     try:
         JobRepository(conn).record_submission(
-            job_id=job_id,
+            job_id=job_id,  # type: ignore[arg-type]
             name=f"job_{job_id}",
             status="PENDING",
             submission_source="web",
@@ -273,7 +273,7 @@ def test_post_uses_adapter_scheduler_key(
             config={"webhook_url": "https://hooks.slack.com/services/X/Y/Z"},
         )
         JobRepository(conn).record_submission(
-            job_id=77,
+            job_id=77,  # type: ignore[arg-type]
             name="job_ssh",
             status="PENDING",
             submission_source="web",

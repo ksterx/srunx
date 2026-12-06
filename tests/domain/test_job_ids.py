@@ -56,3 +56,17 @@ class TestHelpers:
         assert is_array_range("123_[1-5]") is True
         assert is_array_range("123_4") is False
         assert is_array_range("123") is False
+
+
+class TestHasPositiveBase:
+    def test_positive(self) -> None:
+        from srunx.domain.job_ids import has_positive_base
+
+        assert has_positive_base("1") and has_positive_base("123_4")
+        assert has_positive_base("10")
+
+    def test_zero_base(self) -> None:
+        from srunx.domain.job_ids import has_positive_base
+
+        assert not has_positive_base("0")
+        assert not has_positive_base("000_4")

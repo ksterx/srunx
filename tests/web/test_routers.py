@@ -1232,22 +1232,22 @@ class TestWorkflowsRouter:
             WorkflowRunRepository(conn).update_status(run_id, "running")
             job_repo = JobRepository(conn)
             job_repo.record_submission(
-                job_id=10001,
+                job_id=10001,  # type: ignore[arg-type]
                 name="step1",
                 status="RUNNING",
                 submission_source="workflow",
                 workflow_run_id=run_id,
             )
             job_repo.record_submission(
-                job_id=10002,
+                job_id=10002,  # type: ignore[arg-type]
                 name="step2",
                 status="RUNNING",
                 submission_source="workflow",
                 workflow_run_id=run_id,
             )
             wrj_repo = WorkflowRunJobRepository(conn)
-            wrj_repo.create(run_id, "step1", job_id=10001)
-            wrj_repo.create(run_id, "step2", job_id=10002)
+            wrj_repo.create(run_id, "step1", job_id=10001)  # type: ignore[arg-type]
+            wrj_repo.create(run_id, "step2", job_id=10002)  # type: ignore[arg-type]
         finally:
             conn.close()
 

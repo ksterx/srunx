@@ -50,7 +50,7 @@ def _seed(*, endpoint_name: str = "primary", disabled: bool = False) -> tuple[in
 
         job_id = 12345
         JobRepository(conn).record_submission(
-            job_id=job_id,
+            job_id=job_id,  # type: ignore[arg-type]
             name=f"job_{job_id}",
             status="PENDING",
             submission_source="cli",
@@ -71,7 +71,7 @@ def test_happy_path_creates_watch_subscription_and_baseline(
     try:
         result = attach_job_notification(
             conn=conn,
-            job_id=job_id,
+            job_id=job_id,  # type: ignore[arg-type]
             endpoint_id=endpoint_id,
             preset="terminal",
         )
@@ -104,7 +104,8 @@ def test_happy_path_creates_watch_subscription_and_baseline(
         assert subs[0].preset == "terminal"
 
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         assert latest is not None
         assert latest.to_status == "PENDING"
@@ -120,10 +121,16 @@ def test_dedup_returns_existing_watch_subscription(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         first = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,  # type: ignore[arg-type]
+            endpoint_id=endpoint_id,
+            preset="terminal",  # type: ignore[arg-type]
         )
         second = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,  # type: ignore[arg-type]
+            endpoint_id=endpoint_id,
+            preset="terminal",  # type: ignore[arg-type]
         )
     finally:
         conn.close()
@@ -154,10 +161,16 @@ def test_dedup_scoped_by_preset(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         terminal = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,  # type: ignore[arg-type]
+            endpoint_id=endpoint_id,
+            preset="terminal",  # type: ignore[arg-type]
         )
         all_preset = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="all"
+            conn=conn,
+            job_id=job_id,  # type: ignore[arg-type]
+            endpoint_id=endpoint_id,
+            preset="all",  # type: ignore[arg-type]
         )
     finally:
         conn.close()
@@ -177,7 +190,10 @@ def test_missing_endpoint_raises(isolated_db: Path) -> None:
     try:
         with pytest.raises(EndpointNotFoundError):
             attach_job_notification(
-                conn=conn, job_id=1, endpoint_id=999, preset="terminal"
+                conn=conn,
+                job_id=1,  # type: ignore[arg-type]
+                endpoint_id=999,
+                preset="terminal",  # type: ignore[arg-type]
             )
     finally:
         conn.close()
@@ -193,7 +209,7 @@ def test_disabled_endpoint_raises(isolated_db: Path) -> None:
         with pytest.raises(EndpointDisabledError):
             attach_job_notification(
                 conn=conn,
-                job_id=job_id,
+                job_id=job_id,  # type: ignore[arg-type]
                 endpoint_id=endpoint_id,
                 preset="terminal",
             )
@@ -212,7 +228,7 @@ def test_bogus_preset_raises_invalid(isolated_db: Path) -> None:
         with pytest.raises(InvalidPresetError):
             attach_job_notification(
                 conn=conn,
-                job_id=job_id,
+                job_id=job_id,  # type: ignore[arg-type]
                 endpoint_id=endpoint_id,
                 preset="bogus",
             )
@@ -230,7 +246,7 @@ def test_digest_preset_rejected(isolated_db: Path) -> None:
         with pytest.raises(UnsupportedPresetError):
             attach_job_notification(
                 conn=conn,
-                job_id=job_id,
+                job_id=job_id,  # type: ignore[arg-type]
                 endpoint_id=endpoint_id,
                 preset="digest",
             )
@@ -252,7 +268,7 @@ def test_preserves_existing_transition(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         JobStateTransitionRepository(conn).insert(
-            job_id=job_id,
+            job_id=job_id,  # type: ignore[arg-type]
             from_status=None,
             to_status="RUNNING",
             source="poller",
@@ -264,7 +280,10 @@ def test_preserves_existing_transition(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,  # type: ignore[arg-type]
+            endpoint_id=endpoint_id,
+            preset="terminal",  # type: ignore[arg-type]
         )
     finally:
         conn.close()
@@ -272,7 +291,8 @@ def test_preserves_existing_transition(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         assert latest is not None
         assert latest.to_status == "RUNNING"
@@ -295,7 +315,7 @@ def test_scheduler_key_ssh_writes_three_segment_target_ref(
     conn = open_connection()
     try:
         JobRepository(conn).record_submission(
-            job_id=55,
+            job_id=55,  # type: ignore[arg-type]
             name="job_ssh",
             status="PENDING",
             submission_source="cli",
@@ -310,7 +330,7 @@ def test_scheduler_key_ssh_writes_three_segment_target_ref(
     try:
         result = attach_job_notification(
             conn=conn,
-            job_id=55,
+            job_id=55,  # type: ignore[arg-type]
             endpoint_id=endpoint_id,
             preset="terminal",
             scheduler_key="ssh:staging",

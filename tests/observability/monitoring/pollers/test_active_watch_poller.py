@@ -49,25 +49,29 @@ class StubSlurmClient:
         return {jid: self.responses[jid] for jid in job_ids if jid in self.responses}
 
 
-def _seed_job(conn: sqlite3.Connection, job_id: int, *, status: str = "PENDING") -> int:
+def _seed_job(
+    conn: sqlite3.Connection, job_id: int | str, *, status: str = "PENDING"
+) -> int:
     repo = JobRepository(conn)
     return repo.record_submission(
-        job_id=job_id,
+        job_id=job_id,  # type: ignore[arg-type]
         name=f"job_{job_id}",
         status=status,
         submission_source="web",
     )
 
 
-def _seed_open_job_watch(conn: sqlite3.Connection, job_id: int) -> int:
+def _seed_open_job_watch(conn: sqlite3.Connection, job_id: int | str) -> int:
     # V5+ grammar: ``job:<scheduler_key>:<id>``. Local SLURM jobs always
     # use ``scheduler_key='local'``.
     return WatchRepository(conn).create(kind="job", target_ref=f"job:local:{job_id}")
 
 
-def _seed_pending_transition(conn: sqlite3.Connection, job_id: int, status: str) -> int:
+def _seed_pending_transition(
+    conn: sqlite3.Connection, job_id: int | str, status: str
+) -> int:
     return JobStateTransitionRepository(conn).insert(
-        job_id=job_id,
+        job_id=job_id,  # type: ignore[arg-type]
         from_status=None,
         to_status=status,
         source="poller",
@@ -120,7 +124,8 @@ class TestJobTransitions:
         _run_once(poller)
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         assert len(transitions) == 2
         assert transitions[0].to_status == "PENDING"
@@ -142,7 +147,7 @@ class TestJobTransitions:
         assert event.payload.get("job_id") == str(job_id)
         assert event.payload.get("job_name") == f"job_{job_id}"
 
-        job_row = JobRepository(conn).get(job_id, scheduler_key="local")
+        job_row = JobRepository(conn).get(job_id, scheduler_key="local")  # type: ignore[arg-type]
         assert job_row is not None
         assert job_row.status == "RUNNING"
         assert job_row.nodelist == "node01"
@@ -172,7 +177,8 @@ class TestJobTransitions:
 
         # Transition + event present…
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         assert any(t.to_status == "RUNNING" for t in transitions)
         events = EventRepository(conn).list_recent()
@@ -211,7 +217,7 @@ class TestJobTransitions:
         assert watch is not None
         assert watch.closed_at is not None
 
-        job_row = JobRepository(conn).get(job_id, scheduler_key="local")
+        job_row = JobRepository(conn).get(job_id, scheduler_key="local")  # type: ignore[arg-type]
         assert job_row is not None
         assert job_row.status == "COMPLETED"
         assert job_row.duration_secs == 3600
@@ -231,7 +237,8 @@ class TestJobTransitions:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         # Only the seed transition — the poller should not insert a duplicate.
         assert len(transitions) == 1
@@ -255,7 +262,8 @@ class TestJobTransitions:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         assert len(transitions) == 1  # still only the seed row
 
@@ -283,7 +291,8 @@ class TestJobTransitions:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,  # type: ignore[arg-type]
+            scheduler_key="local",  # type: ignore[arg-type]
         )
         assert transitions == []
 
@@ -318,10 +327,14 @@ class TestWorkflowAggregation:
         _seed_job(conn, job_a, status="COMPLETED")
         _seed_job(conn, job_b, status="COMPLETED")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="train", job_id=job_a
+            workflow_run_id=run_id,
+            job_name="train",
+            job_id=job_a,  # type: ignore[arg-type]
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="eval", job_id=job_b
+            workflow_run_id=run_id,
+            job_name="eval",
+            job_id=job_b,  # type: ignore[arg-type]
         )
 
         watch_id = WatchRepository(conn).create(
@@ -379,10 +392,14 @@ class TestWorkflowAggregation:
         _seed_job(conn, 101, status="COMPLETED")
         _seed_job(conn, 102, status="CANCELLED")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="train", job_id=101
+            workflow_run_id=run_id,
+            job_name="train",
+            job_id=101,  # type: ignore[arg-type]
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="eval", job_id=102
+            workflow_run_id=run_id,
+            job_name="eval",
+            job_id=102,  # type: ignore[arg-type]
         )
         watch_id = WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{run_id}"
@@ -423,10 +440,14 @@ class TestWorkflowAggregation:
         _seed_job(conn, 601, status="PENDING")
         _seed_job(conn, 602, status="PENDING")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="a", job_id=601
+            workflow_run_id=run_id,
+            job_name="a",
+            job_id=601,  # type: ignore[arg-type]
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="b", job_id=602
+            workflow_run_id=run_id,
+            job_name="b",
+            job_id=602,  # type: ignore[arg-type]
         )
         WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{run_id}"
@@ -462,10 +483,14 @@ class TestWorkflowAggregation:
         _seed_job(conn, 501, status="RUNNING")
         _seed_job(conn, 502, status="PENDING")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="a", job_id=501
+            workflow_run_id=run_id,
+            job_name="a",
+            job_id=501,  # type: ignore[arg-type]
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="b", job_id=502
+            workflow_run_id=run_id,
+            job_name="b",
+            job_id=502,  # type: ignore[arg-type]
         )
         WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{run_id}"

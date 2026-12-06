@@ -370,7 +370,7 @@ class TestGetJobParsing:
         adapter = object.__new__(SlurmSSHClient)
 
         with pytest.raises(ValueError, match="No job information found"):
-            adapter.get_job(99999)
+            adapter.get_job(99999)  # type: ignore[arg-type]
 
 
 # ── sinfo/squeue Resource Parsing ─────────────────
@@ -815,10 +815,12 @@ class TestArrayJobIds:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         commands: list[str] = []
-        monkeypatch.setattr(
-            "srunx.slurm.clients.ssh._run_slurm_cmd",
-            lambda _a, cmd: commands.append(cmd) or "",
-        )
+
+        def _fake_run(_a: object, cmd: str) -> str:
+            commands.append(cmd)
+            return ""
+
+        monkeypatch.setattr("srunx.slurm.clients.ssh._run_slurm_cmd", _fake_run)
         adapter = object.__new__(SlurmSSHClient)
         adapter.cancel("123_4")
         adapter.cancel("123_[1-5]")

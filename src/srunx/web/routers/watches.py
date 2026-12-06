@@ -20,7 +20,7 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
-from srunx.domain.job_ids import base_job_id, normalize_job_id
+from srunx.domain.job_ids import has_positive_base, normalize_job_id
 from srunx.observability.notifications.attach import (
     AttachResult,
     EndpointDisabledError,
@@ -63,7 +63,7 @@ class CreateJobWatchRequest(BaseModel):
     def _validate_job_id(cls, v: Any) -> str:
         # JSON clients may still send an integer; array ids are strings.
         normalized = normalize_job_id(v)
-        if int(base_job_id(normalized)) <= 0:
+        if not has_positive_base(normalized):
             raise ValueError("job_id must be positive")
         return normalized
 

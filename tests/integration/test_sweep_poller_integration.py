@@ -37,9 +37,9 @@ class StubSlurmClient:
     """Minimal ``Client`` stub (no job watches in this test)."""
 
     def __init__(self) -> None:
-        self.calls: list[list[int]] = []
+        self.calls: list[list[str]] = []
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         self.calls.append(list(job_ids))
         return {}
 
@@ -88,7 +88,7 @@ def _seed_cell(
 
 def _seed_job(conn: sqlite3.Connection, job_id: int, *, status: str) -> None:
     JobRepository(conn).record_submission(
-        job_id=job_id,
+        job_id=job_id,  # type: ignore[arg-type]
         name=f"job_{job_id}",
         status=status,
         submission_source="workflow",
@@ -137,7 +137,9 @@ def test_poller_drives_sweep_from_pending_through_completed(
     for cell_id, job_id in zip(cell_ids, job_ids, strict=False):
         _seed_job(conn, job_id, status="PENDING")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=cell_id, job_name="train", job_id=job_id
+            workflow_run_id=cell_id,
+            job_name="train",
+            job_id=job_id,  # type: ignore[arg-type]
         )
         WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{cell_id}"
@@ -266,7 +268,9 @@ def test_poller_sweep_failure_fires_single_failed_event(
     for cell_id, job_id in zip(cell_ids, job_ids, strict=False):
         _seed_job(conn, job_id, status="PENDING")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=cell_id, job_name="train", job_id=job_id
+            workflow_run_id=cell_id,
+            job_name="train",
+            job_id=job_id,  # type: ignore[arg-type]
         )
         WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{cell_id}"
@@ -311,7 +315,9 @@ def test_poller_skips_workflow_without_subscription(
     job_id = 3000
     _seed_job(conn, job_id, status="PENDING")
     WorkflowRunJobRepository(conn).create(
-        workflow_run_id=cell_id, job_name="train", job_id=job_id
+        workflow_run_id=cell_id,
+        job_name="train",
+        job_id=job_id,  # type: ignore[arg-type]
     )
     WatchRepository(conn).create(
         kind="workflow_run", target_ref=f"workflow_run:{cell_id}"
@@ -349,7 +355,9 @@ def test_poller_respects_preset_for_sweep_deliveries(
     job_id = 4000
     _seed_job(conn, job_id, status="PENDING")
     WorkflowRunJobRepository(conn).create(
-        workflow_run_id=cell_id, job_name="train", job_id=job_id
+        workflow_run_id=cell_id,
+        job_name="train",
+        job_id=job_id,  # type: ignore[arg-type]
     )
     WatchRepository(conn).create(
         kind="workflow_run", target_ref=f"workflow_run:{cell_id}"

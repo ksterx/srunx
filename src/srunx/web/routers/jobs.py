@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, model_validator
 
 from srunx.common.logging import get_logger
-from srunx.domain.job_ids import base_job_id, normalize_job_id
+from srunx.domain.job_ids import has_positive_base, normalize_job_id
 from srunx.observability.notifications.service import NotificationService
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
 from srunx.observability.storage.repositories.endpoints import EndpointRepository
@@ -185,7 +185,7 @@ def _job_id_param(job_id: str) -> str:
         normalized = normalize_job_id(job_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid job ID") from exc
-    if int(base_job_id(normalized)) <= 0:
+    if not has_positive_base(normalized):
         raise HTTPException(status_code=400, detail="Invalid job ID")
     return normalized
 

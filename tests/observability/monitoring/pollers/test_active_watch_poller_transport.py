@@ -115,7 +115,7 @@ class _StubRegistry:
 
 def _seed_job(conn: sqlite3.Connection, job_id: int, status: str = "PENDING") -> int:
     return JobRepository(conn).record_submission(
-        job_id=job_id,
+        job_id=job_id,  # type: ignore[arg-type]
         name=f"job_{job_id}",
         status=status,
         submission_source="web",
@@ -134,7 +134,7 @@ def _seed_pending_transition(
     scheduler_key: str = "local",
 ) -> int:
     return JobStateTransitionRepository(conn).insert(
-        job_id=job_id,
+        job_id=job_id,  # type: ignore[arg-type]
         from_status=None,
         to_status=status,
         source="poller",
@@ -166,7 +166,7 @@ class TestRegistryGroupBy:
         ssh = _StubQueueClient({200: JobSnapshot(status="RUNNING")})
         registry = _StubRegistry({"local": local, "ssh:dgx": ssh})
 
-        poller = ActiveWatchPoller(registry=registry, db_path=db_path)
+        poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
         anyio.run(poller.run_cycle)
 
         assert local.calls == [["100"]]
@@ -196,7 +196,7 @@ class TestRegistryGroupBy:
         # ``ssh:ghost`` is intentionally missing — registry.resolve returns None.
         registry = _StubRegistry({"local": local, "ssh:ghost": None})
 
-        poller = ActiveWatchPoller(registry=registry, db_path=db_path)
+        poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
         # Should not raise: the ssh:ghost group is skipped, local is processed.
         anyio.run(poller.run_cycle)
 
@@ -210,7 +210,7 @@ class TestRegistryGroupBy:
 
         _conn, db_path = tmp_srunx_db
         registry = _StubRegistry({"local": _StubQueueClient({})})
-        poller = ActiveWatchPoller(registry=registry, db_path=db_path)
+        poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
         anyio.run(poller.run_cycle)
 
 

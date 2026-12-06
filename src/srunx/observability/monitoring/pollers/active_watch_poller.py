@@ -54,7 +54,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 from srunx.common.logging import get_logger
-from srunx.domain.job_ids import base_job_id, try_parse_job_id
+from srunx.domain.job_ids import base_job_id, has_positive_base, try_parse_job_id
 from srunx.observability.notifications.service import NotificationService
 from srunx.observability.storage.connection import open_connection, transaction
 from srunx.observability.storage.models import WorkflowRunJob
@@ -138,7 +138,6 @@ def _dt_to_iso(value: object) -> str | None:
 # reject both 0-and-below (not a valid SLURM id) and values above the
 # ceiling so a malicious ``target_ref`` cannot wedge the poller with
 # a huge int parse + DB probe (F3).
-_MAX_JOB_ID = 10**12
 _MAX_JOB_ID_DIGITS = 12
 
 # Profile names are constrained so they can round-trip through the
@@ -196,7 +195,7 @@ def _parse_target_ref(
     if job_id is None:
         return None
     base = base_job_id(job_id)
-    if len(base) > _MAX_JOB_ID_DIGITS or int(base) <= 0 or int(base) > _MAX_JOB_ID:
+    if len(base) > _MAX_JOB_ID_DIGITS or not has_positive_base(job_id):
         return None
 
     middle = parts[1:-1]
@@ -213,19 +212,12 @@ def _parse_target_ref(
 def _parse_target_id(target_ref: str, expected_prefix: str) -> int | None:
     """Return the integer id encoded in a watch ``target_ref``.
 
-    Thin wrapper around :func:`_parse_target_ref` for callers that only
-    need the numeric id (``workflow_run:<N>`` / ``sweep_run:<N>`` etc.).
-    For the ``job`` kind it drops the scheduler_key segment; new code
-    that needs transport awareness should call :func:`_parse_target_ref`
-    directly.
-
-    Retains backward compatibility for the 2-segment ``workflow_run:<N>``
-    and ``sweep_run:<N>`` forms (those kinds never got the V5 scheduler
-    segment) while deferring to the strict 3+ segment parser for ``job``.
+    For the numeric run kinds (``workflow_run:<N>`` / ``sweep_run:<N>``),
+    which never got the V5 scheduler segment. Job watches carry string ids
+    and go through :func:`_parse_target_ref` instead.
     """
     if expected_prefix == "job":
-        parsed = _parse_target_ref(target_ref, "job")
-        return int(base_job_id(parsed[1])) if parsed else None
+        raise ValueError("job target_refs carry string ids; use _parse_target_ref")
 
     prefix, _, remainder = target_ref.partition(":")
     if prefix != expected_prefix or not remainder:

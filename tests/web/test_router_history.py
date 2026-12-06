@@ -66,7 +66,7 @@ def _seed(db_path: Path) -> None:
 
         repo = JobRepository(conn)
         repo.record_submission(
-            job_id=100,
+            job_id=100,  # type: ignore[arg-type]
             name="train",
             status="COMPLETED",
             submission_source="cli",
@@ -77,14 +77,14 @@ def _seed(db_path: Path) -> None:
             submitted_at="2026-01-01T00:00:00Z",
         )
         repo.update_status(
-            100,
+            100,  # type: ignore[arg-type]
             "COMPLETED",
             completed_at="2026-01-01T01:00:00Z",
             duration_secs=3600,
             scheduler_key="local",
         )
         repo.record_submission(
-            job_id=101,
+            job_id=101,  # type: ignore[arg-type]
             name="eval",
             status="FAILED",
             submission_source="workflow",
@@ -95,7 +95,7 @@ def _seed(db_path: Path) -> None:
             submitted_at="2026-01-02T00:00:00Z",
         )
         repo.record_submission(
-            job_id=102,
+            job_id=102,  # type: ignore[arg-type]
             name="cancelled-job",
             status="CANCELLED",
             submission_source="cli",
