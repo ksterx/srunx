@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from srunx.domain import ShellJob
 from srunx.mcp.tools.jobs import (
     cancel_job,
     get_job_logs,
@@ -339,6 +340,264 @@ def _ssh_profile(monkeypatch, tmp_path):
     key.write_text("dummy")
     profile = ServerProfile(hostname="h", username="u", key_filename=str(key))
     monkeypatch.setattr(ConfigManager, "get_profile", lambda self, name: profile)
+
+
+def _script(directory, body="echo hi\n", name="train.sbatch"):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text("#!/bin/bash\n" + body)
+    return path
+
+
+class TestSubmitJobScript:
+    def test_local_script_with_args(self, fake_slurm, tmp_path):
+        script = _script(tmp_path)
+        result = _call(
+            _local_rt(), script_path=str(script), script_args=["--lr", "0.1"]
+        )
+        job, kw = _submitted(fake_slurm)
+        assert result["success"] is True, result
+        assert isinstance(job, ShellJob)
+        assert job.script_path == str(script)
+        assert job.script_args == ["--lr", "0.1"]
+        assert result["name"] == "train.sbatch"
+
+    def test_typed_arguments_become_sbatch_tokens(self, fake_slurm, tmp_path):
+        script = _script(tmp_path)
+        _call(
+            _local_rt(),
+            script_path=str(script),
+            partition="gpu",
+            sbatch_args=["--array=1-3"],
+        )
+        _, kw = _submitted(fake_slurm)
+        assert kw["extra_sbatch_args"] == ["--partition=gpu", "--array=1-3"]
+
+    def test_command_and_script_are_exclusive(self, fake_slurm, tmp_path):
+        result = _call(_local_rt(), command="x", script_path=str(_script(tmp_path)))
+        assert result["error_code"] == "usage_error"
+        assert fake_slurm.instances == []
+
+    def test_script_args_need_a_script(self, fake_slurm):
+        result = _call(_local_rt(), command="x", script_args=["a"])
+        assert result["error_code"] == "usage_error"
+
+    def test_a_source_is_required(self, fake_slurm):
+        result = _call(_local_rt())
+        assert result["error_code"] == "usage_error"
+
+    def test_relative_script_without_project_is_rejected(self, fake_slurm):
+        result = _call(_local_rt(), script_path="job.sh")
+        assert result["error_code"] == "usage_error"
+        assert fake_slurm.instances == []
+
+    def test_relative_script_resolves_against_project(self, fake_slurm, tmp_path):
+        root = _project(tmp_path)
+        _script(root, name="job.sh")
+        result = _call(_local_rt(), script_path="job.sh", project=str(root))
+        job, _ = _submitted(fake_slurm)
+        assert result["success"] is True, result
+        assert job.script_path == str(root.resolve() / "job.sh")
+
+
+class _Ssh:
+    """An SSH cluster with one mount, rsync faked, in-place sbatch faked."""
+
+    def __init__(self, tmp_path, monkeypatch, add_clusters):
+        from srunx.ssh.core.config import ConfigManager, MountConfig, ServerProfile
+        from tests.conftest import append_user_config
+
+        add_clusters("gold")
+        append_user_config("[sync]\nowner_check = false")
+        self.mount = tmp_path / "mnt"
+        self.mount.mkdir()
+        key = tmp_path / "id_rsa"
+        key.write_text("dummy")
+        profile = ServerProfile(
+            hostname="h",
+            username="u",
+            key_filename=str(key),
+            mounts=(MountConfig(name="ml", local=str(self.mount), remote="/r/proj"),),
+        )
+        monkeypatch.setattr(ConfigManager, "get_profile", lambda self, name: profile)
+        self.rsync: list[str] = []
+        monkeypatch.setattr(
+            "srunx.sync.service.sync_mount_by_name",
+            lambda prof, name, **kw: self.rsync.append(name),
+        )
+        self.rt = _make_rt("ssh")
+        self.rt.scheduler_key = "ssh:gold"
+        self.rt.profile_name = "gold"
+        self.rt.submission_context = SubmissionRenderContext()
+
+        def _remote(path, *, callbacks_job, **kw):
+            callbacks_job.job_id = "88"
+            return callbacks_job
+
+        self.rt.job_ops.submit_remote_sbatch.side_effect = _remote
+        self.script = _script(self.mount)
+
+    def call(self, **kw):
+        return _call(self.rt, cluster="gold", script_path=str(self.script), **kw)
+
+
+@pytest.fixture
+def ssh(tmp_path, monkeypatch, add_clusters):
+    return _Ssh(tmp_path, monkeypatch, add_clusters)
+
+
+class TestSubmitJobSync:
+    def test_unapproved_target_needs_approval_and_transfers_nothing(
+        self, ssh, monkeypatch
+    ):
+        confirm = MagicMock(return_value=True)
+        monkeypatch.setattr("typer.confirm", confirm)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        result = ssh.call()
+        assert result["success"] is False
+        assert result["error_code"] == "needs_approval"
+        assert result["target"] == {
+            "cluster": "gold",
+            "local": str(ssh.mount),
+            "remote": "/r/proj",
+        }
+        assert ssh.rsync == []
+        confirm.assert_not_called()
+        ssh.rt.job_ops.submit_remote_sbatch.assert_not_called()
+
+    def test_approve_new_target_proceeds_and_records_it(self, ssh, monkeypatch):
+        from srunx.sync import approval
+
+        confirm = MagicMock(return_value=True)
+        monkeypatch.setattr("typer.confirm", confirm)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        result = ssh.call(approve_new_target=True)
+        assert result["success"] is True, result
+        assert result["route"] == "in_place"
+        assert result["job_id"] == "88"
+        assert ssh.rsync == ["ml"]
+        assert approval.is_approved("gold", "/r/proj")
+        confirm.assert_not_called()
+
+    def test_already_approved_target_syncs_without_the_flag(self, ssh):
+        from srunx.sync import approval
+
+        approval.approve("gold", "/r/proj")
+        result = ssh.call()
+        assert result["success"] is True, result
+        assert ssh.rsync == ["ml"]
+
+    def test_no_sync_needs_no_approval(self, ssh):
+        result = ssh.call(sync=False)
+        assert result["success"] is True, result
+        assert ssh.rsync == []
+        ssh.rt.job_ops.submit_remote_sbatch.assert_called_once()
+
+    def test_force_sync_is_accepted_once_approved(self, ssh):
+        result = ssh.call(force_sync=True, approve_new_target=True)
+        assert result["success"] is True, result
+        assert ssh.rsync == ["ml"]
+
+    def test_in_place_sbatch_failure_is_submit_failed(self, ssh):
+        from srunx.sync import approval
+
+        approval.approve("gold", "/r/proj")
+        ssh.rt.job_ops.submit_remote_sbatch.side_effect = RuntimeError("no such part")
+        result = ssh.call()
+        assert result["success"] is False
+        assert result["error_code"] == "submit_failed"
+        assert "no such part" in result["error"]
+
+    def test_script_outside_a_mount_needs_no_approval(self, ssh, tmp_path):
+        outside = _script(tmp_path / "elsewhere", name="o.sh")
+        ssh.rt.job_ops.submit.side_effect = lambda job, **kw: (
+            setattr(job, "job_id", "9") or job
+        )
+        result = _call(ssh.rt, cluster="gold", script_path=str(outside))
+        assert result["success"] is True, result
+        assert result["route"] == "temp_upload"
+        assert ssh.rsync == []
+
+
+class TestSubmitJobSnapshot:
+    def test_snapshot_requires_project(self, ssh):
+        result = ssh.call(snapshot=True)
+        assert result["error_code"] == "usage_error"
+        assert "project" in result["error"]
+        ssh.rt.job_ops.submit_remote_sbatch.assert_not_called()
+
+    def test_snapshot_rev_requires_project(self, ssh):
+        result = ssh.call(snapshot_rev="HEAD~1")
+        assert result["error_code"] == "usage_error"
+
+    def test_snapshot_requires_ssh(self, fake_slurm, tmp_path):
+        root = _project(tmp_path)
+        script = _script(root)
+        result = _call(
+            _local_rt(), script_path=str(script), snapshot=True, project=str(root)
+        )
+        assert result["error_code"] == "usage_error"
+        assert fake_slurm.instances == []
+
+    def test_snapshot_submission(self, ssh, tmp_path, monkeypatch):
+        from contextlib import contextmanager as cm
+
+        from srunx.snapshot import SnapshotPlan
+
+        root = _project(tmp_path)
+        script = _script(root, name="snap.sbatch")
+        sha = "a" * 40
+        seen = {}
+
+        def fake_plan(*, script, rev, cwd):
+            seen["cwd"] = cwd
+            seen["rev"] = rev
+            return SnapshotPlan(
+                repo_top=root,
+                repo_id="repo-123456789abc",
+                sha=sha,
+                script_rel="snap.sbatch",
+                script_text=script.read_text(),
+                cwd_rel=None,
+                warnings=(),
+            )
+
+        monkeypatch.setattr("srunx.runtime.sbatch.plan.build_snapshot_plan", fake_plan)
+
+        class FakeService:
+            def __init__(self, **kw): ...
+
+            @cm
+            def leased_snapshot(self, p):
+                handle = MagicMock()
+                handle.prepared.status = "created"
+                handle.prepared.path = "/snap"
+                handle.prepared.script_path = "/snap/snap.sbatch"
+                handle.prepared.submit_cwd = "/snap"
+                handle.prepared.env_vars.return_value = {"SRUNX_CODE_DIR": "/snap"}
+                handle.metadata.return_value = {"snapshot": {"sha": sha}}
+                yield handle
+
+        monkeypatch.setattr(
+            "srunx.runtime.sbatch.snapshot.SnapshotService", FakeService
+        )
+        result = _call(
+            ssh.rt,
+            cluster="gold",
+            script_path=str(script),
+            snapshot_rev="HEAD",
+            project=str(root),
+        )
+        assert result["success"] is True, result
+        assert result["route"] == "snapshot"
+        assert seen["cwd"] == root.resolve()
+        assert seen["rev"] == "HEAD"
+        assert ssh.rsync == []  # snapshots never sync
+
+    def test_snapshot_with_sync_conflicts(self, ssh, tmp_path):
+        root = _project(tmp_path)
+        result = ssh.call(snapshot=True, sync=True, project=str(root))
+        assert result["error_code"] == "usage_error"
 
 
 class TestListJobs:

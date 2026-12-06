@@ -28,11 +28,15 @@ from srunx.runtime.sbatch.errors import SbatchUsageError
 from srunx.runtime.sbatch.plan import plan_sbatch
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
+from srunx.sync import approval
+from srunx.sync.errors import SyncNotApprovedError
 
 
 @blocking_tool()
 def submit_job(
     command: str | None = None,
+    script_path: str | None = None,
+    script_args: list[str] | None = None,
     name: str | None = None,
     nodes: int | None = None,
     gpus_per_node: int | None = None,
@@ -52,6 +56,11 @@ def submit_job(
     template: str | None = None,
     unset: list[str] | None = None,
     sbatch_args: list[str] | None = None,
+    sync: bool | None = None,
+    force_sync: bool = False,
+    approve_new_target: bool = False,
+    snapshot: bool = False,
+    snapshot_rev: str | None = None,
     log_dir: str | None = None,
     work_dir: str | None = None,
     cluster: str | None = None,
@@ -65,7 +74,12 @@ def submit_job(
     ``sbatch``. Environment variable values are never echoed back.
 
     Args:
-        command: Shell command, run as ``bash -c <command>`` on the compute node.
+        command: Shell command, run as ``bash -c <command>`` on the compute
+            node. Exclusive with ``script_path``.
+        script_path: Sbatch script to submit (absolute, or relative to
+            ``project``). Over SSH, a script under one of the project's mounts
+            is synced and run in place on the cluster.
+        script_args: Arguments passed to the script (``script_path`` only).
         name: Job name (default: ``job``).
         nodes: Number of compute nodes to allocate
         gpus_per_node: Number of GPUs per node (0 for CPU-only)
@@ -87,6 +101,15 @@ def submit_job(
         sbatch_args: Extra raw ``sbatch`` tokens (e.g. ["--array=1-4",
             "--exclude=n1"]); they win over configured defaults.
             ``--parsable``, ``--wrap``, ``--clusters``/``-M`` etc. are rejected.
+        sync: Sync the script's mount before submitting (default: the
+            configured ``sync.auto``); ``False`` skips the rsync.
+        force_sync: Take over a mount another workstation synced last.
+        approve_new_target: Approve the first sync to a new remote path. Without
+            it an unapproved target returns ``error_code="needs_approval"`` and
+            nothing is transferred; ask the user, then call again with this set.
+        snapshot: Run from a read-only per-commit snapshot of the project's git
+            repo (SSH only; needs ``project``).
+        snapshot_rev: Snapshot this revision instead of HEAD (implies ``snapshot``).
         log_dir: Directory for stdout/stderr log files
         work_dir: Working directory for the job. Over SSH it falls back to the
             configured ``work_dir``; with neither the call fails.
@@ -95,8 +118,16 @@ def submit_job(
     """
     try:
         with mcp_transport(cluster, project=project) as rt:
+            if (snapshot or snapshot_rev is not None) and not project:
+                raise SbatchUsageError(
+                    "snapshot submission needs `project` (the git repository "
+                    "to snapshot).",
+                    param_hint="project",
+                )
             request = SbatchRequest(
+                script=_resolve_script(script_path, project),
                 wrap=command,
+                script_args=tuple(script_args or ()),
                 name=name,
                 nodes=nodes,
                 gpus_per_node=gpus_per_node,
@@ -117,9 +148,14 @@ def submit_job(
                 env_vars=_validated_env(env_vars),
                 template=template,
                 sbatch_args=tuple(sbatch_args or ()),
+                sync=sync,
+                force_sync=force_sync,
+                snapshot=snapshot,
+                snapshot_rev=snapshot_rev,
             )
             plan = _plan_request(request, rt, cluster=cluster, unset=unset)
-            result = submit_sbatch(plan, rt)
+            _require_sync_approval(plan, rt, approve_new_target=approve_new_target)
+            result = submit_sbatch(plan, rt, assume_yes=approve_new_target)
             return ok(
                 job_id=result.job_id,
                 name=result.name,
@@ -130,6 +166,49 @@ def submit_job(
             )
     except Exception as e:
         return error_from_exception(e)
+
+
+def _resolve_script(script_path: str | None, project: str | None) -> Path | None:
+    """Absolute script path; a relative one is taken from the project root."""
+    if script_path is None:
+        return None
+    path = Path(script_path).expanduser()
+    if path.is_absolute():
+        return path
+    if not project:
+        raise SbatchUsageError(
+            "script_path must be absolute unless `project` is given.",
+            param_hint="script_path",
+        )
+    return Path(project).expanduser().resolve() / path
+
+
+def _require_sync_approval(
+    plan: SbatchPlan, rt: Any, *, approve_new_target: bool
+) -> None:
+    """Refuse a first sync to an unapproved target unless the caller approved it.
+
+    ``submit_sbatch`` would otherwise ask interactively (``typer.confirm``)
+    when stdin is a terminal. Checking first keeps that branch unreachable
+    from MCP: the agent gets a structured ``needs_approval`` and nothing is
+    transferred.
+    """
+    mount = plan.in_place_mount
+    if plan.transport != "ssh" or plan.snapshot_plan is not None or mount is None:
+        return
+    effective = plan.sync_config.auto if plan.sync is None else plan.sync
+    if not (effective and mount.sync_enabled):
+        return
+    profile_name = rt.profile_name or plan.cluster_name
+    if approval.is_approved(profile_name, mount.remote) or approve_new_target:
+        return
+    raise SyncNotApprovedError(
+        f"First sync to {profile_name}:{mount.remote} needs approval. "
+        "Ask the user, then call again with approve_new_target=True.",
+        cluster=profile_name,
+        local=mount.local,
+        remote=mount.remote,
+    )
 
 
 def _validated_env(env_vars: dict[str, str] | None) -> dict[str, str] | None:
