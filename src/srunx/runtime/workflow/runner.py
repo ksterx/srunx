@@ -5,10 +5,11 @@ top-level :mod:`srunx.runtime.workflow.runner` module is a thin backward-compat 
 re-exporting the public symbols defined here.
 """
 
+import contextvars
 import time
 from collections import defaultdict
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from functools import cached_property
 from pathlib import Path
@@ -50,6 +51,21 @@ if TYPE_CHECKING:
     from srunx.runtime.rendering import SubmissionRenderContext
 
 logger = get_logger(__name__)
+
+
+def submit_in_context[**P, T](
+    executor: ThreadPoolExecutor,
+    fn: Callable[P, T],
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> Future[T]:
+    """``executor.submit`` that runs *fn* in a copy of the caller's context.
+
+    ``ThreadPoolExecutor`` threads do not inherit ContextVars, so the active
+    config / project would silently revert to the cwd-derived defaults.
+    """
+    ctx = contextvars.copy_context()
+    return executor.submit(lambda: ctx.run(fn, *args, **kwargs))
 
 
 class WorkflowRunner:
@@ -843,7 +859,7 @@ class WorkflowRunner:
                             initial_jobs.append(job)
 
             for job in initial_jobs:
-                future = executor.submit(execute_job_with_retry, job)
+                future = submit_in_context(executor, execute_job_with_retry, job)
                 running_futures[job.name] = future
 
                 # Check for jobs that should start immediately after this job starts
@@ -851,7 +867,9 @@ class WorkflowRunner:
                 for ready_name in newly_ready_on_start:
                     if ready_name not in running_futures:
                         ready_job = next(j for j in all_jobs if j.name == ready_name)
-                        new_future = executor.submit(execute_job_with_retry, ready_job)
+                        new_future = submit_in_context(
+                            executor, execute_job_with_retry, ready_job
+                        )
                         running_futures[ready_name] = new_future
 
             # Process completed jobs and schedule new ones
@@ -879,8 +897,8 @@ class WorkflowRunner:
                                 ready_job = next(
                                     j for j in all_jobs if j.name == ready_name
                                 )
-                                new_future = executor.submit(
-                                    execute_job_with_retry, ready_job
+                                new_future = submit_in_context(
+                                    executor, execute_job_with_retry, ready_job
                                 )
                                 running_futures[ready_name] = new_future
 
@@ -893,8 +911,10 @@ class WorkflowRunner:
                                             for j in all_jobs
                                             if j.name == start_ready_name
                                         )
-                                        start_future = executor.submit(
-                                            execute_job_with_retry, start_ready_job
+                                        start_future = submit_in_context(
+                                            executor,
+                                            execute_job_with_retry,
+                                            start_ready_job,
                                         )
                                         running_futures[start_ready_name] = start_future
 
