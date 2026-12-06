@@ -101,8 +101,11 @@ mcp = _Server(
     "srunx",
     instructions=(
         "SLURM job management tools. Use these to submit jobs, monitor status, "
-        "manage workflows, check GPU resources, and sync files to remote clusters. "
-        "Most operations require either local SLURM access or a configured SSH profile."
+        "run workflows, check GPU resources, sync files and manage code snapshots "
+        "on local or SSH clusters. Every cluster-touching tool needs an explicit "
+        "`cluster` name (see list_clusters); no cluster is ever chosen for you. "
+        "Job ids are strings. run_workflow returns a run id immediately; follow "
+        "it with get_workflow_run and stop it with cancel_workflow_run."
     ),
 )
 
