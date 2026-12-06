@@ -306,3 +306,40 @@ class TestReadLog:
                 # fixed script, path passed as a positional parameter
                 assert str(f) not in argv[2]
                 assert str(f) in argv
+
+
+class TestLocalRunnerQuoting:
+    """Paths from other users' job records never reach a shell."""
+
+    NASTY = "we ird; $(touch pwned) `touch pwned2` \"q\" 'x'.out"
+
+    def _local_runner(self):
+        from srunx.transport import resolve_transport, slurm_runner_for
+
+        with resolve_transport(cluster="local", banner=False) as rt:
+            return slurm_runner_for(rt)
+
+    def test_read_through_local_runner_has_no_side_effect(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / self.NASTY
+        f.write_text("payload")
+        r = read_log(str(f), self._local_runner(), tail_lines=5)
+        assert r.content == "payload"
+        r = read_log(str(f), self._local_runner(), offset=2)
+        assert r.content == "yload"
+        assert not (tmp_path / "pwned").exists()
+        assert not (tmp_path / "pwned2").exists()
+        assert not (tmp_path / "x").exists()
+
+    def test_symlink_refused_when_not_following(self, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        target = tmp_path / "secret"
+        target.write_text("secret")
+        link = tmp_path / "job_1.log"
+        link.symlink_to(target)
+        run = self._local_runner()
+        assert read_log(str(link), run).content == "secret"
+        with pytest.raises(LogUnreadableError, match="symlink"):
+            read_log(str(link), run, follow_symlinks=False)

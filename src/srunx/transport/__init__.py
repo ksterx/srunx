@@ -13,9 +13,11 @@ from srunx.transport.registry import (
     TransportPolicy,
     TransportRegistry,
     emit_transport_banner,
+    open_transport,
     peek_scheduler_key,
     resolve_transport,
     resolve_transport_source,
+    slurm_runner_for,
 )
 
 __all__ = [
@@ -25,7 +27,9 @@ __all__ = [
     "TransportPolicy",
     "TransportRegistry",
     "emit_transport_banner",
+    "open_transport",
     "peek_scheduler_key",
     "resolve_transport",
     "resolve_transport_source",
+    "slurm_runner_for",
 ]

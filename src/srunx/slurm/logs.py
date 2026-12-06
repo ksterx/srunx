@@ -356,6 +356,7 @@ def read_log(
     offset: int = 0,
     max_bytes: int = 65536,
     tail_lines: int | None = None,
+    follow_symlinks: bool = True,
 ) -> LogRead:
     """Read at most *max_bytes* of *path*, capped where the file lives.
 
@@ -364,6 +365,10 @@ def read_log(
     ``offset=next_offset`` continues from the end. Otherwise bytes from
     *offset* onward are returned. ``truncated`` is true when more data
     remains (forward read) or was dropped (tail read).
+
+    ``follow_symlinks=False`` refuses a path whose final component is a
+    symlink (the local reader's equivalent of ``O_NOFOLLOW``; the check and
+    the read are separate commands, so it is not race-free).
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -371,6 +376,11 @@ def read_log(
         raise ValueError("offset must not be negative")
     if tail_lines is not None and tail_lines <= 0:
         raise ValueError("tail_lines must be positive")
+
+    if not follow_symlinks:
+        _, _, link_rc = _checked(run_cmd, ["test", "-L", path])
+        if link_rc == 0:
+            raise LogUnreadableError(path, "refusing to follow a symlink")
 
     out, err, rc = _checked(run_cmd, ["wc", "-c", "--", path])
     if rc != 0:
