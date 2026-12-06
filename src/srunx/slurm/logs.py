@@ -368,7 +368,9 @@ def _read_local(
                 return LogRead("", 0, False, 0)
             if tail_lines is not None:
                 f.seek(max(0, size - max_bytes))
-                data = f.read(max_bytes)
+                # Bounded to the measured size: bytes appended since belong
+                # to the next call (next_offset is ``size``).
+                data = f.read(min(max_bytes, size))
                 cut = size > max_bytes
                 lines = data.splitlines(keepends=True)
                 if len(lines) > tail_lines:
@@ -378,7 +380,7 @@ def _read_local(
             if offset >= size:
                 return LogRead("", size, False, size)
             f.seek(offset)
-            data = f.read(max_bytes)
+            data = f.read(min(max_bytes, size - offset))
             next_offset = offset + len(data)
             return LogRead(
                 data.decode("utf-8", "replace"), next_offset, next_offset < size, size
@@ -432,7 +434,21 @@ def read_log(
         return LogRead("", 0, False, 0)
 
     if tail_lines is not None:
-        content, err, rc = _checked(run_cmd, ["tail", "-c", str(max_bytes), "--", path])
+        # A window over the measured bytes only; ``tail -c N`` alone would
+        # also return bytes appended after the size was taken.
+        window = min(max_bytes, size)
+        content, err, rc = _checked(
+            run_cmd,
+            [
+                "sh",
+                "-c",
+                _WINDOW_SCRIPT,
+                "sh",
+                str(max(0, size - max_bytes) + 1),
+                path,
+                str(window),
+            ],
+        )
         if rc != 0:
             raise LogUnreadableError(path, err.strip())
         truncated = size > max_bytes
@@ -446,7 +462,15 @@ def read_log(
         return LogRead("", size, False, size)
     content, err, rc = _checked(
         run_cmd,
-        ["sh", "-c", _WINDOW_SCRIPT, "sh", str(offset + 1), path, str(max_bytes)],
+        [
+            "sh",
+            "-c",
+            _WINDOW_SCRIPT,
+            "sh",
+            str(offset + 1),
+            path,
+            str(min(max_bytes, size - offset)),
+        ],
     )
     if rc != 0:
         raise LogUnreadableError(path, err.strip())

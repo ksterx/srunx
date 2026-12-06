@@ -235,7 +235,7 @@ class TestReadLog:
         assert r.content == "line7\nline8\nline9\n"
         assert r.truncated is True
         assert r.next_offset == r.size == f.stat().st_size
-        assert ["tail", "-c"] == next(c for c in calls if c[0] == "tail")[:2]
+        assert any("tail -c" in tok for c in calls for tok in c)
 
     def test_tail_lines_whole_file_not_truncated(self, tmp_path):
         from srunx.slurm.logs import read_log
@@ -395,3 +395,87 @@ class TestReadLogLocalInProcess:
         assert (r.content, r.size) == ("", 0)
         with pytest.raises(LogUnreadableError):
             read_log(str(tmp_path / "nope"), self._no_run, local=True)
+
+
+class TestReadLogGrowingFile:
+    """Bytes appended between the size measurement and the read are not returned."""
+
+    @staticmethod
+    def _growing_runner(path, extra):
+        import subprocess
+
+        def run(argv):
+            p = subprocess.Popen(
+                list(argv),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            out, err = p.communicate()
+            if argv[0] == "wc":
+                with open(path, "a") as f:
+                    f.write(extra)
+            return out, err, p.returncode
+
+        return run
+
+    @staticmethod
+    def _stale_fstat(monkeypatch, path, extra_len):
+        import os
+        from types import SimpleNamespace
+
+        real = os.fstat
+
+        def fake(fd):
+            return SimpleNamespace(st_size=real(fd).st_size - extra_len)
+
+        monkeypatch.setattr("srunx.slurm.logs.os.fstat", fake)
+
+    def test_remote_forward_read_stops_at_measured_size(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("0123456789")
+        run = self._growing_runner(f, "ABCDE")
+        r = read_log(str(f), run, max_bytes=100)
+        assert (r.content, r.next_offset, r.size) == ("0123456789", 10, 10)
+        r2 = read_log(str(f), run, offset=r.next_offset, max_bytes=100)
+        assert r2.content == "ABCDE"
+
+    def test_remote_tail_read_stops_at_measured_size(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("a\nb\nc\n")
+        run = self._growing_runner(f, "d\ne\n")
+        r = read_log(str(f), run, tail_lines=10)
+        assert (r.content, r.next_offset) == ("a\nb\nc\n", 6)
+
+    def test_remote_tail_window_with_byte_cap(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("0123456789")
+        run = self._growing_runner(f, "ZZZ")
+        r = read_log(str(f), run, tail_lines=10, max_bytes=4)
+        assert r.content == "6789"
+
+    def test_local_forward_read_stops_at_measured_size(self, tmp_path, monkeypatch):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("0123456789ABCDE")
+        self._stale_fstat(monkeypatch, f, 5)
+        r = read_log(str(f), lambda a: ("", "", 1), local=True, max_bytes=100)
+        assert (r.content, r.next_offset, r.size) == ("0123456789", 10, 10)
+
+    def test_local_tail_read_stops_at_measured_size(self, tmp_path, monkeypatch):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("a\nb\nc\nd\ne\n")
+        self._stale_fstat(monkeypatch, f, 4)
+        r = read_log(
+            str(f), lambda a: ("", "", 1), local=True, tail_lines=10, max_bytes=100
+        )
+        assert (r.content, r.next_offset) == ("a\nb\nc\n", 6)
