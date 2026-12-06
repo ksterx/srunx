@@ -20,12 +20,6 @@ from srunx.cli._helpers.sbatch_helpers import (
     _resolve_job_name,
     _submit_via_transport,
 )
-from srunx.cli._helpers.sbatch_passthrough import (
-    SBATCH_ARG_OPT,
-    SCRIPT_ARG_OPT,
-    own_option_specs,
-    validate_passthrough_args,
-)
 from srunx.cli._helpers.sbatch_resolve import (
     has_clusters_option,
     merge_script_defaults,
@@ -58,6 +52,13 @@ from srunx.domain import (
     ShellJob,
 )
 from srunx.observability.notifications.legacy_slack import SlackCallback
+from srunx.runtime.sbatch.errors import SbatchUsageError
+from srunx.runtime.sbatch.options import (
+    OWN_OPTION_SPECS,
+    SBATCH_ARG_OPT,
+    SCRIPT_ARG_OPT,
+    validate_passthrough_args,
+)
 
 logger = get_logger(__name__)
 
@@ -499,9 +500,10 @@ def _sbatch_with_config(
     # R2.5) once, here, before any I/O. Tokens may have arrived either
     # hand-typed or normalized by SbatchCommand.parse_args's native-option
     # rewrite (main.py registers ``sbatch`` with ``cls=SbatchCommand``).
-    passthrough = validate_passthrough_args(
-        sbatch_arg or [], own_option_specs(ctx.command.get_params(ctx))
-    )
+    try:
+        passthrough = validate_passthrough_args(sbatch_arg or [], OWN_OPTION_SPECS)
+    except SbatchUsageError as exc:
+        raise typer.BadParameter(str(exc), param_hint=exc.param_hint) from exc
     # Slurm's --clusters/-M would send the job somewhere other than the
     # cluster srunx records it under (design §6).
     if has_clusters_option(passthrough):

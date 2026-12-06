@@ -94,10 +94,7 @@ _UNTABLED_SBATCH_OPTIONS = frozenset(
 
 
 def _known_long_options() -> frozenset[str]:
-    from srunx.cli._helpers.sbatch_passthrough import (
-        REJECTED_SBATCH_OPTIONS,
-        SBATCH_OPTIONS,
-    )
+    from srunx.common.sbatch_options import REJECTED_SBATCH_OPTIONS, SBATCH_OPTIONS
 
     return (
         frozenset(DIRECTIVES)
@@ -123,13 +120,13 @@ def canonical_option(name: str) -> str:
 def _expand_short_bundle(tok: str) -> list[str]:
     """``-vp gpu`` → ``-v -p`` (+ value token kept by the caller);
     ``-vpgpu`` → ``-v -p gpu``. Mirrors getopt's short-option bundling."""
-    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+    from srunx.runtime.sbatch.options import ALL_SHORT_TAKES_VALUE
 
     out: list[str] = []
     body = tok[1:]
     for i, letter in enumerate(body):
         out.append(f"-{letter}")
-        if _ALL_SHORT_TAKES_VALUE.get(letter, False):
+        if ALL_SHORT_TAKES_VALUE.get(letter, False):
             rest = body[i + 1 :]
             if rest:
                 out.append(rest)
@@ -197,7 +194,7 @@ def parse_directives(script_text: str) -> dict[str, str]:
 
 
 def _takes_value(long: str) -> bool:
-    from srunx.cli._helpers.sbatch_passthrough import SBATCH_OPTIONS
+    from srunx.common.sbatch_options import SBATCH_OPTIONS
 
     if long in SBATCH_OPTIONS:
         return SBATCH_OPTIONS[long][1]
@@ -205,7 +202,7 @@ def _takes_value(long: str) -> bool:
 
 
 def _short_to_long() -> dict[str, str]:
-    from srunx.cli._helpers.sbatch_passthrough import SBATCH_OPTIONS
+    from srunx.common.sbatch_options import SBATCH_OPTIONS
 
     mapping = {short: long for long, short in DIRECTIVES.items() if short}
     for long, (short, _takes) in SBATCH_OPTIONS.items():
@@ -224,7 +221,7 @@ def option_names(tokens: Sequence[str]) -> dict[str, str]:
     unambiguous long abbreviations. Flags map to ``""``. The last occurrence
     wins; unknown options are skipped.
     """
-    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+    from srunx.runtime.sbatch.options import ALL_SHORT_TAKES_VALUE
 
     shorts = _short_to_long()
     found: dict[str, str] = {}
@@ -242,7 +239,7 @@ def option_names(tokens: Sequence[str]) -> dict[str, str]:
         elif tok.startswith("-") and len(tok) > 1:
             body = tok[1:]
             for pos, letter in enumerate(body):
-                takes = _ALL_SHORT_TAKES_VALUE.get(letter, False)
+                takes = ALL_SHORT_TAKES_VALUE.get(letter, False)
                 long = shorts.get(f"-{letter}", "")
                 value = ""
                 if takes:
@@ -269,7 +266,7 @@ def has_clusters_option(tokens: Sequence[str]) -> bool:
     (even if sbatch might call it ambiguous), and ``M`` anywhere in a short
     option bundle before the first value-taking letter (``-vMother``).
     """
-    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+    from srunx.runtime.sbatch.options import ALL_SHORT_TAKES_VALUE
 
     for tok in tokens:
         if tok.startswith("--"):
@@ -281,7 +278,7 @@ def has_clusters_option(tokens: Sequence[str]) -> bool:
             for letter in tok[1:]:
                 if letter == "M":
                     return True
-                if _ALL_SHORT_TAKES_VALUE.get(letter, False):
+                if ALL_SHORT_TAKES_VALUE.get(letter, False):
                     break
     return False
 
