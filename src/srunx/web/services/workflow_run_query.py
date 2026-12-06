@@ -42,7 +42,7 @@ def parse_run_id(run_id: str) -> int:
 def serialize_run(
     run: DBWorkflowRun,
     memberships: list[WorkflowRunJob],
-    jobs_by_id: dict[int, str],
+    jobs_by_id: dict[str, str],
 ) -> dict[str, Any]:
     """Build the API response for a workflow run.
 
@@ -79,7 +79,7 @@ def build_run_response(conn: sqlite3.Connection, run: DBWorkflowRun) -> dict[str
         return serialize_run(run, [], {})
     memberships = WorkflowRunJobRepository(conn).list_by_run(run.id)
     job_repo = JobRepository(conn)
-    jobs_by_id: dict[int, str] = {}
+    jobs_by_id: dict[str, str] = {}
     for m in memberships:
         # V5+: ``jobs_row_id`` is the authoritative FK to ``jobs.id``.
         # Looking up via ``get_by_row_id`` avoids the pre-V5

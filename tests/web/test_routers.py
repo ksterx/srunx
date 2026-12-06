@@ -177,7 +177,7 @@ class TestJobsRouter:
         assert data["stderr"] == ""
         assert data["stdout_offset"] == 24
         mock_adapter.get_job_output.assert_called_once_with(
-            10001, stdout_offset=14, stderr_offset=14
+            "10001", stdout_offset=14, stderr_offset=14
         )
 
     def test_get_logs_not_found(
@@ -193,7 +193,7 @@ class TestJobsRouter:
             json={"name": "new-job", "script_content": "#!/bin/bash\necho hello"},
         )
         assert resp.status_code == 201
-        assert resp.json()["job_id"] == 10002
+        assert resp.json()["job_id"] == "10002"
 
     def test_slurm_error_returns_502(
         self, client: TestClient, mock_adapter: MagicMock
@@ -306,7 +306,7 @@ class TestJobsRouterScriptPath:
 
         assert resp.status_code == 201, resp.text
         body = resp.json()
-        assert body["job_id"] == 99001
+        assert body["job_id"] == "99001"
         assert body["name"] == "in-place-job"
 
         # Local→remote translation: ``project/run.sh`` under
@@ -1156,7 +1156,7 @@ class TestWorkflowsRouter:
         assert resp.status_code == 502
 
         # R2: the already-submitted job must have been cancelled.
-        mock_adapter.cancel_job.assert_any_call(30001)
+        mock_adapter.cancel_job.assert_any_call("30001")
 
         # The run was marked failed with a useful error.
         conn = open_connection()
@@ -1173,7 +1173,7 @@ class TestWorkflowsRouter:
             assert run.id is not None
             memberships = WorkflowRunJobRepository(conn).list_by_run(run.id)
             by_name = {m.job_name: m for m in memberships}
-            assert by_name["a"].job_id == 30001
+            assert by_name["a"].job_id == "30001"
             assert by_name["b"].job_id is None
         finally:
             conn.close()
@@ -2384,3 +2384,44 @@ class TestWorkflowsRouterInPlace:
         assert "boom" in detail
         # Critical: must NOT be classified as a sync failure.
         assert "Mount sync failed" not in detail
+
+
+class TestStringJobIds:
+    """Array task ids (``123_4``) route end to end as strings (REQ-F1)."""
+
+    def test_get_job_passes_array_task_id(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        resp = client.get("/api/jobs/123_4")
+        assert resp.status_code == 200
+        mock_adapter.get_job.assert_called_once_with("123_4")
+
+    def test_cancel_job_passes_array_task_id(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        resp = client.delete("/api/jobs/123_4")
+        assert resp.status_code == 204
+        mock_adapter.cancel_job.assert_called_once_with("123_4")
+
+    def test_logs_pass_array_task_id(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        resp = client.get("/api/jobs/123_4/logs")
+        assert resp.status_code == 200
+        mock_adapter.get_job_output.assert_called_once_with(
+            "123_4", stdout_offset=0, stderr_offset=0
+        )
+
+    @pytest.mark.parametrize("bad", ["12a", "1__2", "123+0"])
+    def test_malformed_id_is_400(self, client: TestClient, bad: str) -> None:
+        assert client.get(f"/api/jobs/{bad}").status_code == 400
+        assert client.delete(f"/api/jobs/{bad}").status_code == 400
+        assert client.get(f"/api/jobs/{bad}/logs").status_code == 400
+
+    def test_submit_response_carries_string_job_id(self, client: TestClient) -> None:
+        resp = client.post(
+            "/api/jobs",
+            json={"name": "new-job", "script_content": "#!/bin/bash\necho hello"},
+        )
+        assert resp.status_code == 201
+        assert resp.json()["job_id"] == "10002"

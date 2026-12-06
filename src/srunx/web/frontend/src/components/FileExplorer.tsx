@@ -323,7 +323,7 @@ function SubmitDialog({
   const fullRemotePath = joinRemotePath(mountRemote, filePath);
   const [jobName, setJobName] = useState(fileName.replace(/\.[^.]+$/, ""));
   const [submitting, setSubmitting] = useState(false);
-  const [result, setResult] = useState<{ job_id: number | null } | null>(null);
+  const [result, setResult] = useState<{ job_id: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Notification controls

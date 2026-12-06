@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, model_validator
 
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import base_job_id, normalize_job_id
 from srunx.observability.notifications.service import NotificationService
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
 from srunx.observability.storage.repositories.endpoints import EndpointRepository
@@ -178,10 +179,21 @@ def _validate_notify_endpoint(conn: sqlite3.Connection, req: JobSubmitRequest) -
         )
 
 
+def _job_id_param(job_id: str) -> str:
+    """Validate a ``{job_id}`` path segment (``123``, ``123_4``, ``123_[1-5]``)."""
+    try:
+        normalized = normalize_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid job ID") from exc
+    if int(base_job_id(normalized)) <= 0:
+        raise HTTPException(status_code=400, detail="Invalid job ID")
+    return normalized
+
+
 def _record_and_watch(
     conn: sqlite3.Connection,
     *,
-    job_id: int,
+    job_id: str,
     job_name: str,
     req: JobSubmitRequest,
     adapter: SlurmSSHClient,
@@ -389,7 +401,7 @@ def _submit_in_place(
     # the row but still creates the notification watch.
     return {
         "name": getattr(submitted, "name", None) or req.job_name or req.name,
-        "job_id": int(submitted.job_id) if submitted.job_id else None,
+        "job_id": submitted.job_id or None,
         "status": "PENDING",
         "depends_on": [],
         "command": [],
@@ -487,11 +499,13 @@ async def submit_job(
     # Persist the submission + (optionally) create a notification watch.
     job_id = result.get("job_id")
     if job_id:
+        job_id = normalize_job_id(job_id)
+        result["job_id"] = job_id
         try:
             await anyio.to_thread.run_sync(
                 lambda: _record_and_watch(
                     conn,
-                    job_id=int(job_id),
+                    job_id=job_id,
                     job_name=req.job_name or req.name,
                     req=req,
                     adapter=adapter,
@@ -522,12 +536,10 @@ async def list_jobs(
 
 @router.get("/{job_id}")
 async def get_job(
-    job_id: int,
+    job_id: str = Depends(_job_id_param),
     adapter: SlurmSSHClient = Depends(get_adapter),
 ) -> dict[str, Any]:
     """Get a single job's status via SSH."""
-    if job_id <= 0:
-        raise HTTPException(status_code=400, detail="Invalid job ID")
     try:
         return await anyio.to_thread.run_sync(lambda: adapter.get_job(job_id))
     except ValueError as e:
@@ -538,12 +550,10 @@ async def get_job(
 
 @router.delete("/{job_id}", status_code=204)
 async def cancel_job(
-    job_id: int,
+    job_id: str = Depends(_job_id_param),
     adapter: SlurmSSHClient = Depends(get_adapter),
 ) -> Response:
     """Cancel a SLURM job via SSH."""
-    if job_id <= 0:
-        raise HTTPException(status_code=400, detail="Invalid job ID")
     try:
         await anyio.to_thread.run_sync(lambda: adapter.cancel_job(job_id))
     except Exception as e:
@@ -553,7 +563,7 @@ async def cancel_job(
 
 @router.get("/{job_id}/logs")
 async def get_job_logs(
-    job_id: int,
+    job_id: str = Depends(_job_id_param),
     stdout_offset: int = 0,
     stderr_offset: int = 0,
     adapter: SlurmSSHClient = Depends(get_adapter),
@@ -563,8 +573,6 @@ async def get_job_logs(
     Pass ``stdout_offset`` / ``stderr_offset`` (byte positions) to
     receive only the **new** content since the last read.
     """
-    if job_id <= 0:
-        raise HTTPException(status_code=400, detail="Invalid job ID")
     try:
         (
             stdout,

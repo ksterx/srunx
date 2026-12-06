@@ -57,7 +57,7 @@ class WorkflowRunCancellationService:
                 continue
             try:
                 await anyio.to_thread.run_sync(
-                    lambda jid=m.job_id: adapter.cancel_job(int(jid))  # type: ignore[misc]
+                    lambda jid=m.job_id: adapter.cancel_job(jid)  # type: ignore[misc]
                 )
             except Exception as e:
                 errors.append(f"{m.job_name}: {e}")

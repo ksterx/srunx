@@ -176,17 +176,17 @@ class TestHistoryRecent:
         assert resp.status_code == 200
         data = resp.json()
         assert len(data) == 3
-        assert data[0]["job_id"] == 102  # newest first
+        assert data[0]["job_id"] == "102"  # newest first
         # name → job_name alias round-trips
         assert data[0]["job_name"] == "cancelled-job"
         # workflow_name comes from the LEFT JOIN
-        workflow_entry = next(e for e in data if e["job_id"] == 101)
+        workflow_entry = next(e for e in data if e["job_id"] == "101")
         assert workflow_entry["workflow_name"] == "ml_pipeline"
         # ``gpus`` = nodes * gpus_per_node so ``serialize_history_entry``
         # (which reads ``entry.get('gpus')``) doesn't return null.
         # Job 100: 1 node × 4 gpus/node = 4. Job 101: 2 × 4 = 8.
         # Job 102: missing nodes/gpus → COALESCE(0, 0) = 0.
-        train_entry = next(e for e in data if e["job_id"] == 100)
+        train_entry = next(e for e in data if e["job_id"] == "100")
         assert train_entry["gpus"] == 4
         assert workflow_entry["gpus"] == 8
         assert data[0]["gpus"] == 0

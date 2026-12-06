@@ -26,6 +26,8 @@ const TABS: ReadonlyArray<{
   },
 ];
 
+const JOB_ID_RE = /^\d+(_(\d+|\[[0-9,\-:%]+\]))?$/;
+
 function tabFromPath(pathname: string, jobId: string): TabKey {
   if (pathname.endsWith(`/jobs/${jobId}/logs`)) return "logs";
   if (pathname.endsWith(`/jobs/${jobId}/notifications`)) return "notifications";
@@ -34,8 +36,9 @@ function tabFromPath(pathname: string, jobId: string): TabKey {
 
 export function JobDetail() {
   const { jobId } = useParams<{ jobId: string }>();
-  const id = Number(jobId);
-  const isValidId = Boolean(jobId) && !Number.isNaN(id);
+  // Job ids are strings: "123", array tasks "123_4", ranges "123_[1-5]".
+  const id = jobId ?? "";
+  const isValidId = JOB_ID_RE.test(id);
   const location = useLocation();
   const activeTab = useMemo(
     () => (jobId ? tabFromPath(location.pathname, jobId) : "overview"),
