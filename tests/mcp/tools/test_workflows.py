@@ -16,6 +16,7 @@ import yaml
 
 from srunx.mcp.tools.workflows import (
     create_workflow,
+    get_workflow,
     list_workflows,
     run_workflow,
     validate_workflow,
@@ -1265,3 +1266,189 @@ class TestRunWorkflowNotification:
             self._fake_slurm(slurm_cls)
             run_workflow(str(yaml_path), cluster="local")
         assert self._rows("SELECT id FROM watches") == []
+
+
+class TestValidateWorkflowCells:
+    @staticmethod
+    def _sweep_yaml(tmp_path: Path) -> Path:
+        # Only the third cell (dep=ghost) is broken.
+        data = {
+            "name": "cells",
+            "args": {"dep": "t"},
+            "jobs": [
+                {"name": "t", "command": ["echo", "x"]},
+                {"name": "u", "command": ["echo", "x"], "depends_on": ["{{ dep }}"]},
+            ],
+            "sweep": {"matrix": {"dep": ["t", "t", "ghost", "t"]}, "max_parallel": 2},
+        }
+        path = tmp_path / "cells.yaml"
+        path.write_text(yaml.dump(data))
+        return path
+
+    def test_bad_cell_fails_validation(self, tmp_path: Path, isolated_db: Path):
+        result = validate_workflow(str(self._sweep_yaml(tmp_path)))
+        assert result["success"] is False
+        assert "cell 2" in result["error"]
+
+    def test_tool_sweep_cells_are_validated_too(self, tmp_path: Path, isolated_db):
+        path = _write_workflow(tmp_path)
+        data = yaml.safe_load(path.read_text())
+        data["jobs"][0]["depends_on"] = ["{{ dep }}"]
+        data["args"]["dep"] = "x"
+        path.write_text(yaml.dump(data))
+        result = validate_workflow(
+            str(path), sweep={"matrix": {"dep": ["train", "nope"]}}
+        )
+        assert result["success"] is False
+        assert "cell 0" in result["error"] or "cell 1" in result["error"]
+
+    def test_valid_sweep_reports_cell_count(self, tmp_path: Path, isolated_db: Path):
+        path = _write_sweep_workflow(tmp_path)
+        result = validate_workflow(str(path))
+        assert result["success"] is True, result
+        assert result["cell_count"] == 2
+        assert result["valid"] is True
+
+    def test_plain_workflow_has_no_cells(self, tmp_path: Path, isolated_db: Path):
+        result = validate_workflow(str(_write_workflow(tmp_path)))
+        assert result["success"] is True, result
+        assert result["cell_count"] == 0
+
+
+class TestListWorkflowsProject:
+    @staticmethod
+    def _wf(path: Path, name: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            yaml.dump({"name": name, "jobs": [{"name": "a", "command": ["echo"]}]})
+        )
+
+    def test_includes_project_workflows_dir(self, tmp_path: Path):
+        root = tmp_path / "proj"
+        self._wf(root / ".srunx" / "workflows" / "train.yaml", "train")
+        self._wf(root / ".srunx" / "workflows" / "eval.yml", "eval")
+        self._wf(root / "flows" / "plain.yaml", "plain")
+        self._wf(root / ".hidden" / "secret.yaml", "secret")
+        self._wf(root / ".srunx" / "other" / "nope.yaml", "nope")
+        (root / ".srunx" / "config.toml").write_text('name = "proj"\n')
+
+        result = list_workflows(project=str(root))
+        names = sorted(w["name"] for w in result["workflows"])
+        assert result["success"] is True
+        assert names == ["eval", "plain", "train"]
+
+    def test_directory_plus_project(self, tmp_path: Path):
+        root = tmp_path / "proj"
+        self._wf(root / ".srunx" / "workflows" / "train.yaml", "train")
+        (root / ".srunx" / "config.toml").write_text('name = "proj"\n')
+        elsewhere = tmp_path / "elsewhere"
+        self._wf(elsewhere / "x.yaml", "x")
+
+        result = list_workflows(directory=str(elsewhere), project=str(root))
+        assert sorted(w["name"] for w in result["workflows"]) == ["train", "x"]
+
+    def test_no_duplicates_when_directory_is_the_project(self, tmp_path: Path):
+        root = tmp_path / "proj"
+        self._wf(root / ".srunx" / "workflows" / "train.yaml", "train")
+        (root / ".srunx" / "config.toml").write_text('name = "proj"\n')
+        result = list_workflows(directory=str(root), project=str(root))
+        assert result["count"] == 1
+
+    def test_without_project_hidden_srunx_stays_skipped(self, tmp_path: Path):
+        self._wf(tmp_path / ".srunx" / "workflows" / "train.yaml", "train")
+        result = list_workflows(directory=str(tmp_path))
+        assert result["count"] == 0
+
+
+class TestWorkflowToolsNoAmbientConfig:
+    """Workflow read tools see only the cluster / project they were given."""
+
+    @pytest.fixture
+    def env(self, tmp_path: Path, isolated_db: Path, monkeypatch: pytest.MonkeyPatch):
+        import os
+        from types import SimpleNamespace
+
+        from srunx.common.config import clear_settings_cache
+
+        cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+        cfg.write_text(
+            'default_cluster = "ambient"\n\n'
+            "[clusters.ambient]\n"
+            'transport = "local"\n'
+            '[clusters.ambient.defaults.resources]\npartition = "ambient-part"\n\n'
+            "[clusters.chosen]\n"
+            'transport = "ssh"\nhostname = "chosen.example.com"\nusername = "u"\n'
+            '[clusters.chosen.defaults.resources]\npartition = "chosen-part"\n'
+        )
+        # A project in the server's cwd with its own distinctive defaults,
+        # selecting the ambient cluster.
+        cwd_proj = tmp_path / "cwdproj"
+        (cwd_proj / ".srunx").mkdir(parents=True)
+        (cwd_proj / ".srunx" / "config.toml").write_text(
+            'name = "cwdproj"\ncluster = "ambient"\n'
+            '[defaults.resources]\npartition = "cwd-proj-part"\n'
+        )
+        # An explicit project.
+        arg_proj = tmp_path / "argproj"
+        (arg_proj / ".srunx").mkdir(parents=True)
+        (arg_proj / ".srunx" / "config.toml").write_text(
+            'name = "argproj"\n[defaults.resources]\npartition = "arg-proj-part"\n'
+        )
+        clear_settings_cache()
+        monkeypatch.setenv("SRUNX_CLUSTER", "ambient")
+        monkeypatch.chdir(cwd_proj)
+        return SimpleNamespace(
+            yaml=_write_workflow(tmp_path), arg_proj=arg_proj, tmp=tmp_path
+        )
+
+    @staticmethod
+    def _seen_partition(call) -> str | None:
+        from srunx.common.config import get_config
+        from srunx.runtime.workflow.runner import WorkflowRunner
+
+        real = WorkflowRunner.from_yaml
+        seen: list[str | None] = []
+
+        def spy(*args, **kwargs):
+            seen.append(get_config().resources.partition)
+            return real(*args, **kwargs)
+
+        with patch(
+            "srunx.runtime.workflow.runner.WorkflowRunner.from_yaml", side_effect=spy
+        ):
+            result = call()
+        assert result["success"] is True, result
+        assert seen, "loader never ran"
+        assert len(set(seen)) == 1, seen
+        return seen[0]
+
+    @pytest.mark.parametrize("tool", ["validate", "get"])
+    def test_no_cluster_no_project_shows_no_defaults(self, env, tool):
+        fn = validate_workflow if tool == "validate" else get_workflow
+        assert self._seen_partition(lambda: fn(str(env.yaml))) is None
+
+    @pytest.mark.parametrize("tool", ["validate", "get"])
+    def test_cluster_shows_exactly_that_cluster(self, env, tool):
+        fn = validate_workflow if tool == "validate" else get_workflow
+        got = self._seen_partition(lambda: fn(str(env.yaml), cluster="chosen"))
+        assert got == "chosen-part"
+
+    @pytest.mark.parametrize("tool", ["validate", "get"])
+    def test_project_shows_exactly_that_project(self, env, tool):
+        fn = validate_workflow if tool == "validate" else get_workflow
+        got = self._seen_partition(lambda: fn(str(env.yaml), project=str(env.arg_proj)))
+        assert got == "arg-proj-part"
+
+    @pytest.mark.parametrize("tool", ["validate", "get"])
+    def test_project_and_cluster_layer_in_order(self, env, tool):
+        fn = validate_workflow if tool == "validate" else get_workflow
+        got = self._seen_partition(
+            lambda: fn(str(env.yaml), project=str(env.arg_proj), cluster="chosen")
+        )
+        # project defaults outrank the user's cluster defaults
+        assert got == "arg-proj-part"
+
+    def test_unknown_cluster_is_an_error(self, env):
+        result = validate_workflow(str(env.yaml), cluster="nope")
+        assert result["success"] is False
+        assert "nope" in result["error"]

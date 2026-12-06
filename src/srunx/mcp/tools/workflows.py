@@ -9,6 +9,7 @@ and reference workflow-layer types.
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +70,25 @@ def _sweep_params(
         None if fail_fast is None else bool(fail_fast),
         max_parallel,
     )
+
+
+@contextlib.contextmanager
+def _config_scope(project: str | None, cluster: str | None) -> Iterator[None]:
+    """Load workflows under exactly the given project and cluster.
+
+    The server's cwd project, ``$SRUNX_CLUSTER`` and ``default_cluster`` are
+    never consulted: without ``cluster`` the effective config has only the
+    built-in, system, user and (given) project defaults.
+    """
+    from srunx.common.config import activate_config, load_settings, project_scope
+
+    with project_scope(project):
+        settings = load_settings()
+        name = cluster or None
+        if name is not None:
+            settings.cluster(name)  # unknown cluster: ConfigError
+        with activate_config(settings.effective(name)):
+            yield
 
 
 def _guarded_prepare(
@@ -184,40 +204,48 @@ def validate_workflow(
     yaml_path: str,
     args: dict[str, Any] | None = None,
     sweep: dict[str, Any] | None = None,
+    project: str | None = None,
+    cluster: str | None = None,
 ) -> dict[str, Any]:
     """Validate a workflow YAML file for correctness.
 
     Checks for valid YAML syntax, correct job structure, dependency resolution,
-    and circular dependency detection. ``python:`` values are rejected.
+    and circular dependency detection. With a sweep (in the YAML, in ``sweep``,
+    or both, merged like ``run_workflow``) every cell is loaded and validated,
+    not just the first. ``python:`` values are rejected.
+
+    Configuration comes only from ``project`` and ``cluster`` when given; the
+    server's working directory, ``$SRUNX_CLUSTER`` and ``default_cluster`` are
+    never used.
 
     Args:
         yaml_path: Path to the YAML workflow file to validate
         args: Optional mapping merged over the YAML ``args``
         sweep: Optional sweep spec (``matrix`` / ``fail_fast`` / ``max_parallel``)
-            merged with the YAML ``sweep:`` block
+        project: Project root whose defaults apply
+        cluster: Cluster whose defaults apply
     """
     try:
+        from srunx.runtime.workflow.prep import validate_all_sweep_cells
         from srunx.runtime.workflow.runner import WorkflowRunner
 
-        _guarded_prepare(yaml_path, args, sweep)
-        runner = WorkflowRunner.from_yaml(yaml_path, args_override=args or None)
-        runner.workflow.validate()
+        with _config_scope(project, cluster):
+            prepared = _guarded_prepare(yaml_path, args, sweep)
+            if prepared.sweep_spec is not None:
+                validate_all_sweep_cells(prepared)
+                cell_args: dict[str, Any] | None = prepared.cell_args[0]
+            else:
+                cell_args = args or None
+            runner = WorkflowRunner.from_yaml(yaml_path, args_override=cell_args)
+            runner.workflow.validate()
 
-        jobs_info = []
-        for job in runner.workflow.jobs:
-            info: dict[str, Any] = {"name": job.name, "depends_on": job.depends_on}
-            if hasattr(job, "command"):
-                cmd = job.command
-                info["command"] = cmd if isinstance(cmd, str) else " ".join(cmd or [])
-            if hasattr(job, "script_path"):
-                info["script_path"] = job.script_path
-            jobs_info.append(info)
-
+        jobs_info = [_job_info(job) for job in runner.workflow.jobs]
         return ok(
             name=runner.workflow.name,
             valid=True,
             job_count=len(runner.workflow.jobs),
             jobs=jobs_info,
+            cell_count=len(prepared.cell_args),
         )
     except Exception as e:
         return error_from_exception(e)
@@ -735,55 +763,88 @@ def _run_sweep_cells(
 
 
 @mcp.tool()
-def list_workflows(directory: str = ".") -> dict[str, Any]:
-    """List workflow YAML files in a directory.
+def list_workflows(
+    directory: str | None = None, project: str | None = None
+) -> dict[str, Any]:
+    """List workflow YAML files in a directory and a project.
 
-    Scans the directory for YAML files that contain a valid srunx workflow
-    structure (must have 'name' and 'jobs' keys).
+    Scans for YAML files that contain a valid srunx workflow structure
+    (must have a 'jobs' key). Hidden directories are skipped, except that
+    ``<project>/.srunx/workflows`` is always included when ``project`` is given.
 
     Args:
-        directory: Directory to search for workflow files (default: current directory)
+        directory: Directory to search (default: the project root when
+            ``project`` is given, otherwise the current directory)
+        project: Project root (directory holding ``.srunx/config.toml``)
     """
     try:
-        search_dir = Path(directory).resolve()
-        yaml_files = list(search_dir.glob("**/*.yaml")) + list(
-            search_dir.glob("**/*.yml")
-        )
+        from srunx.common import paths
 
-        workflows = []
-        for yf in yaml_files:
-            parts = yf.relative_to(search_dir).parts
-            if any(
-                p.startswith(".") or p in ("node_modules", ".venv", "__pycache__")
-                for p in parts
-            ):
-                continue
-            try:
-                with open(yf) as f:
-                    data = yaml.safe_load(f)
-                if isinstance(data, dict) and "jobs" in data:
-                    workflows.append(
-                        {
-                            "path": str(yf),
-                            "name": data.get("name", "unnamed"),
-                            "job_count": len(data["jobs"]),
-                            "job_names": [j.get("name", "?") for j in data["jobs"]],
-                        }
-                    )
-            except Exception:
-                continue
+        roots: list[Path] = []
+        project_workflows: Path | None = None
+        if project:
+            project_root = Path(project).expanduser().resolve()
+            project_workflows = paths.project_workflows_dir(project_root)
+            roots.append(Path(directory).resolve() if directory else project_root)
+        else:
+            roots.append(Path(directory or ".").resolve())
+
+        workflows: list[dict[str, Any]] = []
+        seen: set[Path] = set()
+
+        def scan(search_dir: Path, *, hidden_ok: bool) -> None:
+            files = list(search_dir.glob("**/*.yaml")) + list(
+                search_dir.glob("**/*.yml")
+            )
+            for yf in sorted(files):
+                parts = yf.relative_to(search_dir).parts
+                if not hidden_ok and any(
+                    p.startswith(".") or p in ("node_modules", ".venv", "__pycache__")
+                    for p in parts
+                ):
+                    continue
+                if yf in seen:
+                    continue
+                try:
+                    with open(yf) as f:
+                        data = yaml.safe_load(f)
+                    if isinstance(data, dict) and "jobs" in data:
+                        seen.add(yf)
+                        workflows.append(
+                            {
+                                "path": str(yf),
+                                "name": data.get("name", "unnamed"),
+                                "job_count": len(data["jobs"]),
+                                "job_names": [j.get("name", "?") for j in data["jobs"]],
+                            }
+                        )
+                except Exception:
+                    continue
+
+        for root in roots:
+            scan(root, hidden_ok=False)
+        if project_workflows is not None:
+            scan(project_workflows, hidden_ok=False)
 
         return ok(workflows=workflows, count=len(workflows))
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @mcp.tool()
-def get_workflow(yaml_path: str) -> dict[str, Any]:
+def get_workflow(
+    yaml_path: str, project: str | None = None, cluster: str | None = None
+) -> dict[str, Any]:
     """Read and parse a workflow YAML file, returning its full structure.
+
+    Configuration comes only from ``project`` and ``cluster`` when given; the
+    server's working directory, ``$SRUNX_CLUSTER`` and ``default_cluster`` are
+    never used.
 
     Args:
         yaml_path: Path to the YAML workflow file
+        project: Project root whose defaults apply
+        cluster: Cluster whose defaults apply
     """
     try:
         path = Path(yaml_path)
@@ -799,7 +860,8 @@ def get_workflow(yaml_path: str) -> dict[str, Any]:
         from srunx.runtime.workflow.runner import WorkflowRunner
 
         reject_python_in_workflow(yaml_path, None, None)
-        runner = WorkflowRunner.from_yaml(yaml_path)
+        with _config_scope(project, cluster):
+            runner = WorkflowRunner.from_yaml(yaml_path)
 
         jobs_detail = []
         for job in runner.workflow.jobs:
