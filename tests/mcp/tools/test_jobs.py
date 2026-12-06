@@ -58,6 +58,9 @@ class FakeSlurm:
     def submit(self, job, **kw):
         self.calls.append((job, kw))
         job.job_id = "5"
+        from srunx.observability.storage.cli_helpers import record_submission_from_job
+
+        record_submission_from_job(job)
         return job
 
 
@@ -598,6 +601,206 @@ class TestSubmitJobSnapshot:
         root = _project(tmp_path)
         result = ssh.call(snapshot=True, sync=True, project=str(root))
         assert result["error_code"] == "usage_error"
+
+
+def _approval_file_state():
+    from srunx.common import paths
+
+    path = paths.state_dir() / "approved-sync-targets.json"
+    return path.read_bytes() if path.exists() else None
+
+
+@pytest.fixture
+def no_side_effects(monkeypatch):
+    """Everything a real submission touches fails the test if reached."""
+    boom = MagicMock(side_effect=AssertionError("side effect during dry run"))
+    monkeypatch.setattr("srunx.mcp.tools.jobs.submit_sbatch", boom)
+    monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", boom)
+    monkeypatch.setattr("srunx.sync.service.acquire_sync_lock", boom)
+    monkeypatch.setattr("srunx.sync.approval.ensure_approved", boom)
+    monkeypatch.setattr("srunx.sync.approval.approve", boom)
+    monkeypatch.setattr("srunx.runtime.sbatch.snapshot.SnapshotService", boom)
+    return boom
+
+
+class TestSubmitJobDryRun:
+    def test_wrap_dry_run_reports_the_plan(self, fake_slurm, no_side_effects):
+        result = _call(
+            _local_rt(),
+            command="echo $HOME",
+            partition="gpu",
+            gres="gpu:1",
+            sbatch_args=["--qos=q"],
+            env_vars={"TOKEN": "sekret-value"},
+            dry_run=True,
+        )
+        assert result["success"] is True, result
+        assert result["dry_run"] is True
+        assert result["sbatch_args"] == ["--gres=gpu:1", "--qos=q"]
+        assert any(
+            r["key"] == "partition" and r["value"] == "gpu" for r in result["resolved"]
+        )
+        assert "bash" in result["script"]
+        assert result["would_sync"] is False
+        assert result["warnings"] == []
+        assert "job_id" not in result
+        assert fake_slurm.instances == []
+        assert "sekret-value" not in repr(result)
+        assert result["resolved_env_var_names"] == ["TOKEN"]
+
+    def test_script_dry_run_lists_directives(
+        self, fake_slurm, tmp_path, no_side_effects
+    ):
+        script = _script(tmp_path, "#SBATCH --partition=cpu\necho\n")
+        result = _call(_local_rt(), script_path=str(script), dry_run=True)
+        assert result["directives"] == {"--partition": "cpu"}
+        assert result["script"] == "#SBATCH --partition=cpu"
+        assert fake_slurm.instances == []
+
+    def test_usage_errors_still_apply(self, no_side_effects):
+        result = _call(
+            _local_rt(), command="x", sbatch_args=["--parsable"], dry_run=True
+        )
+        assert result["error_code"] == "usage_error"
+
+    def test_ssh_in_place_dry_run_transfers_and_records_nothing(
+        self, ssh, no_side_effects
+    ):
+        before = _approval_file_state()
+        result = ssh.call(dry_run=True)
+        assert result["success"] is True, result
+        assert result["would_sync"] is True
+        assert result["sync_target"] == {
+            "cluster": "gold",
+            "local": str(ssh.mount),
+            "remote": "/r/proj",
+            "approved": False,
+        }
+        assert _approval_file_state() == before
+        ssh.rt.job_ops.submit_remote_sbatch.assert_not_called()
+
+    def test_no_sync_dry_run_does_not_sync(self, ssh, no_side_effects):
+        result = ssh.call(dry_run=True, sync=False)
+        assert result["would_sync"] is False
+
+    def test_snapshot_dry_run_creates_nothing(
+        self, ssh, tmp_path, monkeypatch, no_side_effects
+    ):
+        from srunx.snapshot import SnapshotPlan
+
+        root = _project(tmp_path)
+        script = _script(root, name="snap.sbatch")
+        monkeypatch.setattr(
+            "srunx.runtime.sbatch.plan.build_snapshot_plan",
+            lambda *, script, rev, cwd: SnapshotPlan(
+                repo_top=root,
+                repo_id="repo-123456789abc",
+                sha="b" * 40,
+                script_rel="snap.sbatch",
+                script_text=script.read_text(),
+                cwd_rel=None,
+                warnings=(),
+            ),
+        )
+        before = _approval_file_state()
+        result = _call(
+            ssh.rt,
+            cluster="gold",
+            script_path=str(script),
+            snapshot=True,
+            project=str(root),
+            dry_run=True,
+        )
+        assert result["success"] is True, result
+        assert result["snapshot"]["commit"] == "b" * 40
+        assert result["would_sync"] is False
+        assert _approval_file_state() == before
+
+
+def _seed_endpoint(name="primary", disabled=False):
+    from srunx.observability.storage.connection import initialized_connection
+    from srunx.observability.storage.repositories.endpoints import EndpointRepository
+
+    with initialized_connection() as conn:
+        repo = EndpointRepository(conn)
+        endpoint_id = repo.create(
+            kind="slack_webhook",
+            name=name,
+            config={"webhook_url": "https://hooks.slack.com/services/A/B/C"},
+        )
+        if disabled:
+            repo.disable(endpoint_id)
+
+
+def _watch_count():
+    from srunx.observability.storage.connection import initialized_connection
+
+    with initialized_connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0]
+
+
+class TestSubmitJobNotification:
+    def test_endpoint_attaches_a_watch(self, fake_slurm):
+        _seed_endpoint()
+        result = _call(_local_rt(), command="x", endpoint="primary", preset="terminal")
+        assert result["success"] is True, result
+        assert result["notification"]["attached"] is True
+        assert _watch_count() == 1
+
+    def test_no_endpoint_attaches_nothing(self, fake_slurm):
+        _seed_endpoint()
+        result = _call(_local_rt(), command="x")
+        assert "notification" not in result
+        assert _watch_count() == 0
+
+    def test_default_endpoint_config_is_not_consulted(self, fake_slurm):
+        from tests.conftest import append_user_config
+
+        _seed_endpoint()
+        append_user_config('[notifications]\ndefault_endpoint_name = "primary"\n')
+        result = _call(_local_rt(), command="x")
+        assert "notification" not in result
+        assert _watch_count() == 0
+
+    @pytest.mark.parametrize(
+        "kwargs,setup,code",
+        [
+            ({"endpoint": "missing"}, None, "endpoint_not_found"),
+            (
+                {"endpoint": "primary"},
+                lambda: _seed_endpoint(disabled=True),
+                "endpoint_disabled",
+            ),
+            (
+                {"endpoint": "primary", "preset": "bogus"},
+                _seed_endpoint,
+                "invalid_preset",
+            ),
+            (
+                {"endpoint": "primary", "preset": "digest"},
+                _seed_endpoint,
+                "unsupported_preset",
+            ),
+        ],
+    )
+    def test_attach_errors_do_not_fail_the_submission(
+        self, fake_slurm, kwargs, setup, code
+    ):
+        if setup:
+            setup()
+        result = _call(_local_rt(), command="x", **kwargs)
+        assert result["success"] is True, result
+        assert result["job_id"] == "5"
+        assert result["notification"]["attached"] is False
+        assert result["notification"]["error_code"] == code
+        assert _watch_count() == 0
+
+    def test_dry_run_attaches_nothing(self, fake_slurm):
+        _seed_endpoint()
+        result = _call(_local_rt(), command="x", endpoint="primary", dry_run=True)
+        assert result["success"] is True, result
+        assert _watch_count() == 0
+        assert "notification" not in result
 
 
 class TestListJobs:

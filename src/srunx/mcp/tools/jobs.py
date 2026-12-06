@@ -13,7 +13,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
-from srunx.common.config import apply_unset, load_settings
+from srunx.common.config import SrunxConfig, apply_unset, load_settings
+from srunx.common.logging import get_logger
 from srunx.domain import Job
 from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import (
@@ -25,11 +26,13 @@ from srunx.mcp.helpers import (
 )
 from srunx.mcp.transport import mcp_transport
 from srunx.runtime.sbatch.errors import SbatchUsageError
-from srunx.runtime.sbatch.plan import plan_sbatch
+from srunx.runtime.sbatch.plan import plan_sbatch, render_plan_script
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
 from srunx.sync import approval
 from srunx.sync.errors import SyncNotApprovedError
+
+logger = get_logger(__name__)
 
 
 @blocking_tool()
@@ -61,6 +64,9 @@ def submit_job(
     approve_new_target: bool = False,
     snapshot: bool = False,
     snapshot_rev: str | None = None,
+    dry_run: bool = False,
+    endpoint: str | None = None,
+    preset: str | None = None,
     log_dir: str | None = None,
     work_dir: str | None = None,
     cluster: str | None = None,
@@ -110,6 +116,14 @@ def submit_job(
         snapshot: Run from a read-only per-commit snapshot of the project's git
             repo (SSH only; needs ``project``).
         snapshot_rev: Snapshot this revision instead of HEAD (implies ``snapshot``).
+        dry_run: Plan only: return the resolved values, the final ``sbatch``
+            arguments, the script (or its ``#SBATCH`` directives) and whether a
+            sync would run. Nothing is synced, approved, snapshotted, locked or
+            submitted.
+        endpoint: Notification endpoint name; attaches a watch to the new job.
+            A failure to attach is reported under ``notification`` and does not
+            fail the submission. Deliveries are sent by the web server's poller.
+        preset: Notification preset (default: the configured ``default_preset``).
         log_dir: Directory for stdout/stderr log files
         work_dir: Working directory for the job. Over SSH it falls back to the
             configured ``work_dir``; with neither the call fails.
@@ -153,10 +167,12 @@ def submit_job(
                 snapshot=snapshot,
                 snapshot_rev=snapshot_rev,
             )
-            plan = _plan_request(request, rt, cluster=cluster, unset=unset)
+            plan, config = _plan_request(request, rt, cluster=cluster, unset=unset)
+            if dry_run:
+                return _dry_run_response(plan, rt)
             _require_sync_approval(plan, rt, approve_new_target=approve_new_target)
             result = submit_sbatch(plan, rt, assume_yes=approve_new_target)
-            return ok(
+            response = ok(
                 job_id=result.job_id,
                 name=result.name,
                 status=job_to_dict(result.job)["status"],
@@ -164,6 +180,16 @@ def submit_job(
                 sbatch_args=list(plan.extra_sbatch_args),
                 warnings=[*plan.warnings, *result.warnings],
             )
+            if endpoint:
+                # Only an explicit ``endpoint`` opts in; the web UI's
+                # default-endpoint setting is never consulted here.
+                response["notification"] = _attach_notification(
+                    result.job_id,
+                    endpoint,
+                    preset or config.notifications.default_preset,
+                    scheduler_key=rt.scheduler_key,
+                )
+            return response
     except Exception as e:
         return error_from_exception(e)
 
@@ -194,10 +220,7 @@ def _require_sync_approval(
     transferred.
     """
     mount = plan.in_place_mount
-    if plan.transport != "ssh" or plan.snapshot_plan is not None or mount is None:
-        return
-    effective = plan.sync_config.auto if plan.sync is None else plan.sync
-    if not (effective and mount.sync_enabled):
+    if mount is None or not _sync_needed(plan):
         return
     profile_name = rt.profile_name or plan.cluster_name
     if approval.is_approved(profile_name, mount.remote) or approve_new_target:
@@ -226,7 +249,7 @@ def _plan_request(
     *,
     cluster: str | None,
     unset: list[str] | None,
-) -> SbatchPlan:
+) -> tuple[SbatchPlan, SrunxConfig]:
     """Plan *request* against the effective config of the explicit *cluster*."""
     assert cluster is not None  # mcp_transport rejected a missing cluster
     settings = load_settings(reload=True)
@@ -252,7 +275,109 @@ def _plan_request(
             "defaults.work_dir.",
             param_hint="work_dir",
         )
-    return plan
+    return plan, config
+
+
+def _sync_needed(plan: SbatchPlan) -> bool:
+    """Whether submitting *plan* would rsync a mount first."""
+    mount = plan.in_place_mount
+    if plan.transport != "ssh" or plan.snapshot_plan is not None or mount is None:
+        return False
+    effective = plan.sync_config.auto if plan.sync is None else plan.sync
+    return bool(effective and mount.sync_enabled)
+
+
+def _dry_run_response(plan: SbatchPlan, rt: Any) -> dict[str, Any]:
+    """The plan as a response; reads state, changes none."""
+    data = plan.to_dict()
+    response = ok(
+        dry_run=True,
+        cluster=data["cluster"],
+        mode=data["mode"],
+        route=_planned_route(plan),
+        job=data["job"],
+        sbatch_args=data["sbatch_args"],
+        resolved=data["resolved"],
+        resolved_env_var_names=data["job"]["environment"]["env_var_names"],
+        forwarded=data["forwarded"],
+        script=render_plan_script(plan),
+        directives=data["directives"],
+        snapshot=data["snapshot"],
+        would_sync=_sync_needed(plan),
+        warnings=data["warnings"],
+    )
+    mount = plan.in_place_mount
+    if mount is not None and _sync_needed(plan):
+        profile_name = rt.profile_name or plan.cluster_name
+        response["sync_target"] = {
+            "cluster": profile_name,
+            "local": mount.local,
+            "remote": mount.remote,
+            "approved": approval.is_approved(profile_name, mount.remote),
+        }
+    return response
+
+
+def _planned_route(plan: SbatchPlan) -> str:
+    if plan.transport == "local":
+        return "local"
+    if plan.snapshot_plan is not None:
+        return "snapshot"
+    return "in_place" if plan.in_place_mount is not None else "temp_upload"
+
+
+def _attach_notification(
+    job_id: str, endpoint_name: str, preset: str, *, scheduler_key: str
+) -> dict[str, Any]:
+    """Attach a watch to the submitted job; failures are returned, not raised."""
+    from srunx.observability.notifications import attach as attach_mod
+    from srunx.observability.storage.connection import initialized_connection
+    from srunx.observability.storage.repositories.endpoints import EndpointRepository
+
+    codes: tuple[tuple[type[Exception], str], ...] = (
+        (attach_mod.EndpointNotFoundError, "endpoint_not_found"),
+        (attach_mod.EndpointDisabledError, "endpoint_disabled"),
+        (attach_mod.InvalidPresetError, "invalid_preset"),
+        (attach_mod.UnsupportedPresetError, "unsupported_preset"),
+    )
+    try:
+        with initialized_connection() as conn:
+            endpoint = EndpointRepository(conn).get_by_name(
+                "slack_webhook", endpoint_name
+            )
+            if endpoint is None or endpoint.id is None:
+                return {
+                    "attached": False,
+                    "error_code": "endpoint_not_found",
+                    "error": f"Endpoint {endpoint_name!r} not found.",
+                }
+            # One transaction for endpoint validation + watch/subscription
+            # insert, like the CLI and the web router.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                attached = attach_mod.attach_job_notification(
+                    conn=conn,
+                    job_id=job_id,
+                    endpoint_id=endpoint.id,
+                    preset=preset,
+                    scheduler_key=scheduler_key,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return {
+                "attached": True,
+                "subscription_id": attached.subscription_id,
+                "created": attached.created,
+                "preset": preset,
+            }
+    except Exception as exc:  # noqa: BLE001 — never fail a submitted job
+        for exc_type, code in codes:
+            if isinstance(exc, exc_type):
+                return {"attached": False, "error_code": code, "error": str(exc)}
+        logger.warning("Failed to attach notification to job {}: {}", job_id, exc)
+        return {"attached": False, "error_code": "attach_failed", "error": str(exc)}
 
 
 @blocking_tool()
