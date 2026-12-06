@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-JOB_ID_RE = re.compile(r"^\d+(_(\d+|\[[0-9,\-:%]+\]))?$")
+JOB_ID_RE = re.compile(r"\d+(_(\d+|\[[0-9,\-:%]+\]))?")
 
 
 def normalize_job_id(value: int | str) -> str:
@@ -21,7 +21,7 @@ def normalize_job_id(value: int | str) -> str:
         if value < 0:
             raise ValueError(f"Invalid job id: {value!r}")
         return str(value)
-    if not isinstance(value, str) or not JOB_ID_RE.match(value):
+    if not isinstance(value, str) or not JOB_ID_RE.fullmatch(value):
         raise ValueError(f"Invalid job id: {value!r}")
     return value
 

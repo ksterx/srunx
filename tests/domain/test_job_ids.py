@@ -21,7 +21,9 @@ class TestNormalizeJobId:
     def test_valid_ids_are_returned_unchanged(self, value: str) -> None:
         assert normalize_job_id(value) == value
 
-    @pytest.mark.parametrize("value", ["12a", "", "1__2", "123+0", "123_", "_4", " 1"])
+    @pytest.mark.parametrize(
+        "value", ["12a", "", "1__2", "123+0", "123_", "_4", " 1", "123\n", "123_4\n"]
+    )
     def test_malformed_ids_are_rejected(self, value: str) -> None:
         with pytest.raises(ValueError):
             normalize_job_id(value)
@@ -36,7 +38,7 @@ class TestTryParseJobId:
     def test_valid(self) -> None:
         assert try_parse_job_id("123_4") == "123_4"
 
-    @pytest.mark.parametrize("text", ["123+0", "", "abc", "1__2"])
+    @pytest.mark.parametrize("text", ["123+0", "", "abc", "1__2", "123\n"])
     def test_unmodelled_returns_none_without_raising(self, text: str) -> None:
         assert try_parse_job_id(text) is None
 
