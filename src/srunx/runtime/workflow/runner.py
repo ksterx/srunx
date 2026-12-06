@@ -31,6 +31,7 @@ from srunx.domain import (
     Workflow,
 )
 from srunx.runtime.security import sandboxed_template
+from srunx.runtime.workflow.control import RunControl, WorkflowCancelled
 from srunx.runtime.workflow.loader import (
     _dependency_closure,
     _DepsNamespace,
@@ -380,6 +381,7 @@ class WorkflowRunner:
         *,
         workflow_run_id: int | None = None,
         triggered_by: "WorkflowRunTriggeredBy" = "cli",
+        control: RunControl | None = None,
     ) -> dict[str, RunnableJobType]:
         """Run a workflow with dynamic job scheduling.
 
@@ -396,10 +398,66 @@ class WorkflowRunner:
                 the sweep share materialised ``workflow_runs`` rows.
             triggered_by: Origin recorded on the row the runner creates
                 itself (ignored when ``workflow_run_id`` is given).
+            control: Optional cooperative cancel. Checked before each
+                submission and each retry and handed to the executors. Once
+                the run is cancelled no further job is submitted, every job
+                id in ``control.submitted_ids`` is cancelled, no terminal
+                transition is written (the cancel owns it) and
+                :class:`WorkflowCancelled` is raised.
 
         Returns:
             Dictionary mapping job names to completed Job instances.
         """
+        try:
+            return self._run(
+                from_job,
+                to_job,
+                single_job,
+                workflow_run_id=workflow_run_id,
+                triggered_by=triggered_by,
+                control=control,
+            )
+        except WorkflowCancelled:
+            if control is not None:
+                self._cancel_submitted(control)
+            raise
+
+    def _cancel_submitted(self, control: RunControl) -> None:
+        """``scancel`` every job this run submitted (best effort).
+
+        Covers a cancel that came from another process, which could not see
+        the jobs this process had just submitted.
+        """
+        job_ids = control.submitted_ids
+        if not job_ids:
+            return
+        try:
+            with self._get_executor_cm() as executor:
+                cancel = getattr(executor, "cancel", None)
+                if cancel is None:
+                    logger.warning(
+                        "executor cannot cancel jobs; left running: {}",
+                        list(job_ids),
+                    )
+                    return
+                for job_id in job_ids:
+                    try:
+                        cancel(job_id)
+                    except Exception as exc:  # noqa: BLE001 — often already finished
+                        logger.debug("cancel of job {} failed: {!r}", job_id, exc)
+        except Exception as exc:  # noqa: BLE001 — never mask the cancel
+            logger.warning("could not cancel submitted jobs {}: {!r}", job_ids, exc)
+
+    def _run(
+        self,
+        from_job: str | None,
+        to_job: str | None,
+        single_job: str | None,
+        *,
+        workflow_run_id: int | None,
+        triggered_by: "WorkflowRunTriggeredBy",
+        control: RunControl | None,
+    ) -> dict[str, RunnableJobType]:
         # Get the jobs to execute based on options
         jobs_to_execute = self._get_jobs_to_execute(from_job, to_job, single_job)
 
@@ -515,20 +573,45 @@ class WorkflowRunner:
             except Exception as e:
                 logger.warning(f"Failed to retrieve job logs: {e}")
 
+        def wait_before_retry(delay: float) -> None:
+            if control is None:
+                time.sleep(delay)
+            else:
+                control.wait(delay)
+
         def execute_job(job: RunnableJobType) -> RunnableJobType:
             """Execute a single job."""
+            if control is not None:
+                control.raise_if_cancelled()
             logger.info(f"⚡ {'SUBMITTED':<12} Job {job.name:<12}")
 
             try:
                 with self._get_executor_cm() as executor:
-                    result = executor.run(
-                        job,
-                        workflow_name=self.workflow.name,
-                        workflow_run_id=workflow_run_id,
-                        submission_context=self._submission_context,
-                    )
+                    if control is None:
+                        result = executor.run(
+                            job,
+                            workflow_name=self.workflow.name,
+                            workflow_run_id=workflow_run_id,
+                            submission_context=self._submission_context,
+                        )
+                    else:
+                        result = executor.run(
+                            job,
+                            workflow_name=self.workflow.name,
+                            workflow_run_id=workflow_run_id,
+                            submission_context=self._submission_context,
+                            control=control,
+                        )
                 return result
+            except WorkflowCancelled:
+                raise
             except Exception as e:
+                # A job scancelled by the cancel ends CANCELLED and the
+                # executor raises: that is the cancel, not a job failure.
+                if control is not None and control.is_cancelled():
+                    raise WorkflowCancelled(
+                        f"job {job.name} stopped: the run was cancelled"
+                    ) from e
                 # Show SLURM logs when job fails
                 if hasattr(job, "job_id") and job.job_id:
                     _show_job_logs_on_failure(job)
@@ -558,7 +641,7 @@ class WorkflowRunner:
                             logger.info(
                                 f"⏳ Waiting {job.retry_delay}s before retry..."
                             )
-                            time.sleep(job.retry_delay)
+                            wait_before_retry(job.retry_delay)
 
                         # Reset job_id for retry
                         job.job_id = None
@@ -571,6 +654,8 @@ class WorkflowRunner:
                         _show_job_logs_on_failure(result)
                     return result
 
+                except WorkflowCancelled:
+                    raise
                 except Exception as e:
                     # Handle job submission/execution errors
                     if job.can_retry():
@@ -584,7 +669,7 @@ class WorkflowRunner:
                             logger.info(
                                 f"⏳ Waiting {job.retry_delay}s before retry..."
                             )
-                            time.sleep(job.retry_delay)
+                            wait_before_retry(job.retry_delay)
 
                         # Reset job state for retry
                         job.job_id = None
@@ -624,6 +709,8 @@ class WorkflowRunner:
 
                 return results
 
+            except WorkflowCancelled:
+                raise
             except Exception as e:
                 logger.error(f"❌ Job {single_job} failed: {e}")
                 if workflow_run_id is not None:
@@ -811,6 +898,8 @@ class WorkflowRunner:
                                         )
                                         running_futures[start_ready_name] = start_future
 
+                    except WorkflowCancelled:
+                        raise
                     except Exception as e:
                         logger.error(f"❌ Job {job_name} failed: {e}")
                         raise

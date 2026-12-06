@@ -744,3 +744,109 @@ class TestExpandAndMaterialize:
             assert len(sweep_watch_rows) == 0
         finally:
             conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Cancel reaches running cells (cooperative cancel)
+# ---------------------------------------------------------------------------
+
+
+class TestCancelReachesRunningCells:
+    """A sweep cancel stops the runners of cells that are already running."""
+
+    class _Executor:
+        """Submits job ``a`` and then waits (event-based) for the cancel."""
+
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.runs: list[str] = []
+            self.cancelled: list[str] = []
+            self.controls: list[Any] = []
+
+        def run(self, job: Any, **kwargs: Any) -> Any:
+            control = kwargs["control"]
+            self.controls.append(control)
+            self.runs.append(job.name)
+            with control.submission():
+                job.job_id = f"{job.name}-1"
+                control.record_submitted(job.job_id)
+            self.started.set()
+            if not control.wait(10):
+                raise AssertionError("cancel never reached the running cell")
+            from srunx.runtime.workflow.control import WorkflowCancelled
+
+            raise WorkflowCancelled("stopped")
+
+        def cancel(self, job_id: str) -> None:
+            self.cancelled.append(job_id)
+
+        def get_job_output_detailed(self, *a: Any, **k: Any) -> dict[str, Any]:
+            return {"found_files": [], "output": "", "error": "", "searched_dirs": []}
+
+    def _orchestrator(self, tmp_path: Path, executor: Any, cells: int):
+        from contextlib import nullcontext
+
+        yaml_path = _write_yaml(
+            tmp_path / "wf2.yaml",
+            {
+                "name": "two_step",
+                "args": {"lr": 0.1},
+                "jobs": [
+                    {"name": "a", "command": ["echo", "a"]},
+                    {"name": "b", "command": ["echo", "b"], "depends_on": ["a"]},
+                ],
+            },
+        )
+        return SweepOrchestrator(
+            workflow_yaml_path=yaml_path,
+            workflow_data={"name": "two_step", "args": {"lr": 0.1}},
+            args_override=None,
+            sweep_spec=SweepSpec(
+                matrix={"lr": [0.1 * (i + 1) for i in range(cells)]},
+                fail_fast=False,
+                max_parallel=1,
+            ),
+            submission_source="mcp",
+            executor_factory=lambda: nullcontext(executor),
+        )
+
+    def _run_and_cancel(self, orch: SweepOrchestrator, executor: Any) -> Any:
+        box: dict[str, Any] = {}
+
+        def worker() -> None:
+            box["sweep"] = orch.run()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        assert executor.started.wait(10)
+        orch.request_cancel()
+        t.join(15)
+        assert not t.is_alive()
+        return box["sweep"]
+
+    def test_running_cell_submits_nothing_further(
+        self, isolated_db: Path, tmp_path: Path
+    ) -> None:
+        executor = self._Executor()
+        orch = self._orchestrator(tmp_path, executor, cells=1)
+        self._run_and_cancel(orch, executor)
+        assert executor.runs == ["a"]  # "b" never submitted
+        assert executor.cancelled == ["a-1"]
+        (control,) = executor.controls
+        assert control.cancel_event is orch.cancel_event
+
+    def test_cancelled_cell_is_counted_cancelled_not_failed(
+        self, isolated_db: Path, tmp_path: Path
+    ) -> None:
+        executor = self._Executor()
+        orch = self._orchestrator(tmp_path, executor, cells=2)
+        sweep = self._run_and_cancel(orch, executor)
+        row = _read_sweep(sweep.id)
+        assert row["cells_failed"] == 0
+        assert row["cells_cancelled"] == 2  # running cell + drained cell
+        assert row["cells_running"] == 0
+        assert row["status"] == "cancelled"
+        assert sorted(r["status"] for r in _read_cells(sweep.id)) == [
+            "cancelled",
+            "cancelled",
+        ]

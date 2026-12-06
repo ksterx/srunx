@@ -1788,3 +1788,185 @@ class TestTriggeredBy:
     def test_mcp_reaches_row_creation(self):
         create = self._run(triggered_by="mcp")
         assert create.call_args.kwargs["triggered_by"] == "mcp"
+
+
+class TestCooperativeCancel:
+    """``run(control=...)``: nothing is submitted or retried after a cancel."""
+
+    @pytest.fixture
+    def db(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        from srunx.observability.storage.connection import init_db
+
+        return init_db()
+
+    @staticmethod
+    def _run_row() -> int:
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.workflow_runs import (
+            WorkflowRunRepository,
+        )
+
+        with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
+            return WorkflowRunRepository(conn).create(
+                workflow_name="wf", yaml_path=None, args=None, triggered_by="mcp"
+            )
+
+    @staticmethod
+    def _status(run_id: int) -> str:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            return conn.execute(
+                "SELECT status FROM workflow_runs WHERE id = ?", (run_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _workflow(*, retry: int = 0) -> Workflow:
+        a = Job(name="a", command=["echo", "a"], retry=retry, retry_delay=0)
+        b = Job(name="b", command=["echo", "b"], depends_on=["a"])
+        return Workflow(name="wf", jobs=[a, b])
+
+    class _Executor:
+        def __init__(self, behaviour):
+            self.behaviour = behaviour
+            self.runs: list[str] = []
+            self.cancelled: list[str] = []
+            self.kwargs: list[dict] = []
+
+        def run(self, job, **kwargs):
+            self.runs.append(job.name)
+            self.kwargs.append(kwargs)
+            return self.behaviour(job, kwargs.get("control"))
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+
+        def get_job_output_detailed(self, job_id, job_name=None, skip_content=False):
+            return {"found_files": [], "output": "", "error": "", "searched_dirs": []}
+
+    def _runner(self, workflow, executor):
+        from contextlib import nullcontext
+
+        return WorkflowRunner(workflow, executor_factory=lambda: nullcontext(executor))
+
+    @staticmethod
+    def _control(run_id: int, **kw):
+        from srunx.runtime.workflow.control import RunControl
+
+        return RunControl(kind="workflow", run_id=run_id, **kw)
+
+    def test_no_submission_after_cancel(self, db) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                job.job_id = "1"
+                ctl.record_submitted("1")
+            ctl.request_cancel()  # arrives while "a" is monitored
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(), executor).run(
+                workflow_run_id=run_id, control=control
+            )
+        assert executor.runs == ["a"]
+        assert executor.cancelled == ["1"]
+        assert self._status(run_id) == "running"  # no terminal transition
+
+    def test_no_retry_after_cancel(self, db) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                ctl.record_submitted("5")
+            ctl.request_cancel()
+            raise RuntimeError("Job 'a' ended with status CANCELLED")
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(retry=3), executor).run(
+                workflow_run_id=run_id, control=control
+            )
+        assert executor.runs == ["a"]
+        assert executor.cancelled == ["5"]
+        assert self._status(run_id) == "running"
+
+    def test_single_job_cancel_writes_no_failed_transition(self, db) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                ctl.record_submitted("8")
+            ctl.request_cancel()
+            raise WorkflowCancelled("stopped")
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(), executor).run(
+                single_job="a", workflow_run_id=run_id, control=control
+            )
+        assert executor.cancelled == ["8"]
+        assert self._status(run_id) == "running"
+
+    def test_db_cancel_from_another_process_stops_run(self, db) -> None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id, db_poll_seconds=0)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                ctl.record_submitted("7")
+            # Another process (Web UI) cancels the run through the DB only.
+            conn = open_connection()
+            try:
+                conn.execute(
+                    "UPDATE workflow_runs SET status = 'cancelled' WHERE id = ?",
+                    (run_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(), executor).run(
+                workflow_run_id=run_id, control=control
+            )
+        assert executor.runs == ["a"]
+        assert executor.cancelled == ["7"]
+        assert self._status(run_id) == "cancelled"
+
+    def test_without_control_executor_gets_no_control_kwarg(self, db) -> None:
+        run_id = self._run_row()
+
+        def behaviour(job, ctl):
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = self._Executor(behaviour)
+        self._runner(self._workflow(), executor).run(workflow_run_id=run_id)
+        assert executor.runs == ["a", "b"]
+        assert all("control" not in kw for kw in executor.kwargs)
+        assert self._status(run_id) == "completed"

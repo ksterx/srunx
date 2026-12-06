@@ -129,6 +129,7 @@ class _FakeExecutor:
         workflow_name: str | None = None,
         workflow_run_id: int | None = None,
         submission_context: object = None,
+        control: object = None,
     ) -> RunnableJobType:
         self.calls.append(job.name)
         job.job_id = "999"
@@ -240,7 +241,7 @@ class TestOrchestratorExecutorFactoryWiring:
 
             class _Stub:
                 def run(
-                    self_inner, *, workflow_run_id: int | None = None
+                    self_inner, *, workflow_run_id: int | None = None, **_kw: Any
                 ) -> dict[str, Any]:
                     assert workflow_run_id is not None
                     _drive_workflow_run(workflow_run_id, "completed")
@@ -294,7 +295,9 @@ class TestSweepWithFakePool:
             factory = kwargs.get("executor_factory")
 
             class _Stub:
-                def run(self_inner, *, workflow_run_id: int) -> dict[str, Any]:
+                def run(
+                    self_inner, *, workflow_run_id: int, **_kw: Any
+                ) -> dict[str, Any]:
                     # Exercise the factory so its lease counter increments.
                     assert factory is not None
                     with factory() as executor:
@@ -347,7 +350,9 @@ class TestSweepWithFakePool:
             override = kwargs.get("args_override") or {}
 
             class _Stub:
-                def run(self_inner, *, workflow_run_id: int) -> dict[str, Any]:
+                def run(
+                    self_inner, *, workflow_run_id: int, **_kw: Any
+                ) -> dict[str, Any]:
                     assert factory is not None
                     with factory() as executor:
                         from srunx.domain import Job
@@ -679,7 +684,9 @@ class TestBackwardCompat:
             captured_kwargs.append(kwargs)
 
             class _Stub:
-                def run(self_inner, *, workflow_run_id: int) -> dict[str, Any]:
+                def run(
+                    self_inner, *, workflow_run_id: int, **_kw: Any
+                ) -> dict[str, Any]:
                     _drive_workflow_run(workflow_run_id, "completed")
                     return {}
 
@@ -782,7 +789,7 @@ class TestSubmissionContextPassthrough:
 
             class _Stub:
                 def run(
-                    self_inner, *, workflow_run_id: int | None = None
+                    self_inner, *, workflow_run_id: int | None = None, **_kw: Any
                 ) -> dict[str, Any]:
                     assert workflow_run_id is not None
                     _drive_workflow_run(workflow_run_id, "completed")
@@ -821,7 +828,7 @@ class TestSubmissionContextPassthrough:
 
             class _Stub:
                 def run(
-                    self_inner, *, workflow_run_id: int | None = None
+                    self_inner, *, workflow_run_id: int | None = None, **_kw: Any
                 ) -> dict[str, Any]:
                     assert workflow_run_id is not None
                     _drive_workflow_run(workflow_run_id, "completed")

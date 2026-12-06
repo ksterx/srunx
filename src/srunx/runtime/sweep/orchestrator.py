@@ -27,6 +27,7 @@ from srunx.observability.storage.repositories.workflow_runs import WorkflowRunRe
 from srunx.runtime.rendering import SubmissionRenderContext
 from srunx.runtime.sweep import CellSpec, SweepSpec
 from srunx.runtime.sweep.state_service import WorkflowRunStateService
+from srunx.runtime.workflow.control import RunControl, WorkflowCancelled
 from srunx.slurm.protocols import WorkflowJobExecutorFactory
 
 # In-process registry of live orchestrators keyed by ``sweep_run_id``.
@@ -64,6 +65,7 @@ class SweepOrchestrator:
         preset: str = "terminal",
         executor_factory: WorkflowJobExecutorFactory | None = None,
         submission_context: SubmissionRenderContext | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.workflow_yaml_path = workflow_yaml_path
         self.workflow_data = workflow_data
@@ -88,9 +90,21 @@ class SweepOrchestrator:
         self.submission_context = submission_context
 
         self._cancelled: bool = False
+        # Shared with every running cell's RunControl: setting it stops the
+        # cells' runners (no further submission, monitor loops return).
+        # Only a user cancel sets it; a fail-fast drain lets running cells
+        # finish, as before.
+        self._cancel_event = (
+            cancel_event if cancel_event is not None else threading.Event()
+        )
         self._sweep_run_id: int | None = None
         # Cells we've materialized; populated inside _materialize.
         self._cells: list[CellSpec] = []
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        """The cancel signal shared with the running cells' run controls."""
+        return self._cancel_event
 
     # ------------------------------------------------------------------
     # Expansion + materialization
@@ -378,6 +392,11 @@ class SweepOrchestrator:
             try:
                 await anyio.to_thread.run_sync(partial(self._run_cell_sync, cell))
                 final_status = "completed"
+            except WorkflowCancelled:
+                # A cancel, not a failure: the cell ends ``cancelled`` and is
+                # counted as such (``_record_cell_failure`` is not called).
+                final_status = "cancelled"
+                self._record_cell_cancelled(cell)
             except Exception as exc:  # noqa: BLE001 — cell failures must not propagate
                 final_status = "failed"
                 error = repr(exc)
@@ -440,6 +459,32 @@ class SweepOrchestrator:
                 f"terminal failure transition: {exc!r}"
             )
 
+    def _record_cell_cancelled(self, cell: CellSpec) -> None:
+        """Move a cell stopped by a cancel to ``cancelled`` (best effort).
+
+        Conditional on the current status, so a cancel service that already
+        wrote ``cancelled`` is left alone.
+        """
+        try:
+            with initialized_connection() as conn:
+                for from_status in ("running", "pending"):
+                    with transaction(conn, "IMMEDIATE"):
+                        transitioned = WorkflowRunStateService.update(
+                            conn=conn,
+                            workflow_run_id=cell.workflow_run_id,
+                            from_status=from_status,
+                            to_status="cancelled",
+                            completed_at=now_iso(),
+                        )
+                    if transitioned:
+                        return
+        except Exception as exc:  # noqa: BLE001 — never mask the cancel
+            logger.warning(
+                f"sweep cell {cell.cell_index} "
+                f"(workflow_run_id={cell.workflow_run_id}): failed to record "
+                f"cancelled transition: {exc!r}"
+            )
+
     def _run_cell_sync(self, cell: CellSpec) -> None:
         """Drive one cell through :class:`WorkflowRunner`.
 
@@ -458,6 +503,13 @@ class SweepOrchestrator:
                 "(in-memory workflow execution not supported in Phase 1)"
             )
 
+        control = RunControl(
+            kind="workflow",
+            run_id=cell.workflow_run_id,
+            cancel_event=self._cancel_event,
+        )
+        # Loading can be slow; a cancel that arrived meanwhile stops here.
+        control.raise_if_cancelled()
         runner = WorkflowRunner.from_yaml(
             self.workflow_yaml_path,
             callbacks=self.callbacks,
@@ -465,7 +517,7 @@ class SweepOrchestrator:
             executor_factory=self.executor_factory,
             submission_context=self.submission_context,
         )
-        runner.run(workflow_run_id=cell.workflow_run_id)
+        runner.run(workflow_run_id=cell.workflow_run_id, control=control)
 
     def _on_cell_done(
         self,
@@ -500,6 +552,7 @@ class SweepOrchestrator:
         ``cancel_requested_at IS NULL``.
         """
         self._cancelled = True
+        self._cancel_event.set()
         sweep_run_id = self._sweep_run_id
         if sweep_run_id is None:
             # Cancel before materialize: nothing to drain, but flip the
