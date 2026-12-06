@@ -64,6 +64,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     """
     from srunx.common.exceptions import (
         JobNotFoundError,
+        WorkflowValidationError,
         SbatchSubmitError,
         SubmissionError,
         TransportError,
@@ -77,7 +78,9 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
 
     message = str(exc)
     hint = getattr(exc, "param_hint", None)
-    if isinstance(exc, SbatchUsageError):
+    if isinstance(exc, PythonPrefixError):
+        return err(message, code="usage_error", path=exc.path)
+    if isinstance(exc, (SbatchUsageError, WorkflowValidationError)):
         return err(message, code="usage_error", param=hint)
     if isinstance(exc, SyncNotApprovedError):
         return err(
@@ -157,46 +160,60 @@ def job_to_dict(job: Any) -> dict[str, Any]:
     return d
 
 
+class PythonPrefixError(ValueError):
+    """A ``python:`` value was found where it is not allowed; ``path`` locates it."""
+
+    def __init__(self, message: str, *, path: str) -> None:
+        super().__init__(message)
+        self.path = path
+
+
 def reject_python_prefix(payload: Any, *, source: str) -> None:
     """Reject ``python:``-prefixed strings in MCP tool payloads.
 
     MCP is reachable by any Claude Code session so we apply the same
-    security rule as the Web path. Raises :class:`ValueError` on the
-    first violation; callers convert that to the tool's
-    ``{"success": False}`` response shape.
+    security rule as the Web path. Raises :class:`PythonPrefixError` (a
+    :class:`ValueError`) on the first violation; callers convert that to the
+    tool's ``{"success": False}`` response shape.
     """
     from srunx.runtime.security import find_python_prefix
 
     violation = find_python_prefix(payload, source=source)
     if violation is not None:
-        raise ValueError(
+        raise PythonPrefixError(
             f"{violation.source} at '{violation.path}' contains 'python:' "
-            f"prefix which is not allowed: {violation.value!r}"
+            f"prefix which is not allowed: {violation.value!r}",
+            path=violation.path,
         )
 
 
-def reject_python_prefix_in_yaml_file(yaml_path: str) -> None:
-    """Apply the ``python:`` guard to a workflow file's own ``args`` section.
+def reject_python_in_workflow(
+    yaml_path: str,
+    args: dict[str, Any] | None,
+    sweep: dict[str, Any] | None,
+) -> None:
+    """Apply the ``python:`` guard to every place a workflow takes values from.
 
-    ``WorkflowRunner.from_yaml`` merges and evaluates the YAML file's ``args``
-    at load time, so guarding only the caller-supplied ``args`` override
-    (as :func:`reject_python_prefix` does) leaves the file's own args
-    unguarded. This mirrors the Web path's ``reject_python_prefix_in_yaml_args``
-    so MCP validate/run/get share the same boundary. Missing/malformed files
-    are left to downstream validation to report.
+    ``WorkflowRunner.from_yaml`` merges and evaluates ``args`` at load time, and
+    sweep matrix values become args of each cell, so all four sources are
+    checked before anything is loaded: the YAML ``args``, the YAML
+    ``sweep.matrix``, the tool's ``args`` and the tool's ``sweep.matrix``.
+    A missing or malformed YAML file is left to downstream validation to report.
     """
     from pathlib import Path
 
     import yaml
 
     try:
-        text = Path(yaml_path).read_text()
-        data = yaml.safe_load(text)
-    except Exception:
-        return
+        data = yaml.safe_load(Path(yaml_path).read_text())
+    except Exception:  # noqa: BLE001 — reported by the loader
+        data = None
 
-    if not isinstance(data, dict):
-        return
-    args = data.get("args")
-    if isinstance(args, dict):
-        reject_python_prefix(args, source="args")
+    if isinstance(data, dict):
+        yaml_sweep = data.get("sweep")
+        reject_python_prefix(data.get("args"), source="YAML args")
+        if isinstance(yaml_sweep, dict):
+            reject_python_prefix(yaml_sweep.get("matrix"), source="YAML sweep.matrix")
+    reject_python_prefix(args, source="args")
+    if isinstance(sweep, dict):
+        reject_python_prefix(sweep.get("matrix"), source="sweep.matrix")

@@ -728,3 +728,78 @@ class TestRunWorkflowClusterRouting:
 
         assert result["success"] is False
         assert "outside allowed directories" in result["error"]
+
+
+class TestPythonPrefixInSweep:
+    """``python:`` values are refused on every path before anything is evaluated."""
+
+    BAD = "python: 1 + 1"
+
+    @pytest.fixture(autouse=True)
+    def _nothing_evaluated(self, monkeypatch: pytest.MonkeyPatch):
+        def boom(*a, **k):
+            raise AssertionError("loader / evaluator must not run")
+
+        monkeypatch.setattr(
+            "srunx.runtime.workflow.runner.WorkflowRunner.from_yaml", boom
+        )
+        monkeypatch.setattr("srunx.runtime.workflow.safe_eval._safe_eval", boom)
+
+    @staticmethod
+    def _write(tmp_path: Path, **extra) -> Path:
+        data = {
+            "name": "w",
+            "args": {"lr": 1},
+            "jobs": [{"name": "t", "command": ["echo", "{{ lr }}"]}],
+            **extra,
+        }
+        path = tmp_path / "w.yaml"
+        path.write_text(yaml.dump(data))
+        return path
+
+    @staticmethod
+    def _calls(path: Path, **kw):
+        return {
+            "validate": lambda: validate_workflow(str(path), **kw),
+            "run": lambda: run_workflow(str(path), cluster="local", **kw),
+            "dry_run": lambda: run_workflow(
+                str(path), cluster="local", dry_run=True, **kw
+            ),
+        }
+
+    @pytest.mark.parametrize("mode", ["validate", "run", "dry_run"])
+    def test_yaml_matrix_rejected(self, tmp_path, isolated_db, mode):
+        path = self._write(
+            tmp_path, sweep={"matrix": {"lr": [1, self.BAD]}, "max_parallel": 1}
+        )
+        result = self._calls(path)[mode]()
+        assert result["success"] is False
+        assert "python:" in result["error"]
+        assert result["error_code"] == "usage_error"
+
+    @pytest.mark.parametrize("mode", ["validate", "run", "dry_run"])
+    def test_tool_matrix_rejected(self, tmp_path, isolated_db, mode):
+        path = self._write(tmp_path)
+        result = self._calls(path, sweep={"matrix": {"lr": [self.BAD]}})[mode]()
+        assert result["success"] is False
+        assert "python:" in result["error"]
+
+    @pytest.mark.parametrize("mode", ["validate", "run", "dry_run"])
+    def test_expanded_cell_arg_rejected(self, tmp_path, isolated_db, mode, monkeypatch):
+        """Defence in depth: whatever the merge produced is checked too."""
+        from srunx.runtime.workflow.prep import PreparedWorkflow
+
+        path = self._write(tmp_path)
+        prepared = PreparedWorkflow(
+            yaml_file=path,
+            workflow_data={},
+            args_override={},
+            sweep_spec=None,
+            cell_args=[{"lr": 1}, {"lr": self.BAD}],
+        )
+        monkeypatch.setattr(
+            "srunx.mcp.tools.workflows.prepare_workflow", lambda *a, **k: prepared
+        )
+        result = self._calls(path)[mode]()
+        assert result["success"] is False
+        assert "python:" in result["error"]

@@ -16,13 +16,76 @@ import yaml
 from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     err,
+    error_from_exception,
     ok,
+    reject_python_in_workflow,
     reject_python_prefix,
-    reject_python_prefix_in_yaml_file,
+)
+from srunx.runtime.workflow.prep import (
+    PreparedWorkflow,
+    load_yaml_sweep,
+    prepare_workflow,
 )
 
 if TYPE_CHECKING:
     from srunx.runtime.rendering import SubmissionRenderContext
+
+_DEFAULT_MAX_PARALLEL = 4
+
+
+def _sweep_params(
+    yaml_path: str, sweep: dict[str, Any] | None
+) -> tuple[dict[str, list[Any]] | None, bool | None, int | None]:
+    """Split the tool's ``sweep`` into ``prepare_workflow`` arguments.
+
+    ``max_parallel`` falls back to 4 only when neither the tool nor the YAML
+    gives one (the YAML value stays authoritative otherwise).
+    """
+    if sweep is None:
+        return None, None, None
+    if not isinstance(sweep, dict):
+        raise ValueError("sweep must be a mapping")
+    matrix = sweep.get("matrix") or {}
+    if not isinstance(matrix, dict):
+        raise ValueError("sweep.matrix must be a mapping")
+    fail_fast = sweep.get("fail_fast")
+    max_parallel = sweep.get("max_parallel")
+    try:
+        if max_parallel is not None:
+            max_parallel = int(max_parallel)
+        elif load_yaml_sweep(Path(yaml_path))[1] is None:
+            max_parallel = _DEFAULT_MAX_PARALLEL
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid sweep spec: {exc}") from exc
+    return (
+        {
+            k: list(v) if isinstance(v, (list, tuple)) else [v]
+            for k, v in matrix.items()
+        },
+        None if fail_fast is None else bool(fail_fast),
+        max_parallel,
+    )
+
+
+def _guarded_prepare(
+    yaml_path: str, args: dict[str, Any] | None, sweep: dict[str, Any] | None
+) -> PreparedWorkflow:
+    """``python:`` guard, then merge YAML + tool sweep, then guard every cell.
+
+    Runs before any ``WorkflowRunner.from_yaml`` so nothing is evaluated for a
+    rejected request, on the validate, run and dry-run paths alike.
+    """
+    reject_python_in_workflow(yaml_path, args, sweep)
+    axes, fail_fast, max_parallel = _sweep_params(yaml_path, sweep)
+    prepared = prepare_workflow(
+        Path(yaml_path),
+        args_override=args,
+        sweep_axes=axes,
+        fail_fast=fail_fast,
+        max_parallel=max_parallel,
+    )
+    reject_python_prefix(prepared.cell_args, source="sweep cell args")
+    return prepared
 
 
 @mcp.tool()
@@ -113,20 +176,27 @@ def create_workflow(
 
 
 @mcp.tool()
-def validate_workflow(yaml_path: str) -> dict[str, Any]:
+def validate_workflow(
+    yaml_path: str,
+    args: dict[str, Any] | None = None,
+    sweep: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Validate a workflow YAML file for correctness.
 
     Checks for valid YAML syntax, correct job structure, dependency resolution,
-    and circular dependency detection.
+    and circular dependency detection. ``python:`` values are rejected.
 
     Args:
         yaml_path: Path to the YAML workflow file to validate
+        args: Optional mapping merged over the YAML ``args``
+        sweep: Optional sweep spec (``matrix`` / ``fail_fast`` / ``max_parallel``)
+            merged with the YAML ``sweep:`` block
     """
     try:
         from srunx.runtime.workflow.runner import WorkflowRunner
 
-        reject_python_prefix_in_yaml_file(yaml_path)
-        runner = WorkflowRunner.from_yaml(yaml_path)
+        _guarded_prepare(yaml_path, args, sweep)
+        runner = WorkflowRunner.from_yaml(yaml_path, args_override=args or None)
         runner.workflow.validate()
 
         jobs_info = []
@@ -146,7 +216,7 @@ def validate_workflow(yaml_path: str) -> dict[str, Any]:
             jobs=jobs_info,
         )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 def _enforce_shell_script_roots(workflow: Any, profile: Any) -> None:
@@ -278,7 +348,7 @@ def run_workflow(
                     mount=mount,
                 )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 def _run_workflow_impl(
@@ -297,10 +367,7 @@ def _run_workflow_impl(
         from srunx.runtime.workflow.runner import WorkflowRunner
         from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
 
-        if args is not None:
-            reject_python_prefix(args, source="args")
-        # Also guard the YAML file's own args, which from_yaml merges + evaluates.
-        reject_python_prefix_in_yaml_file(yaml_path)
+        _guarded_prepare(yaml_path, args, sweep)
 
         # ``mount`` selects the path-translation root and is only
         # meaningful on an SSH cluster.
@@ -328,7 +395,6 @@ def _run_workflow_impl(
             matrix = sweep.get("matrix") or {}
             if not isinstance(matrix, dict):
                 return err("sweep.matrix must be a mapping")
-            reject_python_prefix(matrix, source="sweep.matrix")
 
             try:
                 sweep_spec = SweepSpec(
@@ -497,7 +563,7 @@ def _run_workflow_impl(
             if pool is not None:
                 pool.close()
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @mcp.tool()
@@ -564,7 +630,7 @@ def get_workflow(yaml_path: str) -> dict[str, Any]:
 
         from srunx.runtime.workflow.runner import WorkflowRunner
 
-        reject_python_prefix_in_yaml_file(yaml_path)
+        reject_python_in_workflow(yaml_path, None, None)
         runner = WorkflowRunner.from_yaml(yaml_path)
 
         jobs_detail = []

@@ -279,3 +279,66 @@ class TestErrorFromException:
         r = self._map(KeyError("k"))
         assert r["error_code"] == "internal_error"
         assert r["success"] is False
+
+
+class TestRejectPythonInWorkflow:
+    @staticmethod
+    def _yaml(tmp_path, **extra):
+        import yaml
+
+        data = {"name": "w", "jobs": [{"name": "a", "command": ["x"]}], **extra}
+        path = tmp_path / "w.yaml"
+        path.write_text(yaml.dump(data))
+        return str(path)
+
+    @staticmethod
+    def _check(path, args=None, sweep=None):
+        from srunx.mcp.helpers import reject_python_in_workflow
+
+        reject_python_in_workflow(path, args, sweep)
+
+    def test_clean_workflow_passes(self, tmp_path):
+        path = self._yaml(
+            tmp_path, args={"a": 1}, sweep={"matrix": {"lr": [1]}, "max_parallel": 1}
+        )
+        self._check(path, {"b": "x"}, {"matrix": {"seed": [1, 2]}})
+
+    @pytest.mark.parametrize(
+        ("where", "source"),
+        [
+            ("yaml_args", "YAML args"),
+            ("yaml_matrix", "YAML sweep.matrix"),
+            ("tool_args", "args"),
+            ("tool_matrix", "sweep.matrix"),
+        ],
+    )
+    def test_each_placement_rejected(self, tmp_path, where, source):
+        from srunx.mcp.helpers import PythonPrefixError
+
+        bad = "python: 1+1"
+        yaml_extra = {}
+        args = None
+        sweep = None
+        if where == "yaml_args":
+            yaml_extra["args"] = {"x": bad}
+        elif where == "yaml_matrix":
+            yaml_extra["sweep"] = {"matrix": {"x": ["ok", bad]}, "max_parallel": 1}
+        elif where == "tool_args":
+            args = {"x": bad}
+        else:
+            sweep = {"matrix": {"x": [bad]}}
+        path = self._yaml(tmp_path, **yaml_extra)
+        with pytest.raises(PythonPrefixError, match="python:") as ei:
+            self._check(path, args, sweep)
+        assert source in str(ei.value)
+        assert ei.value.path.startswith("x")
+
+    def test_missing_file_is_left_to_the_loader(self, tmp_path):
+        self._check(str(tmp_path / "nope.yaml"), None, None)
+
+    def test_maps_to_usage_error_with_path(self, tmp_path):
+        from srunx.mcp.helpers import PythonPrefixError, error_from_exception
+
+        r = error_from_exception(PythonPrefixError("m", path="x[1]"))
+        assert r["error_code"] == "usage_error"
+        assert r["path"] == "x[1]"
