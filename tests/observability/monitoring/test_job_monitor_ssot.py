@@ -170,10 +170,10 @@ def test_multiple_jobs_tracked_independently(
 
     # Per-cycle statuses: job 100 goes PENDING->RUNNING->COMPLETED,
     # job 200 stays PENDING then jumps straight to FAILED.
-    cycle_states: list[dict[int, JobStatus]] = [
-        {100: JobStatus.PENDING, 200: JobStatus.PENDING},
-        {100: JobStatus.RUNNING, 200: JobStatus.PENDING},
-        {100: JobStatus.COMPLETED, 200: JobStatus.FAILED},
+    cycle_states: list[dict[str, JobStatus]] = [
+        {"100": JobStatus.PENDING, "200": JobStatus.PENDING},
+        {"100": JobStatus.RUNNING, "200": JobStatus.PENDING},
+        {"100": JobStatus.COMPLETED, "200": JobStatus.FAILED},
     ]
 
     for cycle in cycle_states:
@@ -282,7 +282,7 @@ def test_repo_insert_called_with_expected_arguments() -> None:
     _drive_states(monitor, client, iter([JobStatus.PENDING, JobStatus.RUNNING]))
 
     spy_repo.insert.assert_called_once_with(
-        job_id=321,
+        job_id="321",
         from_status="PENDING",
         to_status="RUNNING",
         source="cli_monitor",

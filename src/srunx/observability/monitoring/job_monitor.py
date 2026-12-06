@@ -6,6 +6,7 @@ from loguru import logger
 
 from srunx.callbacks import Callback
 from srunx.domain import BaseJob, JobStatus
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.monitoring.base import BaseMonitor
 from srunx.observability.monitoring.types import MonitorConfig
 from srunx.slurm.local import Slurm
@@ -42,7 +43,7 @@ class JobMonitor(BaseMonitor):
 
     def __init__(
         self,
-        job_ids: list[int],
+        job_ids: list[str],
         target_statuses: list[JobStatus] | None = None,
         config: MonitorConfig | None = None,
         callbacks: list[Callback] | None = None,
@@ -55,7 +56,7 @@ class JobMonitor(BaseMonitor):
         if not job_ids:
             raise ValueError("job_ids cannot be empty")
 
-        self.job_ids = job_ids
+        self.job_ids = [normalize_job_id(j) for j in job_ids]
         self.target_statuses = target_statuses or [
             JobStatus.COMPLETED,
             JobStatus.FAILED,
@@ -70,7 +71,7 @@ class JobMonitor(BaseMonitor):
         # monitor command now threads the resolved transport's key in so
         # SSH-backed monitors write under the correct axis.
         self.scheduler_key = scheduler_key
-        self._previous_states: dict[int, JobStatus] = {}
+        self._previous_states: dict[str, JobStatus] = {}
         self._cached_jobs: list[BaseJob] | None = None
 
         logger.debug(
@@ -185,9 +186,7 @@ class JobMonitor(BaseMonitor):
             from srunx.observability.storage.cli_helpers import record_completion
 
             try:
-                record_completion(
-                    int(job.job_id), status, scheduler_key=self.scheduler_key
-                )
+                record_completion(job.job_id, status, scheduler_key=self.scheduler_key)
             except Exception as exc:
                 # ``record_completion`` is best-effort internally, but a
                 # bug in it (or a monkeypatched test) must never prevent

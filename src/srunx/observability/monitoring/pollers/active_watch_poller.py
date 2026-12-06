@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import base_job_id, try_parse_job_id
 from srunx.observability.notifications.service import NotificationService
 from srunx.observability.storage.connection import open_connection, transaction
 from srunx.observability.storage.models import WorkflowRunJob
@@ -150,13 +151,15 @@ _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 
 def _parse_target_ref(
     target_ref: str, expected_kind: str = "job"
-) -> tuple[str, int] | None:
+) -> tuple[str, str] | None:
     """Parse a V5+ ``target_ref`` into ``(scheduler_key, job_id)``.
 
     Grammar accepted (REQ-8 / AC-8.2 / AC-8.3):
 
-    - ``job:local:<N>``          → ``("local", N)``
-    - ``job:ssh:<profile>:<N>``  → ``(f"ssh:{profile}", N)``
+    - ``job:local:<id>``          → ``("local", id)``
+    - ``job:ssh:<profile>:<id>``  → ``(f"ssh:{profile}", id)``
+
+    ``<id>`` is a job id string: ``123``, ``123_4`` or ``123_[1-5]``.
 
     Returns ``None`` for:
 
@@ -185,20 +188,15 @@ def _parse_target_ref(
         return None
 
     job_id_str = parts[-1]
-    # ``int()`` would happily eat signs / whitespace / underscores; we
-    # reject anything that isn't a pure digit run plus length-cap it so
-    # pathological inputs never reach the ``int`` cast.
-    if (
-        not job_id_str
-        or not job_id_str.isdigit()
-        or len(job_id_str) > _MAX_JOB_ID_DIGITS
-    ):
+    # Ids stay strings so array task ids (``123_4``) survive. Anything that
+    # is not ``<digits>`` / ``<digits>_<task>`` / ``<digits>_[range]`` is
+    # rejected, and the base id is length-capped so pathological inputs
+    # never reach the ``int`` cast below.
+    job_id = try_parse_job_id(job_id_str)
+    if job_id is None:
         return None
-    try:
-        job_id = int(job_id_str)
-    except ValueError:
-        return None
-    if job_id <= 0 or job_id > _MAX_JOB_ID:
+    base = base_job_id(job_id)
+    if len(base) > _MAX_JOB_ID_DIGITS or int(base) <= 0 or int(base) > _MAX_JOB_ID:
         return None
 
     middle = parts[1:-1]
@@ -227,7 +225,7 @@ def _parse_target_id(target_ref: str, expected_prefix: str) -> int | None:
     """
     if expected_prefix == "job":
         parsed = _parse_target_ref(target_ref, "job")
-        return parsed[1] if parsed else None
+        return int(base_job_id(parsed[1])) if parsed else None
 
     prefix, _, remainder = target_ref.partition(":")
     if prefix != expected_prefix or not remainder:
@@ -354,7 +352,7 @@ class ActiveWatchPoller:
             # can be routed to its own queue_client. Each entry is
             # ``(watch_id, job_id)``; the outer dict key is the
             # ``scheduler_key`` parsed from ``target_ref`` (REQ-8).
-            job_watches_by_scheduler: dict[str, list[tuple[int, int]]] = {}
+            job_watches_by_scheduler: dict[str, list[tuple[int, str]]] = {}
             workflow_watches: list[tuple[int, int]] = []  # (watch_id, run_id)
 
             for watch in watches:
@@ -396,7 +394,7 @@ class ActiveWatchPoller:
                 job_ids = [jid for _, jid in pairs]
                 try:
                     partial_result: dict[
-                        int, JobSnapshot
+                        str, JobSnapshot
                     ] = await anyio.to_thread.run_sync(
                         queue_client.queue_by_ids, job_ids
                     )
@@ -481,8 +479,8 @@ class ActiveWatchPoller:
         self,
         *,
         conn: sqlite3.Connection,
-        job_watches: list[tuple[int, int]],
-        queue_result: dict[int, JobSnapshot],
+        job_watches: list[tuple[int, str]],
+        queue_result: dict[str, JobSnapshot],
         scheduler_key: str,
         job_repo: JobRepository,
         transition_repo: JobStateTransitionRepository,
@@ -504,7 +502,7 @@ class ActiveWatchPoller:
         # De-duplicate job_ids — multiple watches can target the same
         # job, we only want to emit one transition/event per job per
         # cycle, then close every matching watch when terminal.
-        seen_job_ids: set[int] = set()
+        seen_job_ids: set[str] = set()
 
         for _watch_id, job_id in job_watches:
             if job_id in seen_job_ids:
@@ -531,6 +529,10 @@ class ActiveWatchPoller:
 
             from_status = latest.to_status
             if from_status == current_status:
+                continue
+            if current_status == "UNKNOWN":
+                # State could not be read (e.g. array parent without
+                # accounting). Non-terminal: record nothing, keep watching.
                 continue
 
             # Transition detected — commit everything atomically.

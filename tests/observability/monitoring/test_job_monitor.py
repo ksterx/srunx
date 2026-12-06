@@ -15,7 +15,7 @@ class TestJobMonitor:
     def test_init_single_job(self):
         """Test initialization with single job ID."""
         monitor = JobMonitor(job_ids=[12345])
-        assert monitor.job_ids == [12345]
+        assert monitor.job_ids == ["12345"]
         assert JobStatus.COMPLETED in monitor.target_statuses
         assert JobStatus.FAILED in monitor.target_statuses
         assert JobStatus.CANCELLED in monitor.target_statuses
@@ -24,7 +24,7 @@ class TestJobMonitor:
     def test_init_multiple_jobs(self):
         """Test initialization with multiple job IDs."""
         monitor = JobMonitor(job_ids=[12345, 67890])
-        assert monitor.job_ids == [12345, 67890]
+        assert monitor.job_ids == ["12345", "67890"]
         assert len(monitor._previous_states) == 0
 
     def test_init_custom_target_statuses(self):
@@ -111,7 +111,7 @@ class TestJobMonitor:
         assert len(jobs) == 1
         # When error occurs, a placeholder job with UNKNOWN status is created
         assert jobs[0].status == JobStatus.UNKNOWN
-        assert jobs[0].job_id == 123
+        assert jobs[0].job_id == "123"
 
     def test_notify_transition_running(self):
         """Test _notify_transition calls on_job_running for RUNNING status."""
@@ -472,7 +472,9 @@ class TestJobMonitorHistoryIntegration:
 
         with patch("srunx.observability.storage.cli_helpers.record_completion") as rec:
             monitor._notify_transition(job, JobStatus.COMPLETED)
-            rec.assert_called_once_with(123, JobStatus.COMPLETED, scheduler_key="local")
+            rec.assert_called_once_with(
+                "123", JobStatus.COMPLETED, scheduler_key="local"
+            )
 
     def test_notify_transition_updates_history_on_failure(self):
         monitor = JobMonitor(job_ids=[456])
@@ -483,7 +485,7 @@ class TestJobMonitorHistoryIntegration:
 
         with patch("srunx.observability.storage.cli_helpers.record_completion") as rec:
             monitor._notify_transition(job, JobStatus.FAILED)
-            rec.assert_called_once_with(456, JobStatus.FAILED, scheduler_key="local")
+            rec.assert_called_once_with("456", JobStatus.FAILED, scheduler_key="local")
 
     def test_notify_transition_skips_history_for_running(self):
         monitor = JobMonitor(job_ids=[789])
@@ -523,3 +525,44 @@ class TestJobMonitorHistoryIntegration:
                 ) from exc
 
         callback.on_job_completed.assert_called_once_with(job)
+
+
+class TestStringJobIds:
+    """Array task ids flow through the monitor (REQ-F1)."""
+
+    def test_tracks_array_task_id(self):
+        monitor = JobMonitor(job_ids=["123_4"])
+        assert monitor.job_ids == ["123_4"]
+
+        job = Job(name="t", job_id="123_4", command=["x"])
+        job._status = JobStatus.RUNNING
+        monitor.client = MagicMock()
+        monitor.client.status = MagicMock(return_value=job)
+
+        assert monitor.check_condition() is False
+        monitor.client.status.assert_called_with("123_4")
+        assert monitor.get_current_state() == {"123_4": "RUNNING"}
+
+    def test_terminal_transition_records_string_id(self):
+        monitor = JobMonitor(job_ids=["123_4"])
+        job = Job(name="t", job_id="123_4", command=["x"])
+        job._status = JobStatus.COMPLETED
+        monitor.client = MagicMock()
+        monitor.client.status = MagicMock(return_value=job)
+
+        with patch(
+            "srunx.observability.storage.cli_helpers.record_completion"
+        ) as record:
+            monitor._notify_callbacks("check")
+
+        record.assert_called_once()
+        assert record.call_args.args[0] == "123_4"
+        assert monitor._previous_states == {"123_4": JobStatus.COMPLETED}
+
+    def test_unknown_is_not_a_target_status(self):
+        monitor = JobMonitor(job_ids=["123"])
+        job = Job(name="t", job_id="123", command=["x"])
+        job._status = JobStatus.UNKNOWN
+        monitor.client = MagicMock()
+        monitor.client.status = MagicMock(return_value=job)
+        assert monitor.check_condition() is False

@@ -40,11 +40,11 @@ from srunx.slurm.protocols import JobSnapshot
 class StubSlurmClient:
     """Minimal ``Client`` stub returning pre-canned status."""
 
-    def __init__(self, responses: dict[int, JobSnapshot]) -> None:
-        self.responses = responses
-        self.calls: list[list[int]] = []
+    def __init__(self, responses: dict[int | str, JobSnapshot]) -> None:
+        self.responses = {str(k): v for k, v in responses.items()}
+        self.calls: list[list[str]] = []
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         self.calls.append(list(job_ids))
         return {jid: self.responses[jid] for jid in job_ids if jid in self.responses}
 
@@ -139,7 +139,7 @@ class TestJobTransitions:
         assert event.payload.get("to_status") == "RUNNING"
         # Payload is enriched with job_id + job_name so adapters do not
         # have to re-query the DB or parse source_ref.
-        assert event.payload.get("job_id") == job_id
+        assert event.payload.get("job_id") == str(job_id)
         assert event.payload.get("job_name") == f"job_{job_id}"
 
         job_row = JobRepository(conn).get(job_id, scheduler_key="local")
@@ -154,7 +154,7 @@ class TestJobTransitions:
         assert deliveries[0].endpoint_id == endpoint_id
 
         # Stub was called once with the single job id we seeded.
-        assert stub.calls == [[job_id]]
+        assert stub.calls == [[str(job_id)]]
 
     def test_no_subscription_means_no_delivery(
         self,
@@ -497,3 +497,68 @@ class TestObservability:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
         # Never queried SLURM because there were no job watches.
         assert stub.calls == []
+
+
+class TestStringJobIds:
+    """Array task ids (``123_4``) are tracked end to end (REQ-F1)."""
+
+    def _setup(
+        self, conn: sqlite3.Connection, job_id: str, status: str = "PENDING"
+    ) -> int:
+        _seed_job(conn, job_id, status=status)
+        watch_id = _seed_open_job_watch(conn, job_id)
+        _seed_pending_transition(conn, job_id, status)
+        return watch_id
+
+    def test_array_task_transition_is_recorded(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        self._setup(conn, "123_4")
+        stub = StubSlurmClient({"123_4": JobSnapshot(status="RUNNING")})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        assert stub.calls == [["123_4"]]
+        history = JobStateTransitionRepository(conn).history_for_job(
+            "123_4",
+            scheduler_key="local",
+        )
+        assert [t.to_status for t in history] == ["PENDING", "RUNNING"]
+        events = [
+            e
+            for e in EventRepository(conn).list_recent(limit=10)
+            if e.kind == "job.status_changed"
+        ]
+        assert [e.source_ref for e in events] == ["job:local:123_4"]
+
+    def test_array_task_terminal_closes_watch(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "123_4", status="RUNNING")
+        stub = StubSlurmClient({"123_4": JobSnapshot(status="COMPLETED")})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+
+    def test_unknown_is_non_terminal_and_quiet(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "123", status="RUNNING")
+        stub = StubSlurmClient({"123": JobSnapshot(status="UNKNOWN")})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is None
+        history = JobStateTransitionRepository(conn).history_for_job(
+            "123",
+            scheduler_key="local",
+        )
+        assert [t.to_status for t in history] == ["RUNNING"]
+        assert not [
+            e
+            for e in EventRepository(conn).list_recent(limit=10)
+            if e.kind == "job.status_changed"
+        ]

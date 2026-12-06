@@ -34,17 +34,17 @@ class TestParseTargetRef:
 
     def test_local_form(self) -> None:
         # AC-8.2
-        assert _parse_target_ref("job:local:12345", "job") == ("local", 12345)
+        assert _parse_target_ref("job:local:12345", "job") == ("local", "12345")
 
     def test_ssh_form(self) -> None:
         # AC-8.3
-        assert _parse_target_ref("job:ssh:dgx:12345", "job") == ("ssh:dgx", 12345)
+        assert _parse_target_ref("job:ssh:dgx:12345", "job") == ("ssh:dgx", "12345")
 
     def test_ssh_form_with_hyphens_in_profile(self) -> None:
         # Profile names may contain hyphens / underscores (just not colons).
         assert _parse_target_ref("job:ssh:my-cluster_01:7", "job") == (
             "ssh:my-cluster_01",
-            7,
+            "7",
         )
 
     def test_legacy_2segment_returns_none(self) -> None:
@@ -82,11 +82,11 @@ class TestParseTargetRef:
 class _StubQueueClient:
     """Stub implementing ``Client.queue_by_ids`` only."""
 
-    def __init__(self, responses: dict[int, JobSnapshot]) -> None:
-        self.responses = responses
-        self.calls: list[list[int]] = []
+    def __init__(self, responses: dict[int | str, JobSnapshot]) -> None:
+        self.responses = {str(k): v for k, v in responses.items()}
+        self.calls: list[list[str]] = []
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         self.calls.append(list(job_ids))
         return {jid: self.responses[jid] for jid in job_ids if jid in self.responses}
 
@@ -166,11 +166,11 @@ class TestRegistryGroupBy:
         ssh = _StubQueueClient({200: JobSnapshot(status="RUNNING")})
         registry = _StubRegistry({"local": local, "ssh:dgx": ssh})
 
-        poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
+        poller = ActiveWatchPoller(registry=registry, db_path=db_path)
         anyio.run(poller.run_cycle)
 
-        assert local.calls == [[100]]
-        assert ssh.calls == [[200]]
+        assert local.calls == [["100"]]
+        assert ssh.calls == [["200"]]
         # Both scheduler_keys were resolved at least once.
         assert "local" in registry.resolve_calls
         assert "ssh:dgx" in registry.resolve_calls
@@ -196,11 +196,11 @@ class TestRegistryGroupBy:
         # ``ssh:ghost`` is intentionally missing — registry.resolve returns None.
         registry = _StubRegistry({"local": local, "ssh:ghost": None})
 
-        poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
+        poller = ActiveWatchPoller(registry=registry, db_path=db_path)
         # Should not raise: the ssh:ghost group is skipped, local is processed.
         anyio.run(poller.run_cycle)
 
-        assert local.calls == [[10]]
+        assert local.calls == [["10"]]
 
     def test_empty_cycle_is_noop(
         self,
@@ -210,7 +210,7 @@ class TestRegistryGroupBy:
 
         _conn, db_path = tmp_srunx_db
         registry = _StubRegistry({"local": _StubQueueClient({})})
-        poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
+        poller = ActiveWatchPoller(registry=registry, db_path=db_path)
         anyio.run(poller.run_cycle)
 
 
@@ -232,3 +232,20 @@ class TestBackCompatConstructor:
         # Positional arg should still work.
         poller = ActiveWatchPoller(stub, db_path=db_path)
         assert poller is not None
+
+
+class TestStringJobIds:
+    def test_array_task_target_ref_parses_to_string_id(self) -> None:
+        assert _parse_target_ref("job:local:123_4", "job") == ("local", "123_4")
+        assert _parse_target_ref("job:ssh:dgx:123_4", "job") == ("ssh:dgx", "123_4")
+
+    def test_range_target_ref_parses(self) -> None:
+        assert _parse_target_ref("job:local:123_[1-5]", "job") == (
+            "local",
+            "123_[1-5]",
+        )
+
+    def test_malformed_ids_rejected(self) -> None:
+        assert _parse_target_ref("job:local:12a", "job") is None
+        assert _parse_target_ref("job:local:1__2", "job") is None
+        assert _parse_target_ref("job:local:123+0", "job") is None

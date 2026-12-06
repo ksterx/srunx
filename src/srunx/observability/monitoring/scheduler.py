@@ -500,7 +500,7 @@ class ScheduledReporter:
 
                 running_jobs.append(
                     RunningJob(
-                        job_id=job.job_id or 0,
+                        job_id=job.job_id or "0",
                         name=job.name,
                         user=job.user or "unknown",
                         status=job._status.value,

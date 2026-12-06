@@ -314,10 +314,39 @@ class LocalClient:
         """
         from srunx.common.exceptions import JobNotFoundError
 
+        job_id = normalize_job_id(job_id)
+        failure: Exception | None = None
         try:
-            return self.retrieve(job_id)
-        except ValueError as exc:  # get_job_status raises ValueError on miss
-            raise JobNotFoundError(f"Job {job_id} not found") from exc
+            job = self.retrieve(job_id)
+            # ``get_job_status`` reads only the first ``sacct`` row. For an
+            # array parent that row is a task (``123_1``), so the parent id
+            # is answered by the same aggregation the SSH client uses.
+            if job.job_id == job_id or array_task(job_id) is not None:
+                return job
+        except (ValueError, subprocess.CalledProcessError, FileNotFoundError) as exc:
+            failure = exc
+
+        snap = self.queue_by_ids([job_id]).get(job_id)
+        if snap is not None:
+            return self._snapshot_to_job(job_id, snap)
+        if failure is None:
+            return job
+        if isinstance(failure, ValueError):
+            raise JobNotFoundError(f"Job {job_id} not found") from failure
+        raise failure
+
+    @staticmethod
+    def _snapshot_to_job(job_id: str, snap: JobSnapshot) -> BaseJob:
+        """Build a static :class:`BaseJob` from a queue snapshot."""
+        try:
+            status = JobStatus(snap.status)
+        except ValueError:
+            status = JobStatus.UNKNOWN
+        job = BaseJob(name=f"job_{job_id}", job_id=job_id, nodelist=snap.nodelist)
+        job.status = status
+        # Park the lazy-refresh clock so ``.status`` never re-queries.
+        job._last_refresh = time.time() + 10**9
+        return job
 
     def tail_log_incremental(
         self,

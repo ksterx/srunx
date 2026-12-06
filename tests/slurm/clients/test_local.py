@@ -440,3 +440,71 @@ class TestArrayParentState:
     def test_non_array_id_keeps_exact_result(self) -> None:
         with self._patch(squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"):
             assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"
+
+
+class TestLocalStatusArrayParent:
+    """``status("123")`` for an array uses the same aggregation as SSH."""
+
+    @staticmethod
+    def _run(
+        squeue: str = "",
+        sacct_job: str = "",
+        sacct_jobs: str = "",
+        *,
+        sacct_ok: bool = True,
+    ):
+        import subprocess
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed(squeue)
+            if "-j" in cmd:  # utils.get_job_status (check=True)
+                if not sacct_ok:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return _completed(sacct_job)
+            if not sacct_ok:  # queue_by_ids (check=False)
+                return _completed("", returncode=1)
+            return _completed(sacct_jobs)
+
+        return fake
+
+    def _status(self, fake, recorded: set[str] | None = None):
+        with (
+            patch("subprocess.run", side_effect=fake),
+            patch(
+                "srunx.observability.storage.cli_helpers.recorded_array_ids",
+                side_effect=lambda ids, *, scheduler_key: (
+                    set(ids) & (recorded or set())
+                ),
+            ),
+        ):
+            return LocalClient().status("123")
+
+    def test_mixed_failure_array_parent_is_failed(self) -> None:
+        job = self._status(
+            self._run(
+                sacct_job="123_1|arr|COMPLETED\n123_2|arr|FAILED\n",
+                sacct_jobs="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+                "123_2|FAILED|N/A|N/A|0:10|n1\n",
+            )
+        )
+        assert job.job_id == "123"
+        assert job._status.value == "FAILED"
+
+    def test_running_child_array_parent_is_running(self) -> None:
+        job = self._status(
+            self._run(
+                squeue="123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n",
+                sacct_job="123_1|arr|RUNNING\n123_2|arr|COMPLETED\n",
+            )
+        )
+        assert job._status.value == "RUNNING"
+
+    def test_accounting_unavailable_recorded_array_is_unknown(self) -> None:
+        job = self._status(self._run(sacct_ok=False), recorded={"123"})
+        assert job._status.value == "UNKNOWN"
+
+    def test_plain_job_keeps_its_sacct_row(self) -> None:
+        job = self._status(self._run(sacct_job="123|train|COMPLETED\n"))
+        assert job.name == "train"
+        assert job._status.value == "COMPLETED"
