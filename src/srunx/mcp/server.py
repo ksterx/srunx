@@ -19,6 +19,7 @@ from srunx.mcp.tools import (
     snapshots,
     sync,
     templates,
+    workflow_runs,
     workflows,
 )
 
@@ -34,6 +35,7 @@ _REGISTERED_TOOL_MODULES = (
     snapshots,
     sync,
     templates,
+    workflow_runs,
     workflows,
 )
 

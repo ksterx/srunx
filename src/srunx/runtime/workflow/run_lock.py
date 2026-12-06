@@ -130,16 +130,24 @@ def try_acquire_run_lock(kind: RunKind, run_id: int) -> RunLock | None:
     return RunLock(kind, run_id, fd, path)
 
 
-def acquire_run_lock(kind: RunKind, run_id: int) -> RunLock:
+def acquire_run_lock(
+    kind: RunKind, run_id: int, *, timeout: float = 2.0, poll_interval: float = 0.01
+) -> RunLock:
     """Take the lock of a run being created (call inside :func:`run_creation_lock`).
 
+    A new id has no owner, but the rows are already visible, so a status
+    probe (:func:`is_run_lock_held`) may hold the lock for an instant; that
+    is waited out for up to *timeout* seconds.
+
     Raises:
-        RuntimeError: the lock is already held, which means the id is owned
-            by someone else.
+        RuntimeError: the lock stayed held, which means the id is owned by
+            someone else.
     """
-    lock = try_acquire_run_lock(kind, run_id)
-    if lock is None:
-        raise RuntimeError(f"run lock for {kind} run {run_id} is already held")
+    deadline = time.monotonic() + timeout
+    while (lock := try_acquire_run_lock(kind, run_id)) is None:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"run lock for {kind} run {run_id} is already held")
+        time.sleep(poll_interval)
     return lock
 
 

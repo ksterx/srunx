@@ -63,7 +63,30 @@ class TestRunLock:
     def test_acquire_raises_when_already_held(self) -> None:
         lock = acquire_run_lock("workflow", 4)
         with pytest.raises(RuntimeError):
-            acquire_run_lock("workflow", 4)
+            acquire_run_lock("workflow", 4, timeout=0.05)
+        lock.release()
+
+    def test_acquire_waits_out_a_status_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A probe holding the new run's lock for an instant does not fail creation."""
+        from srunx.runtime.workflow import run_lock as run_lock_mod
+
+        probe = try_acquire_run_lock("workflow", 6)
+        assert probe is not None
+        real_try_flock = run_lock_mod._try_flock
+        attempts: list[bool] = []
+
+        def counting_try_flock(fd: int) -> bool:
+            got = real_try_flock(fd)
+            attempts.append(got)
+            if not got:
+                probe.release()  # the probe ends after the first failed try
+            return got
+
+        monkeypatch.setattr(run_lock_mod, "_try_flock", counting_try_flock)
+        lock = acquire_run_lock("workflow", 6, timeout=5)
+        assert attempts == [False, True]
         lock.release()
 
 
