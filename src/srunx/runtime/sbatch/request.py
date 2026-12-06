@@ -89,6 +89,23 @@ class SbatchEvent:
 
 
 @dataclass(frozen=True)
+class SubmitResult:
+    """What a submission produced.
+
+    ``job`` is the submitted job (its ``job_id`` is set; for in-place and
+    snapshot routes its ``script_path`` is the remote path that ran).
+    ``job_id`` is a string (array task ids such as ``123_4`` are valid).
+    """
+
+    job: Job | ShellJob
+    job_id: str
+    name: str
+    route: Literal["local", "temp_upload", "in_place", "snapshot"]
+    synced_mount: str | None
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SbatchPlan:
     """Everything decided before submission; building it has no side effects.
 

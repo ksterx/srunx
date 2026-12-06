@@ -208,8 +208,12 @@ def submit_via_snapshot(
     extra_sbatch_args: list[str] | None,
     inject_job_name: bool,
     on_event: Callable[[SbatchEvent], None] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> Any:
-    """Prepare the snapshot, submit from it under a lease, and bind the lease."""
+    """Prepare the snapshot, submit from it under a lease, and bind the lease.
+
+    ``metadata`` is recorded with the job next to the snapshot's own entry.
+    """
     from srunx.ssh.core.config import ConfigManager
 
     profile = ConfigManager().get_profile(profile_name)
@@ -254,7 +258,7 @@ def submit_via_snapshot(
                 job_name=job.name if inject_job_name else None,
                 extra_sbatch_args=extra_sbatch_args or None,
                 callbacks_job=job,
-                metadata=handle.metadata(),
+                metadata={**handle.metadata(), **(metadata or {})},
             )
             # submit_remote_sbatch always returns the job with its id set; the
             # id is a string (array task ids such as ``123_4`` are valid).
