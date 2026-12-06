@@ -961,6 +961,214 @@ class TestInspectMountStaleUploads:
         assert result["stale_uploads"] == 1
 
 
+def _pull_rsync(stdout: str = "", returncode: int = 0, stderr: str = "") -> MagicMock:
+    rsync = _rsync_returning(stdout, returncode, stderr)
+    rsync.pull.return_value = rsync.push.return_value
+    return rsync
+
+
+@patch("srunx.sync.mount_helpers.build_rsync_client")
+@patch("srunx.ssh.core.config.ConfigManager")
+class TestSyncPull:
+    """direction="pull": remote -> local (REQ-G3)."""
+
+    def _setup(self, mock_cm_cls, mock_build, rsync=None):
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount(exclude_patterns=["*.log"])
+        mock_cm_cls.return_value = cm
+        rsync = rsync or _pull_rsync(">f+++++++++ out/result.pt\n")
+        mock_build.return_value = rsync
+        return rsync
+
+    def test_pull_calls_rsync_pull_not_push(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build)
+        result = sync_files(
+            cluster="prod", project=PROJECT, mount="ml", direction="pull"
+        )
+        assert result["success"] is True
+        assert result["direction"] == "pull"
+        assert result["files_transferred"] == 1
+        rsync.push.assert_not_called()
+        rsync.pull.assert_called_once_with(
+            "/remote/ml/",
+            "/local/ml",
+            delete=False,
+            dry_run=False,
+            itemize=True,
+            max_delete=None,
+            exclude_patterns=["*.log"],
+        )
+
+    def test_pull_never_needs_approval_or_writes_manifest(
+        self, mock_cm_cls, mock_build
+    ):
+        from srunx.sync import approval
+
+        # An unapproved remote: a push would be refused, a pull is not.
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount(remote="/remote/unseen")
+        mock_cm_cls.return_value = cm
+        mock_build.return_value = _pull_rsync()
+        with (
+            patch("srunx.sync.approval.ensure_approved") as ensure,
+            patch("srunx.sync.mount_helpers.record_upload") as record,
+            patch("srunx.sync.mount_helpers.snapshot_local") as snap,
+        ):
+            result = sync_files(
+                cluster="prod", project=PROJECT, mount="ml", direction="pull"
+            )
+        assert result["success"] is True
+        ensure.assert_not_called()
+        record.assert_not_called()
+        snap.assert_not_called()
+        assert not approval.is_approved("prod", "/remote/unseen")
+
+    def test_push_still_records_manifest(self, mock_cm_cls, mock_build):
+        self._setup(mock_cm_cls, mock_build, _rsync_returning(">f+++++++++ a.py\n"))
+        with (
+            patch("srunx.sync.mount_helpers.record_upload") as record,
+            patch("srunx.sync.mount_helpers.snapshot_local"),
+        ):
+            sync_files(cluster="prod", project=PROJECT, mount="ml")
+        record.assert_called_once()
+
+    def test_pull_dry_run(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build)
+        result = sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            direction="pull",
+            dry_run=True,
+        )
+        assert result["dry_run"] is True
+        assert rsync.pull.call_args.kwargs["dry_run"] is True
+
+    def test_pull_delete_preflights_then_pulls(self, mock_cm_cls, mock_build):
+        rsync = self._setup(
+            mock_cm_cls,
+            mock_build,
+            _pull_rsync("*deleting   local-only.py\n>f+++++++++ out/r.pt\n"),
+        )
+        result = sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            direction="pull",
+            delete=True,
+        )
+        assert result["success"] is True
+        assert result["entries_deleted"] == 1
+        assert rsync.pull.call_count == 2
+        pre = rsync.pull.call_args_list[0].kwargs
+        assert (pre["delete"], pre["dry_run"], pre["itemize"]) == (True, True, True)
+        assert pre["max_delete"] == DEFAULT_MAX_DELETE
+        real = rsync.pull.call_args_list[1].kwargs
+        assert real["dry_run"] is False and real["max_delete"] == DEFAULT_MAX_DELETE
+
+    def test_pull_delete_refused_above_max_delete_leaves_local_untouched(
+        self, mock_cm_cls, mock_build
+    ):
+        stdout = "".join(f"*deleting   f{i}.py\n" for i in range(5))
+        rsync = self._setup(mock_cm_cls, mock_build, _pull_rsync(stdout))
+        result = sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            direction="pull",
+            delete=True,
+            max_delete=2,
+        )
+        assert result["success"] is False
+        assert "Refused to mirror" in result["error"]
+        # Only the dry-run preflight ran; nothing was pulled for real.
+        assert rsync.pull.call_count == 1
+        assert rsync.pull.call_args.kwargs["dry_run"] is True
+
+    def test_pull_delete_refused_on_rsync_cap_exit(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build, _pull_rsync(returncode=25))
+        result = sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            direction="pull",
+            delete=True,
+            max_delete=2,
+        )
+        assert result["success"] is False
+        assert "Refused to mirror" in result["error"]
+        assert rsync.pull.call_count == 1
+
+    def test_unknown_direction_is_rejected(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build)
+        result = sync_files(
+            cluster="prod", project=PROJECT, mount="ml", direction="sideways"
+        )
+        assert result["success"] is False
+        assert "direction" in result["error"]
+        rsync.pull.assert_not_called()
+        rsync.push.assert_not_called()
+
+
+@patch("srunx.sync.mount_helpers.build_rsync_client")
+@patch("srunx.ssh.core.config.ConfigManager")
+class TestSyncExtraExcludes:
+    """exclude: extra per-call patterns on top of the mount's (REQ-G3)."""
+
+    def _setup(self, mock_cm_cls, mock_build, rsync):
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount(exclude_patterns=["*.log"])
+        mock_cm_cls.return_value = cm
+        mock_build.return_value = rsync
+        return rsync
+
+    def test_push_forwards_mount_plus_extra(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build, _rsync_returning())
+        result = sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            exclude=["data/", "*.log", "ckpt/"],
+        )
+        assert result["success"] is True
+        assert rsync.push.call_args.kwargs["exclude_patterns"] == [
+            "*.log",
+            "data/",
+            "ckpt/",
+        ]
+
+    def test_pull_forwards_mount_plus_extra(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build, _pull_rsync())
+        sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            direction="pull",
+            exclude=["tmp/"],
+        )
+        assert rsync.pull.call_args.kwargs["exclude_patterns"] == ["*.log", "tmp/"]
+
+    def test_preflight_uses_the_same_excludes(self, mock_cm_cls, mock_build):
+        rsync = self._setup(mock_cm_cls, mock_build, _rsync_returning())
+        sync_files(
+            cluster="prod",
+            project=PROJECT,
+            mount="ml",
+            delete=True,
+            exclude=["keep/"],
+        )
+        for call in rsync.push.call_args_list:
+            assert call.kwargs["exclude_patterns"] == ["*.log", "keep/"]
+
+    @pytest.mark.parametrize("bad", ["", "   ", "a\nb"])
+    def test_blank_or_multiline_pattern_rejected(self, mock_cm_cls, mock_build, bad):
+        rsync = self._setup(mock_cm_cls, mock_build, _rsync_returning())
+        result = sync_files(cluster="prod", project=PROJECT, mount="ml", exclude=[bad])
+        assert result["success"] is False
+        assert "exclude" in result["error"]
+        rsync.push.assert_not_called()
+
+
 @patch("srunx.sync.mount_helpers.build_rsync_client")
 @patch("srunx.ssh.core.config.ConfigManager")
 class TestSyncApproval:
