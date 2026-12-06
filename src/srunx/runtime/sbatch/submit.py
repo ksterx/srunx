@@ -24,7 +24,7 @@ import srunx.slurm.local as _slurm_local  # module-level so ``patch("srunx.slurm
 from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
 from srunx.domain import ShellJob
-from srunx.runtime.sbatch.errors import SbatchSubmitError
+from srunx.runtime.sbatch.errors import SbatchSubmissionError
 from srunx.runtime.sbatch.request import SbatchEvent, SbatchPlan, SubmitResult
 from srunx.runtime.sbatch.snapshot import submit_via_snapshot
 from srunx.runtime.submission_plan import SubmissionMode, plan_sbatch_submission
@@ -57,7 +57,7 @@ def submit_sbatch(
     Raises:
         SbatchUsageError: the snapshot cluster is unknown, or the snapshot
             preparation was rejected as invalid input.
-        SbatchSubmitError: preparation or submission failed. In-place sync
+        SbatchSubmissionError: preparation or submission failed. In-place sync
             and ``sbatch`` failures carry ``exit_code=2`` (they exit 2 in
             the CLI); snapshot failures exit 1.
         SyncNotApprovedError: the first sync to a remote path needs approval
@@ -162,11 +162,11 @@ def submit_sbatch(
     except SyncNotApprovedError:
         raise
     except SyncAbortedError as exc:
-        raise SbatchSubmitError(str(exc), exit_code=2) from exc
+        raise SbatchSubmissionError(str(exc), exit_code=2) from exc
     except SyncLockTimeoutError as exc:
-        raise SbatchSubmitError(str(exc), exit_code=2) from exc
+        raise SbatchSubmissionError(str(exc), exit_code=2) from exc
     except RuntimeError as exc:
-        raise SbatchSubmitError(f"rsync failed: {exc}", exit_code=2) from exc
+        raise SbatchSubmissionError(f"rsync failed: {exc}", exit_code=2) from exc
 
     with stack:
         if outcome.performed and on_event is not None:
@@ -190,7 +190,7 @@ def submit_sbatch(
         except RuntimeError as exc:
             # In-place sbatch failure: surface the underlying message verbatim,
             # distinct from the "rsync failed" wrapper above.
-            raise SbatchSubmitError(f"sbatch failed: {exc}", exit_code=2) from exc
+            raise SbatchSubmissionError(f"sbatch failed: {exc}", exit_code=2) from exc
 
     # Re-mutate the original ShellJob so a caller reading the job it built
     # sees the post-submit state (the remote path that ran).

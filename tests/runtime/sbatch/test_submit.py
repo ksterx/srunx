@@ -13,7 +13,7 @@ import pytest
 from srunx.common.exceptions import TransportError
 from srunx.domain import JobStatus, ShellJob
 from srunx.runtime.rendering import SubmissionRenderContext
-from srunx.runtime.sbatch.errors import SbatchSubmitError
+from srunx.runtime.sbatch.errors import SbatchSubmissionError
 from srunx.runtime.sbatch.plan import load_sbatch_config, plan_sbatch
 from srunx.runtime.sbatch.request import SbatchEvent, SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
@@ -266,7 +266,7 @@ class TestSubmitRoutes:
     ) -> None:
         rt = _rt()
         rt.job_ops.submit_remote_sbatch.side_effect = RuntimeError("boom")
-        with pytest.raises(SbatchSubmitError):
+        with pytest.raises(SbatchSubmissionError):
             submit_sbatch(_plan(tmp_path, script=_script(tmp_path / "proj")), rt)
         with acquire_sync_lock(CLUSTER, "ml", timeout=0.2):
             pass
@@ -346,7 +346,7 @@ class TestSubmitErrors:
 
         monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", _boom)
         rt = _rt()
-        with pytest.raises(SbatchSubmitError) as exc_info:
+        with pytest.raises(SbatchSubmissionError) as exc_info:
             submit_sbatch(_plan(tmp_path, script=_script(tmp_path / "proj")), rt)
         assert exc_info.value.exit_code == 2
         assert str(exc_info.value) == "rsync failed: rsync exited 23"
@@ -357,7 +357,7 @@ class TestSubmitErrors:
     ) -> None:
         rt = _rt()
         rt.job_ops.submit_remote_sbatch.side_effect = RuntimeError("it exploded")
-        with pytest.raises(SbatchSubmitError) as exc_info:
+        with pytest.raises(SbatchSubmissionError) as exc_info:
             submit_sbatch(_plan(tmp_path, script=_script(tmp_path / "proj")), rt)
         assert exc_info.value.exit_code == 2
         assert str(exc_info.value) == "sbatch failed: it exploded"
@@ -369,7 +369,7 @@ class TestSubmitErrors:
             raise SyncAbortedError("owner mismatch")
 
         monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", _abort)
-        with pytest.raises(SbatchSubmitError, match="^owner mismatch$") as exc_info:
+        with pytest.raises(SbatchSubmissionError, match="^owner mismatch$") as exc_info:
             submit_sbatch(_plan(tmp_path, script=_script(tmp_path / "proj")), _rt())
         assert exc_info.value.exit_code == 2
 
@@ -389,7 +389,7 @@ class TestSubmitErrors:
         plan = _plan(tmp_path, script=_script(tmp_path / "proj"))
         with acquire_sync_lock(CLUSTER, "ml", timeout=1):
             with pytest.raises(
-                SbatchSubmitError, match="Could not acquire sync lock"
+                SbatchSubmissionError, match="Could not acquire sync lock"
             ) as e:
                 submit_sbatch(plan, _rt())
         assert e.value.exit_code == 2
@@ -452,6 +452,6 @@ class TestSubmitErrors:
         monkeypatch.setattr(
             "srunx.runtime.sbatch.snapshot.SnapshotService", FailingService
         )
-        with pytest.raises(SbatchSubmitError, match="remote exploded") as exc_info:
+        with pytest.raises(SbatchSubmissionError, match="remote exploded") as exc_info:
             submit_sbatch(plan, _rt())
         assert exc_info.value.exit_code == 1

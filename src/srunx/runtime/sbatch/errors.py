@@ -4,7 +4,7 @@ No Typer / Rich / Click here: the CLI maps these to ``typer.BadParameter`` /
 ``typer.Exit`` using :attr:`SbatchError.exit_code`, MCP maps them to error
 codes.
 
-``SbatchSubmitError`` here is the service's failure type; it is unrelated to
+``SbatchSubmissionError`` here is the service's failure type; it is unrelated to
 ``srunx.common.exceptions.SbatchSubmitError`` (a ``RuntimeError`` the SSH
 client raises when the remote ``sbatch`` command fails).
 """
@@ -37,7 +37,7 @@ class SbatchUsageError(SbatchError):
     default_exit_code = 2
 
 
-class SbatchSubmitError(SbatchError):
+class SbatchSubmissionError(SbatchError):
     """Preparation or submission failed after the request was accepted.
 
     Exit 1 by default; in-place sync / ``sbatch`` failures pass

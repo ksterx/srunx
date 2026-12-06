@@ -11,10 +11,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-from srunx.common.exceptions import SbatchSubmitError as SshSbatchSubmitError
+from srunx.common.exceptions import SbatchSubmitError
 from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
-from srunx.runtime.sbatch.errors import SbatchSubmitError, SbatchUsageError
+from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
 from srunx.runtime.sbatch.request import SbatchEvent
 from srunx.runtime.sbatch.resolve import (
     has_clusters_option,
@@ -266,8 +266,8 @@ def submit_via_snapshot(
             handle.bind(submitted.job_id)
     except SnapshotValidationError as exc:
         raise SbatchUsageError(str(exc)) from exc
-    except (SnapshotError, SshSbatchSubmitError, TransportError) as exc:
-        raise SbatchSubmitError(str(exc), exit_code=1) from exc
+    except (SnapshotError, SbatchSubmitError, TransportError) as exc:
+        raise SbatchSubmissionError(str(exc), exit_code=1) from exc
 
     if hasattr(job, "script_path"):
         job.script_path = script_path

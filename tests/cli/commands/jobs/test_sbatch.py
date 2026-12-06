@@ -766,10 +766,10 @@ class TestServiceErrorsMapToCliExits:
             )
 
     def test_submit_error_with_exit_code_2_is_a_parameter_error(self, runner, tmp_path):
-        from srunx.runtime.sbatch.errors import SbatchSubmitError
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
 
         result = self._invoke(
-            runner, tmp_path, SbatchSubmitError("sbatch failed: x", exit_code=2)
+            runner, tmp_path, SbatchSubmissionError("sbatch failed: x", exit_code=2)
         )
         assert result.exit_code == 2
         assert "sbatch failed: x" in result.output
@@ -777,9 +777,9 @@ class TestServiceErrorsMapToCliExits:
     def test_submit_error_defaults_to_exit_1_with_a_plain_message(
         self, runner, tmp_path
     ):
-        from srunx.runtime.sbatch.errors import SbatchSubmitError
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
 
-        result = self._invoke(runner, tmp_path, SbatchSubmitError("remote exploded"))
+        result = self._invoke(runner, tmp_path, SbatchSubmissionError("remote exploded"))
         assert result.exit_code == 1
         assert "Error: remote exploded" in result.output
 

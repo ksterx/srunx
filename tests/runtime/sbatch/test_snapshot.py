@@ -12,7 +12,7 @@ import pytest
 from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
 from srunx.domain import JobEnvironment, ShellJob
 from srunx.runtime.sbatch import snapshot as ss
-from srunx.runtime.sbatch.errors import SbatchSubmitError, SbatchUsageError
+from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
 from srunx.snapshot import PreparedSnapshot, SnapshotPlan, SnapshotRemoteError
 from srunx.snapshot.errors import SnapshotValidationError
 
@@ -306,7 +306,7 @@ def test_submit_remote_errors_exit_1(
     def boom(*_a: Any, **_k: Any) -> None:
         raise exc
 
-    with pytest.raises(SbatchSubmitError) as ei:
+    with pytest.raises(SbatchSubmissionError) as ei:
         _submit(_rt(boom), _plan())
     assert ei.value.exit_code == 1
     assert str(ei.value) == str(exc)
@@ -323,7 +323,7 @@ def test_submit_remote_error_from_service_exit_1(
 
     FakeService.__init__ = init  # type: ignore[method-assign]
     try:
-        with pytest.raises(SbatchSubmitError) as ei:
+        with pytest.raises(SbatchSubmissionError) as ei:
             _submit(_rt(), _plan())
     finally:
         FakeService.__init__ = orig  # type: ignore[method-assign]
