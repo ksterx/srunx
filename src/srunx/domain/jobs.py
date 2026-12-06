@@ -5,12 +5,13 @@ import re
 import subprocess
 import time
 from enum import Enum
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import normalize_job_id
 
 logger = get_logger(__name__)
 
@@ -282,7 +283,7 @@ class JobEnvironment(BaseModel):
 
 class BaseJob(BaseModel):
     name: str = Field(default="job", description="Job name")
-    job_id: int | None = Field(default=None, description="SLURM job ID")
+    job_id: str | None = Field(default=None, description="SLURM job ID")
     depends_on: list[str] = Field(
         default_factory=list, description="Task dependencies for workflow execution"
     )
@@ -293,6 +294,15 @@ class BaseJob(BaseModel):
             "`{{ deps.<this_job>.<key> }}` at workflow load time."
         ),
     )
+
+    @field_validator("job_id", mode="before")
+    @classmethod
+    def _coerce_job_id(cls, v: Any) -> Any:
+        # Ints (legacy callers, DB rows) become decimal strings; strings are
+        # validated so "123_4" stays intact instead of passing through int().
+        if v is None:
+            return None
+        return normalize_job_id(v)
 
     @field_validator("exports")
     @classmethod

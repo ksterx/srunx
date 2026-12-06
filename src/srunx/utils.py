@@ -10,7 +10,7 @@ __all__ = ["get_job_status", "job_status_msg"]
 logger = get_logger(__name__)
 
 
-def get_job_status(job_id: int) -> BaseJob:
+def get_job_status(job_id: int | str) -> BaseJob:
     """Get job status and information.
 
     Args:
@@ -63,7 +63,7 @@ def get_job_status(job_id: int) -> BaseJob:
     # Create job object with available information
     job = BaseJob(
         name=job_name,
-        job_id=int(job_id_str),
+        job_id=job_id_str,
     )
     job.status = JobStatus(status_str)
 
