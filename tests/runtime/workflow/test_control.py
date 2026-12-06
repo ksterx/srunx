@@ -131,12 +131,14 @@ class TestRunControl:
         assert control.is_cancelled(fresh=True) is True
         assert control.is_cancelled() is True  # remembered afterwards
 
-    def test_sweep_cell_sees_sweep_cancel_request(self, db: Path) -> None:
+    def test_sweep_drain_request_does_not_stop_a_running_cell(self, db: Path) -> None:
+        """``cancel_requested_at`` only drains pending cells (CLI Ctrl+C)."""
         sweep_id = _create_sweep()
         cell_id = _create_run(sweep_run_id=sweep_id)
         control = RunControl(kind="workflow", run_id=cell_id, db_poll_seconds=0)
-        assert control.is_cancelled() is False
         _stamp_sweep_cancel(sweep_id)
+        assert control.is_cancelled() is False
+        _set_run_status(cell_id, "cancelled")  # a cancel of the running cell
         assert control.is_cancelled() is True
 
     def test_sweep_kind_sees_cancel_request(self, db: Path) -> None:

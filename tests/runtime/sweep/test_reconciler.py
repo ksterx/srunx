@@ -756,11 +756,10 @@ class TestReconcilerRunLock:
     ) -> None:
         """A CLI sweep running elsewhere, not resumed (no headroom).
 
-        Afterwards it must still look lockless, so status reports no orphan
-        and a cancel leaves its running cell to the live CLI process.
+        Afterwards it must still look lockless: a free lock file would make
+        status report it orphaned and a cancel treat it as ownerless.
         """
-        from srunx.runtime.workflow.cancel import cancel_sweep_run
-        from srunx.runtime.workflow.run_lock import is_run_lock_held
+        from srunx.runtime.workflow.run_lock import is_run_lock_held, run_lock_path
 
         sweep_id = _seed_sweep(
             yaml_path=str(_write_yaml(tmp_path)),
@@ -770,7 +769,7 @@ class TestReconcilerRunLock:
             cells_running=1,
             max_parallel=1,
         )
-        running, _pending = _seed_cells(sweep_id, ["running", "pending"])
+        _seed_cells(sweep_id, ["running", "pending"])
         resumed: list[int] = []
 
         async def fake_resume(
@@ -781,17 +780,8 @@ class TestReconcilerRunLock:
         monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
         _run_scan(mode)
         assert resumed == []
+        assert not run_lock_path("sweep", sweep_id).exists()
         assert is_run_lock_held("sweep", sweep_id) is None
-
-        cancel_sweep_run(sweep_id, cancel_job=lambda job_id: None)
-        conn = open_connection()
-        try:
-            status = conn.execute(
-                "SELECT status FROM workflow_runs WHERE id = ?", (running,)
-            ).fetchone()[0]
-        finally:
-            conn.close()
-        assert status == "running"  # the CLI process finishes it
 
     def test_acquires_under_creation_lock(
         self,

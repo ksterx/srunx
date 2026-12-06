@@ -37,8 +37,11 @@ class RunControl:
     """Cancel signal, submission lock and submitted job ids of one run.
 
     ``kind="workflow"`` covers plain runs and sweep cells: the run's row is
-    cancelled when its status is ``cancelled`` or, for a cell, when its sweep
-    has ``cancel_requested_at`` set. ``kind="sweep"`` reads the sweep row.
+    cancelled when its status is ``cancelled``. A sweep's
+    ``cancel_requested_at`` does not count for a cell: it only asks for the
+    pending cells to be drained (the CLI's first Ctrl+C), while a cancel
+    that stops running cells marks their rows (or sets the shared event).
+    ``kind="sweep"`` reads the sweep row.
 
     A cancel read from the DB is remembered by this control only; it never
     sets ``cancel_event``, which a sweep shares with all of its cells (one
@@ -152,11 +155,8 @@ class RunControl:
                     ).fetchone()
                 else:
                     row = conn.execute(
-                        "SELECT wr.status AS status, "
-                        "sr.cancel_requested_at AS cancel_requested_at "
-                        "FROM workflow_runs wr "
-                        "LEFT JOIN sweep_runs sr ON sr.id = wr.sweep_run_id "
-                        "WHERE wr.id = ?",
+                        "SELECT status, NULL AS cancel_requested_at "
+                        "FROM workflow_runs WHERE id = ?",
                         (self.run_id,),
                     ).fetchone()
             finally:

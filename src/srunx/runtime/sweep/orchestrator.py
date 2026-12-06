@@ -92,7 +92,8 @@ class SweepOrchestrator:
         self._cancelled: bool = False
         # Shared with every running cell's RunControl: setting it stops the
         # cells' runners (no further submission, monitor loops return).
-        # Only a user cancel sets it; a fail-fast drain lets running cells
+        # Only :meth:`request_cancel_all` sets it; a fail-fast drain and
+        # :meth:`request_cancel` (the CLI's first Ctrl+C) let running cells
         # finish, as before.
         self._cancel_event = (
             cancel_event if cancel_event is not None else threading.Event()
@@ -554,12 +555,15 @@ class SweepOrchestrator:
     def request_cancel(self) -> None:
         """Mark the sweep as cancel-requested and drain pending cells.
 
+        Running cells are left to finish and their jobs keep running: this is
+        the CLI's first Ctrl+C. Use :meth:`request_cancel_all` to stop them
+        too.
+
         Idempotent: a second call is a no-op because ``_cancelled`` is
         set and ``SweepRunRepository.request_cancel`` guards on
         ``cancel_requested_at IS NULL``.
         """
         self._cancelled = True
-        self._cancel_event.set()
         sweep_run_id = self._sweep_run_id
         if sweep_run_id is None:
             # Cancel before materialize: nothing to drain, but flip the
@@ -570,6 +574,17 @@ class SweepOrchestrator:
             with transaction(conn, "IMMEDIATE"):
                 SweepRunRepository(conn).request_cancel(sweep_run_id)
             self._drain(sweep_run_id)
+
+    def request_cancel_all(self) -> None:
+        """:meth:`request_cancel`, and stop the running cells as well.
+
+        Sets the signal shared with every running cell's run control, so
+        their runners submit nothing further, leave their monitor loops and
+        ``scancel`` the jobs they submitted. Used by the shared cancel
+        service (an MCP / Web cancel).
+        """
+        self._cancel_event.set()
+        self.request_cancel()
 
     def _drain(self, sweep_run_id: int) -> None:
         """Atomically cancel every still-pending cell and adjust counters.

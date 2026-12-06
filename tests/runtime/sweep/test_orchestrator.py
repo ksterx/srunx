@@ -819,7 +819,7 @@ class TestCancelReachesRunningCells:
         t = threading.Thread(target=worker, daemon=True)
         t.start()
         assert executor.started.wait(10)
-        orch.request_cancel()
+        orch.request_cancel_all()
         t.join(15)
         assert not t.is_alive()
         return box["sweep"]
@@ -850,3 +850,80 @@ class TestCancelReachesRunningCells:
             "cancelled",
             "cancelled",
         ]
+
+
+class TestInterruptDrainsPendingOnly:
+    """``request_cancel`` (the CLI's first Ctrl+C) leaves running cells alone."""
+
+    def test_running_cell_finishes_and_its_jobs_are_not_cancelled(
+        self, isolated_db: Path, tmp_path: Path
+    ) -> None:
+        from contextlib import nullcontext
+
+        from srunx.domain import JobStatus
+
+        started = threading.Event()
+        finish = threading.Event()
+        runs: list[str] = []
+        cancelled: list[str] = []
+        saw_cancel: list[bool] = []
+
+        class _Executor:
+            def run(self, job: Any, **kwargs: Any) -> Any:
+                control = kwargs["control"]
+                runs.append(job.name)
+                with control.submission():
+                    job.job_id = f"{job.name}-1"
+                    control.record_submitted(job.job_id)
+                if job.name == "a":
+                    started.set()
+                    assert finish.wait(10)
+                saw_cancel.append(control.is_cancelled(fresh=True))
+                job.status = JobStatus.COMPLETED
+                return job
+
+            def cancel(self, job_id: str) -> None:
+                cancelled.append(job_id)
+
+            def get_job_output_detailed(self, *a: Any, **k: Any) -> dict[str, Any]:
+                return {}
+
+        executor = _Executor()
+        yaml_path = _write_yaml(
+            tmp_path / "wf3.yaml",
+            {
+                "name": "two_step",
+                "args": {"lr": 0.1},
+                "jobs": [
+                    {"name": "a", "command": ["echo", "a"]},
+                    {"name": "b", "command": ["echo", "b"], "depends_on": ["a"]},
+                ],
+            },
+        )
+        orch = SweepOrchestrator(
+            workflow_yaml_path=yaml_path,
+            workflow_data={"name": "two_step", "args": {"lr": 0.1}},
+            args_override=None,
+            sweep_spec=SweepSpec(
+                matrix={"lr": [0.1, 0.2]}, fail_fast=False, max_parallel=1
+            ),
+            submission_source="cli",
+            executor_factory=lambda: nullcontext(executor),
+        )
+        box: dict[str, Any] = {}
+        t = threading.Thread(target=lambda: box.update(sweep=orch.run()), daemon=True)
+        t.start()
+        assert started.wait(10)
+        orch.request_cancel()
+        assert not orch.cancel_event.is_set()
+        finish.set()
+        t.join(15)
+        assert not t.is_alive()
+
+        assert runs == ["a", "b"]  # the running cell went on to its next job
+        assert saw_cancel == [False, False]
+        assert cancelled == []
+        row = _read_sweep(box["sweep"].id)
+        assert row["cells_completed"] == 1
+        assert row["cells_cancelled"] == 1  # the pending cell was drained
+        assert row["status"] == "cancelled"

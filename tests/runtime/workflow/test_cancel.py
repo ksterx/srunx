@@ -331,8 +331,8 @@ class TestCancelSweepRun:
         calls: list[str] = []
 
         class _Live:
-            def request_cancel(self) -> None:
-                calls.append("request_cancel")
+            def request_cancel_all(self) -> None:
+                calls.append("request_cancel_all")
                 orch_mod.drain_sweep_pending_cells(sweep_id)
 
         monkeypatch.setattr(
@@ -343,7 +343,7 @@ class TestCancelSweepRun:
         scheduler = _Scheduler()
         result = cancel_sweep_run(sweep_id, cancel_job=scheduler)
 
-        assert calls == ["request_cancel"]
+        assert calls == ["request_cancel_all"]
         assert scheduler.cancelled == ["50"]
         assert result.cancelled_job_ids == ("50",)
         # The live runner owns the running cell's final transition.
@@ -358,7 +358,7 @@ class TestCancelSweepRun:
         _job("51", running)
 
         class _Live:
-            def request_cancel(self) -> None:
+            def request_cancel_all(self) -> None:
                 # The cell's runner reacts before the service collects ids.
                 _transition(running, "running", "cancelled")
 
@@ -390,6 +390,29 @@ class TestCancelSweepRun:
             conn.close()
         assert stamped is not None
         assert result.kind == "sweep"
+
+    def test_running_cells_of_a_live_owner_are_cancelled_before_scancel(
+        self,
+    ) -> None:
+        """Owner in another process: its runners must see the cancel in the DB.
+
+        A cell row still ``running`` when its job ends ``CANCELLED`` would be
+        recorded as a failure by the owner's runner.
+        """
+        from srunx.runtime.workflow.run_lock import acquire_run_lock
+
+        sweep_id, (running,) = _sweep(["running"])
+        _job("61", running)
+        owner = acquire_run_lock("sweep", sweep_id)  # alive elsewhere
+        seen: list[str] = []
+        try:
+            cancel_sweep_run(
+                sweep_id, cancel_job=lambda jid: seen.append(_status(running))
+            )
+        finally:
+            owner.release()
+        assert seen == ["cancelled"]
+        assert _status(running) == "cancelled"
 
     def test_orphaned_sweep_cells_are_finalized(self) -> None:
         from srunx.runtime.workflow.run_lock import try_acquire_run_lock

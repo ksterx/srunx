@@ -8,10 +8,11 @@ every job id the run is known to have (``workflow_run_jobs`` memberships,
 warnings). The row is written first so a runner in another process that
 sees a job end ``CANCELLED`` finds the cancel when it re-reads the row.
 
-A sweep: stop new cells (the live orchestrator's ``request_cancel`` when it
-runs in this process, otherwise the DB stamp + drain of pending cells), then
-``scancel`` the jobs of the cells still running. Their runners notice the
-cancel through their ``RunControl`` (event or DB) and stop.
+A sweep: stop new cells and the running ones (the live orchestrator's
+``request_cancel_all`` when it runs in this process; otherwise the DB stamp,
+the drain of pending cells and ``cancelled`` written on the running cells),
+then ``scancel`` the jobs of the cells still running. Their runners notice
+the cancel through their ``RunControl`` (event or their row) and stop.
 
 :func:`verify_run_target` is the read-only pre-check MCP runs before any of
 this, so a cancel aimed at the wrong cluster changes nothing.
@@ -288,9 +289,11 @@ def cancel_sweep_run(
 ) -> CancelResult:
     """Cancel a sweep: no new cells, running cells stopped, their jobs scancelled.
 
-    When no process owns the sweep any more (its run lock exists and is
-    free), nobody would finish the running cells, so they are moved to
-    ``cancelled`` here.
+    When the sweep does not run in this process, its running cells are moved
+    to ``cancelled`` here before any ``scancel``: an owner in another process
+    then reads the cancel from each cell's row when the job ends
+    ``CANCELLED`` (instead of recording a failure), and a sweep with no owner
+    left gets its cells finalized.
 
     Raises:
         RunNotFoundError, RunAlreadyTerminalError.
@@ -303,7 +306,6 @@ def cancel_sweep_run(
         drain_sweep_pending_cells,
         get_active_orchestrator,
     )
-    from srunx.runtime.workflow.run_lock import is_run_lock_held
 
     with _connection(conn) as c:
         status = _run_status(c, "sweep", sweep_run_id)
@@ -317,18 +319,19 @@ def cancel_sweep_run(
         running_before = _cell_ids(c, sweep_run_id, "running")
         orchestrator = get_active_orchestrator(sweep_run_id)
         if orchestrator is not None:
-            orchestrator.request_cancel()
+            orchestrator.request_cancel_all()
         else:
             with transaction(c, "IMMEDIATE"):
                 SweepRunRepository(c).request_cancel(sweep_run_id)
             drain_sweep_pending_cells(sweep_run_id)
 
         running = _cell_ids(c, sweep_run_id, "running")
-        signalled = sorted(set(running_before) | set(running))
-        cancelled, warnings = _cancel_jobs(_run_jobs(c, signalled), cancel_job)
-        if orchestrator is None and is_run_lock_held("sweep", sweep_run_id) is False:
+        if orchestrator is None:
+            # The drain left no pending cell, so no cell starts after this.
             for cell_id in running:
                 _finalize_cancelled(c, cell_id, "running", TERMINAL_STATUSES)
+        signalled = sorted(set(running_before) | set(running))
+        cancelled, warnings = _cancel_jobs(_run_jobs(c, signalled), cancel_job)
         final = _run_status(c, "sweep", sweep_run_id) or status
     return CancelResult(
         run_id=sweep_run_id,
