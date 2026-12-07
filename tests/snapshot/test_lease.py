@@ -85,3 +85,26 @@ def test_cluster_missing_key_loads_as_none_with_schema_one() -> None:
     lease = Lease.from_json(json.dumps(data))
     assert lease.cluster is None
     assert lease.schema_version == 1
+
+
+def test_new_external_is_bound_with_cluster_and_source() -> None:
+    lease = Lease.new_external(
+        repo_id="repo-0123456789ab",
+        sha=SHA,
+        snapshot_path="/r/repo/trees/" + SHA,
+        profile="p",
+        job_id=123,
+        cluster="clusterA",
+    )
+    assert lease.state == "bound" and lease.job_id == 123
+    assert lease.cluster == "clusterA" and lease.source == "lease"
+    assert lease.bound_at is not None and lease.scheduler_key == "ssh:p"
+    assert len(lease.lease_id) == 32
+    assert Lease.from_json(lease.to_json()) == lease
+
+
+def test_source_defaults_to_none_and_old_leases_load() -> None:
+    data = json.loads(_lease().bound(1, cluster="c").to_json())
+    assert data["source"] is None
+    del data["source"]
+    assert Lease.from_json(json.dumps(data)).source is None

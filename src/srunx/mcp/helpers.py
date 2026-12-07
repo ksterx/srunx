@@ -127,7 +127,12 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     )
     from srunx.runtime.workflow.mounts import WorkflowMountError
     from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
-    from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
+    from srunx.snapshot.errors import (
+        SnapshotError,
+        SnapshotNotFoundError,
+        SnapshotSchedulerUnavailableError,
+        SnapshotValidationError,
+    )
     from srunx.sync.approval import SyncNotApprovedError
     from srunx.sync.lock import SyncLockTimeoutError
     from srunx.sync.service import SyncAbortedError
@@ -158,6 +163,10 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return err(message, code="sync_failed")
     if isinstance(exc, SnapshotValidationError):
         return err(message, code="usage_error")
+    if isinstance(exc, SnapshotNotFoundError):
+        return err(message, code="not_found")
+    if isinstance(exc, SnapshotSchedulerUnavailableError):
+        return unavailable(message, exc.detail or message)
     if isinstance(exc, SnapshotError):
         return err(message, code="snapshot_failed")
     if isinstance(

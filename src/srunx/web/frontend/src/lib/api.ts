@@ -255,7 +255,11 @@ export const workflows = {
 export const resources = {
   snapshot: async (): Promise<ResourceSnapshot[]> => {
     const res = await fetch("/api/resources");
-    if (!res.ok) throw new Error("Failed to fetch resources");
+    if (!res.ok) {
+      // The detail says why, e.g. the cluster denies sinfo to this user.
+      const err = await res.json().catch(() => ({}));
+      throw new Error(extractDetail(err, "Failed to fetch resources"));
+    }
     return res.json();
   },
 };

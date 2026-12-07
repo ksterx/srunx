@@ -1,3 +1,6 @@
+import re
+
+
 class WorkflowError(Exception):
     """Base exception for workflow errors."""
 
@@ -89,6 +92,73 @@ class SchedulerUnavailableError(RuntimeError):
     def __init__(self, message: str, *, detail: str = "") -> None:
         super().__init__(message)
         self.detail = detail
+
+
+# Commands whose denial makes every capacity view (GPU / partition / node
+# state) impossible: srunx reads cluster capacity only through ``sinfo``.
+_CAPACITY_COMMANDS = frozenset({"sinfo"})
+
+
+class SchedulerCommandDeniedError(SchedulerUnavailableError):
+    """The cluster refuses to run a SLURM command for this user.
+
+    For example ``/usr/bin/sinfo: Permission denied`` (the shell exits 126)
+    or SLURM's own ``Access/permission denied``. Unlike a controller outage,
+    retrying does not help. ``cluster`` may be filled in by the caller that
+    knows the cluster name; the message is built from the current fields.
+    """
+
+    def __init__(
+        self, command: str, *, cluster: str | None = None, detail: str = ""
+    ) -> None:
+        super().__init__(command, detail=detail)
+        self.command = command
+        self.cluster = cluster
+
+    def __str__(self) -> str:
+        where = f"cluster '{self.cluster}'" if self.cluster else "this cluster"
+        message = f"'{self.command}' is denied to your user on {where}"
+        if self.detail:
+            message += f" ({self.detail})"
+        message += "."
+        if self.command in _CAPACITY_COMMANDS:
+            message += (
+                " GPU and partition views (gpus, sinfo, resource watches and"
+                " reports) cannot work on this cluster;"
+                " squeue- and sacct-based commands still work."
+            )
+        return message
+
+
+def denied_reason(command: str, output: str, exit_code: int | None) -> str | None:
+    """The line saying *command* was refused to the user, or ``None``.
+
+    Any command counts as denied when its binary cannot be executed: exit
+    126 from the shell, or a ``<command>: Permission denied`` line (e.g.
+    ``/usr/bin/sinfo: Permission denied``). SLURM's ``Access/permission
+    denied`` counts only for the capacity commands (``sinfo``): for others
+    it is about one object, such as another user's job in ``scancel``, not
+    about the command. Other ``Permission denied`` lines (e.g. a login
+    profile sourcing an unreadable file) do not count either. Pass stdout
+    and stderr together: a site wrapper may print its refusal on stdout.
+    """
+    if exit_code == 0:
+        return None
+    name = command.lower()
+    # The executable itself: the command, or a path whose basename is it
+    # (``/usr/bin/sinfo``), never ``check-sinfo`` or ``mysinfo``.
+    binary_denied = re.compile(
+        rf"(?:^|[\s/]){re.escape(name)}: permission denied", re.IGNORECASE
+    )
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in lines:
+        if binary_denied.search(line) or (
+            name in _CAPACITY_COMMANDS and "access/permission denied" in line.lower()
+        ):
+            return line[:300]
+    if exit_code == 126:
+        return lines[-1][:300] if lines else "exit 126 (command not executable)"
+    return None
 
 
 class JobNotFoundError(Exception):

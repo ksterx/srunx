@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 from typing import Any, cast
 
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
     error_from_exception,
@@ -21,6 +22,12 @@ from srunx.slurm.partitions import (
     fetch_sinfo_rows_ssh,
 )
 from srunx.slurm.waits import MAX_WAIT_SECONDS, poll_until
+
+
+def _denied(exc: SchedulerCommandDeniedError, cluster: str | None) -> dict[str, Any]:
+    """``unavailable`` naming the denied command and the cluster (#256)."""
+    exc.cluster = exc.cluster or cluster
+    return error_from_exception(exc)
 
 
 @blocking_tool()
@@ -59,6 +66,8 @@ def get_resources(
                 # read as "no GPUs in use" / "no GPUs at all".
                 monitor = ResourceMonitor(min_gpus=0, partition=partition, strict=True)
                 snapshot = monitor.get_partition_resources()
+            except SchedulerCommandDeniedError as exc:
+                return _denied(exc, cluster)
             except (
                 RuntimeError,
                 OSError,
@@ -109,6 +118,8 @@ def sinfo(cluster: str | None = None, partition: str | None = None) -> dict[str,
                     )
                 else:
                     rows = fetch_sinfo_rows_local(partition)
+            except SchedulerCommandDeniedError as exc:
+                return _denied(exc, cluster)
             except (
                 RuntimeError,
                 OSError,
@@ -184,6 +195,8 @@ async def wait_for_gpus(
                     interval=interval_seconds,
                     what=f"GPUs on {cluster}",
                 )
+            except SchedulerCommandDeniedError as exc:
+                return _denied(exc, cluster)
             except (
                 RuntimeError,
                 OSError,

@@ -489,6 +489,36 @@ class TestResourcesRouter:
         resp = client.get("/api/resources")
         assert resp.status_code == 502
 
+    def test_denied_node_query_after_listing_returns_502(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """#256: a denial after the partition list is not an empty 200."""
+        from srunx.slurm.clients._ssh_resources import list_partition_resources
+        from tests.slurm.clients.test__ssh_resources import list_ok_nodes_denied
+
+        fake = list_ok_nodes_denied()
+        mock_adapter.get_resources.side_effect = lambda p=None: (
+            list_partition_resources(fake, p)
+        )
+        resp = client.get("/api/resources")
+        assert resp.status_code == 502
+        assert "'sinfo' is denied" in resp.json()["detail"]
+
+    def test_denied_sinfo_returns_clear_detail(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """#256: the detail names the denied command and the cluster."""
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        mock_adapter.get_resources.side_effect = SchedulerCommandDeniedError(
+            "sinfo", cluster="prod", detail="/usr/bin/sinfo: Permission denied"
+        )
+        resp = client.get("/api/resources")
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert "'sinfo' is denied to your user on cluster 'prod'" in detail
+        assert "squeue- and sacct-based commands still work" in detail
+
 
 # ── History Router ────────────────────────────────
 

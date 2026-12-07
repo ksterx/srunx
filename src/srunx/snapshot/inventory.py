@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from srunx.snapshot._shell import (
+    FIND_GIT_AND_ROOT,
     MAKE_DIRS_WRITABLE,
     MTIME_OF,
     REPO_DIR_RE,
@@ -430,22 +431,7 @@ SFEOF
 }
 """
 
-_INVENTORY_BODY = r"""GIT=$(command -v git 2>/dev/null || true)
-case $GIT in
-  /*) ;;
-  *) echo "git was not found on the remote PATH" >&2; exit @EXIT_GIT_MISSING@ ;;
-esac
-ROOT_IN=@ROOT_EXPR@
-if [ -L "${ROOT_IN%/}" ]; then
-  echo "snapshot root is a symlink: $ROOT_IN (it must be a real directory; remove the symlink or choose a private snapshot_root)" >&2
-  exit @EXIT_DIR_UNSAFE@
-fi
-resolve_path "$ROOT_IN" || { echo "snapshot root cannot be resolved: $ROOT_IN" >&2; exit @EXIT_ROOT_INVALID@; }
-ROOT=$RESOLVED
-case $ROOT in
-  *[!A-Za-z0-9._/+-]*) echo "snapshot root has characters outside [A-Za-z0-9._/+-]: $ROOT" >&2; exit @EXIT_ROOT_INVALID@ ;;
-esac
-if [ -d "$ROOT" ]; then
+_INVENTORY_BODY = r"""if [ -d "$ROOT" ]; then
   check_ancestors "$ROOT"
   check_private_dir "$ROOT"
 fi
@@ -588,7 +574,6 @@ def build_inventory_script(*, root_expr: str, with_size: bool = False) -> str:
     preamble = lock_preamble(
         client_host="inventory", client_pid=0, token="0" * 32, lock_wait=0
     )
-    body = fill(_INVENTORY_BODY, ROOT_EXPR=root_expr)
     return (
         preamble
         + RESOLVE_PATH
@@ -596,7 +581,8 @@ def build_inventory_script(*, root_expr: str, with_size: bool = False) -> str:
         + TREE_INTACT
         + _GC_HELPERS
         + f"WITH_SIZE={1 if with_size else 0}\n"
-        + body
+        + fill(FIND_GIT_AND_ROOT, ROOT_EXPR=root_expr)
+        + fill(_INVENTORY_BODY)
     )
 
 

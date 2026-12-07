@@ -71,6 +71,7 @@ def sinfo(
     from typing import cast
 
     from srunx.cli._helpers.transport import resolve_transport
+    from srunx.common.exceptions import SchedulerCommandDeniedError
     from srunx.slurm.partitions import (
         PartitionRow,
         fetch_sinfo_rows_local,
@@ -80,17 +81,21 @@ def sinfo(
     try:
         with resolve_transport(cluster=cluster, quiet=quiet) as rt:
             rows: list[PartitionRow]
-            if rt.transport_type == "ssh":
-                # Cast Protocol → concrete ``SlurmSSHClient`` so we
-                # can reuse the adapter-scoped ``_run_slurm_cmd`` path
-                # (login-shell env, SLURM PATH, I/O lock). The
-                # Protocol deliberately doesn't expose SSH primitives.
-                from srunx.slurm.clients.ssh import SlurmSSHClient
+            try:
+                if rt.transport_type == "ssh":
+                    # Cast Protocol → concrete ``SlurmSSHClient`` so we
+                    # can reuse the adapter-scoped ``_run_slurm_cmd`` path
+                    # (login-shell env, SLURM PATH, I/O lock). The
+                    # Protocol deliberately doesn't expose SSH primitives.
+                    from srunx.slurm.clients.ssh import SlurmSSHClient
 
-                adapter = cast(SlurmSSHClient, rt.job_ops)
-                rows = fetch_sinfo_rows_ssh(adapter, partition)
-            else:
-                rows = fetch_sinfo_rows_local(partition)
+                    adapter = cast(SlurmSSHClient, rt.job_ops)
+                    rows = fetch_sinfo_rows_ssh(adapter, partition)
+                else:
+                    rows = fetch_sinfo_rows_local(partition)
+            except SchedulerCommandDeniedError as e:
+                e.cluster = e.cluster or rt.label
+                raise
 
         if format == "json":
             Console().print(json.dumps([row.to_dict() for row in rows], indent=2))

@@ -34,6 +34,8 @@ class RemoteExit(IntEnum):
     LEASE_WRITE = 31
     DIR_UNSAFE = 32
     MARKER_TOUCH = 33
+    SNAPSHOT_MISSING = 34
+    ROOT_MISMATCH = 35
 
 
 PLACEHOLDER_RE = re.compile(r"@[A-Z][A-Z_]*@")
@@ -312,4 +314,25 @@ TREE_INTACT = r"""tree_intact() {
   [ -f "$MARK" ] && [ ! -L "$MARK" ] && [ -d "$TREE" ] && [ ! -L "$TREE" ] \
     && [ "$("$GIT" -C "$TREE" rev-parse HEAD 2>/dev/null)" = "$SHA" ]
 }
+"""
+
+
+# Read-only lookup of git and the physical snapshot root, shared by the
+# inventory and the lease lookup (neither creates anything). Needs
+# ``resolve_path``; sets ``$GIT``, ``$ROOT_IN`` and ``$ROOT``.
+FIND_GIT_AND_ROOT = r"""GIT=$(command -v git 2>/dev/null || true)
+case $GIT in
+  /*) ;;
+  *) echo "git was not found on the remote PATH" >&2; exit @EXIT_GIT_MISSING@ ;;
+esac
+ROOT_IN=@ROOT_EXPR@
+if [ -L "${ROOT_IN%/}" ]; then
+  echo "snapshot root is a symlink: $ROOT_IN (it must be a real directory; remove the symlink or choose a private snapshot_root)" >&2
+  exit @EXIT_DIR_UNSAFE@
+fi
+resolve_path "$ROOT_IN" || { echo "snapshot root cannot be resolved: $ROOT_IN" >&2; exit @EXIT_ROOT_INVALID@; }
+ROOT=$RESOLVED
+case $ROOT in
+  *[!A-Za-z0-9._/+-]*) echo "snapshot root has characters outside [A-Za-z0-9._/+-]: $ROOT" >&2; exit @EXIT_ROOT_INVALID@ ;;
+esac
 """
