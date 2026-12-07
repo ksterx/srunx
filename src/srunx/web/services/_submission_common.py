@@ -223,6 +223,7 @@ async def hold_workflow_mounts_web(
     runner: WorkflowRunner,
     *,
     sync_required: bool = True,
+    rejects_ignored_scripts: bool = True,
 ) -> AsyncIterator[Any]:
     """Hold the per-mount sync lock across the whole workflow submission.
 
@@ -256,6 +257,10 @@ async def hold_workflow_mounts_web(
     ``sync_required=False`` skips the rsync but still acquires the
     lock — preserves the race-free submission invariant for callers
     that opted out of the transfer.
+
+    ``rejects_ignored_scripts=False`` skips the git-ignored script check, for
+    callers that upload every script instead of running it in place (Web
+    sweep cells keep ``allow_in_place`` off).
     """
     from srunx.common.config import get_config
     from srunx.runtime.submission_plan import (
@@ -295,7 +300,9 @@ async def hold_workflow_mounts_web(
     try:
         mounts = await anyio.to_thread.run_sync(
             lambda: collect_touched_mounts(
-                workflow, resolved_profile, reject_ignored=sync_required
+                workflow,
+                resolved_profile,
+                reject_ignored=sync_required and rejects_ignored_scripts,
             )
         )
     except GitIgnoredScriptError as exc:

@@ -30,7 +30,6 @@ from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
 
 from ..schemas.workflows import WorkflowRunRequest
 from ._submission_common import (
-    MountScriptRejectedError,
     MountSyncFailedError,
     build_submission_context,
     enforce_shell_script_roots,
@@ -168,13 +167,16 @@ class SweepSubmissionService:
             # mount **once** at dispatch time, even when the sweep
             # expands into many cells targeting the same mount.
             # No run row exists yet, so there is nothing to mark failed.
+            # Cells upload their scripts (``allow_in_place`` stays off), so a
+            # git-ignored script is sent and is not refused (#266).
             try:
                 async with hold_workflow_mounts_web(
-                    runner_for_guard.workflow, runner_for_guard, sync_required=True
+                    runner_for_guard.workflow,
+                    runner_for_guard,
+                    sync_required=True,
+                    rejects_ignored_scripts=False,
                 ):
                     pass
-            except MountScriptRejectedError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
             except MountSyncFailedError as exc:
                 raise HTTPException(
                     status_code=502, detail=f"Mount sync failed: {exc}"

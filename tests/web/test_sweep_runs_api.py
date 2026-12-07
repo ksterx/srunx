@@ -584,29 +584,20 @@ class TestDispatchSweepShellJobGuard:
             )
         return resp, orch_cls, sessions
 
-    def test_gitignored_script_is_a_422(self, client: TestClient, tmp_path: Path):
-        """#266: the sweep's one sync would never upload the script."""
-        resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
-            client, tmp_path, "ignored-sweep", lambda *a: True
-        )
-        assert resp.status_code == 422, resp.text
-        assert "git-ignored" in resp.json()["detail"]
-        assert sessions == []
-        orch_cls.assert_not_called()
+    def test_gitignored_script_is_not_refused(self, client: TestClient, tmp_path: Path):
+        """#266: sweep cells upload their scripts, so an ignored one is sent."""
+        checked: list[object] = []
 
-    def test_git_failure_is_a_502(self, client: TestClient, tmp_path: Path):
-        from srunx.sync.gitignore import GitIgnoreError
-
-        def boom(*_a: object) -> bool:
-            raise GitIgnoreError("git ls-files failed")
+        def push_skips(*a: object) -> bool:
+            checked.append(a)
+            return True
 
         resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
-            client, tmp_path, "git-fail-sweep", boom
+            client, tmp_path, "ignored-sweep", push_skips
         )
-        assert resp.status_code == 502, resp.text
-        assert "Mount sync failed" in resp.json()["detail"]
-        assert sessions == []
-        orch_cls.assert_not_called()
+        assert checked == []
+        assert sessions == [MOUNT]
+        orch_cls.assert_called_once()
 
     def test_hold_runs_when_nothing_is_ignored(self, client: TestClient, tmp_path):
         """Control: the same setup reaches the sync and the orchestrator."""

@@ -213,10 +213,12 @@ name containing a line break, fails the push with nothing sent. See
   mirrors them away. Delete them on the cluster by hand; the `cluster sync`
   summary says so whenever something is skipped.
 - **A git-ignored job script is refused** (`sbatch` exit 2 incl. `--dry-run`,
-  `flow run` exit 2, MCP `usage_error`, Web workflow and sweep runs HTTP 422
-  with the run marked failed) when it would run in place from a
+  `flow run` exit 2, MCP `usage_error`, Web workflow run HTTP 422 with the run
+  marked failed) when it would run in place from a
   synced mount with the filter on: the sync never uploads it, so the cluster
-  would run a stale copy. Un-ignore it (`git add -f`) or set `gitignore = false`
+  would run a stale copy. Web sweep cells upload their scripts instead of
+  running them in place, so a Web sweep is not refused. Un-ignore it
+  (`git add -f`) or set `gitignore = false`
   on the mount. A workflow ShellJob whose Jinja render changes the script is
   uploaded as a rendered copy and is not refused. A run that does not sync
   (`--no-sync` on `sbatch` / `flow run`, MCP `sync=False`) is not refused
