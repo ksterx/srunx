@@ -187,6 +187,9 @@ def test_cancel_service_tries_an_unreachable_cluster_once(monkeypatch):
     assert "skipped" in warnings[1]
 
 
+from srunx.slurm.scancel import SCANCEL_UNSET_PREFIX, UID_COMMAND  # noqa: E402
+
+
 class TestCancelMany:
     @staticmethod
     def _adapter(*answers):
@@ -217,7 +220,7 @@ class TestCancelMany:
         )
         adapter, commands = self._adapter(("", stderr, 0))
         result = adapter.cancel_many(["1", "2", "3_[1-3]"])
-        assert commands == ["scancel -v 1 2 '3_[1-3]'"]
+        assert commands == [SCANCEL_UNSET_PREFIX + "scancel -v 1 2 '3_[1-3]'"]
         assert result.outcomes == [
             CancelOutcome("1", "cancelled"),
             CancelOutcome("2", "refused", "Job/step already completing or completed"),
@@ -225,21 +228,26 @@ class TestCancelMany:
         ]
 
     def test_filters_are_limited_to_the_remote_uid(self):
-        adapter, commands = self._adapter(("1001\n", "", 0), ("", "", 0))
+        # A login profile may print to stdout around the marker line.
+        adapter, commands = self._adapter(
+            ("Welcome\nsrunx-uid=1001\n", "", 0), ("", "", 0)
+        )
         adapter.cancel_many([], name="my job", state="R")
         assert commands == [
-            "id -u",
-            "scancel -v '--name=my job' --state=R --user=1001",
+            UID_COMMAND,
+            SCANCEL_UNSET_PREFIX + "scancel -v '--name=my job' --state=R --user=1001",
         ]
 
-    @pytest.mark.parametrize("answer", [("", "id: boom\n", 1), ("me\n", "", 0)])
+    @pytest.mark.parametrize(
+        "answer", [("", "id: boom\n", 1), ("srunx-uid=me\n", "", 0), ("1001\n", "", 0)]
+    )
     def test_unreadable_uid_cancels_nothing(self, answer):
         from srunx.common.exceptions import RemoteCommandError
 
         adapter, commands = self._adapter(answer)
         with pytest.raises(RemoteCommandError):
             adapter.cancel_many([], name="train")
-        assert commands == ["id -u"]
+        assert commands == [UID_COMMAND]
 
     def test_ssh_failure_is_a_transport_error(self):
         import paramiko

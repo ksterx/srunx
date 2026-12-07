@@ -32,7 +32,12 @@ from srunx.domain.job_ids import (
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
 from srunx.slurm.parsing import GPU_TRES_RE
-from srunx.slurm.scancel import ScancelResult, classify_scancel, scancel_argv
+from srunx.slurm.scancel import (
+    ScancelResult,
+    classify_scancel,
+    scancel_argv,
+    scancel_env,
+)
 from srunx.utils import get_job_status, job_status_msg
 
 if TYPE_CHECKING:
@@ -518,6 +523,8 @@ class LocalClient:
         """Cancel *job_ids* (and/or this user's jobs matching the filters).
 
         One ``scancel -v``; filters carry ``--user=<this process's uid>``.
+        ``SLURM_CLUSTERS`` and ``SCANCEL_*`` are not passed on (see
+        :data:`srunx.slurm.scancel.SCANCEL_ENV_VARS`).
         Never raises for scancel's answer: each id's outcome is in the result.
         Raises ``ValueError`` for a malformed id or state before running anything.
         """
@@ -527,7 +534,13 @@ class LocalClient:
         ids = list(job_ids)
         logger.info(f"Running {' '.join(argv)}")
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=scancel_env(os.environ),
+            )
             returncode, stderr = proc.returncode, proc.stderr or ""
         except OSError as exc:
             returncode, stderr = 127, str(exc)

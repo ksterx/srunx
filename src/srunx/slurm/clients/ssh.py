@@ -77,6 +77,8 @@ from srunx.slurm.clients._ssh_types import (
     _resolve_monitor_timeout_default,
 )
 from srunx.slurm.scancel import (
+    SCANCEL_UNSET_PREFIX,
+    UID_COMMAND,
     ScancelResult,
     classify_scancel,
     parse_uid,
@@ -895,9 +897,10 @@ class SlurmSSHClient:
     ) -> ScancelResult:
         """Cancel *job_ids* (and/or the remote user's jobs matching the filters).
 
-        One remote ``scancel -v``; filters carry ``--user=<uid>`` where the uid
-        is read with ``id -u`` first (a failure there cancels nothing and
-        raises :class:`RemoteCommandError`). scancel's answer never raises:
+        One remote ``scancel -v`` with ``SLURM_CLUSTERS`` and ``SCANCEL_*``
+        unset; filters carry ``--user=<uid>`` where the uid is read with
+        ``id -u`` first (a failure there cancels nothing and raises
+        :class:`RemoteCommandError`). scancel's answer never raises:
         each id's outcome is in the result. SSH-layer failures raise
         :class:`TransportError` subclasses, like :meth:`cancel`.
         """
@@ -914,7 +917,7 @@ class SlurmSSHClient:
         try:
             user = None
             if name is not None or state is not None:
-                uid_out, uid_err, uid_code = self.run_slurm_command("id -u")
+                uid_out, uid_err, uid_code = self.run_slurm_command(UID_COMMAND)
                 try:
                     if uid_code != 0:
                         raise ValueError(uid_err.strip() or f"exit {uid_code}")
@@ -924,7 +927,9 @@ class SlurmSSHClient:
                         f"Could not read the remote uid: {exc}"
                     ) from exc
             argv = scancel_argv(ids, name=name, state=state, user=user)
-            _stdout, stderr, code = self.run_slurm_command(shlex.join(argv))
+            _stdout, stderr, code = self.run_slurm_command(
+                SCANCEL_UNSET_PREFIX + shlex.join(argv)
+            )
         except paramiko.AuthenticationException as exc:
             raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
         except TimeoutError as exc:

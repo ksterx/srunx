@@ -109,6 +109,16 @@ def _cancel_by_filter(
         if value is not None
     )
     cancelled = terminated_job_ids(result.stderr)
+    if result.returncode not in (0, 1):
+        # Killed or cut off: "Terminating" lines precede the kill requests,
+        # so they confirm nothing (see srunx.slurm.scancel).
+        for line in other_errors(result.stderr):
+            typer.secho(line, err=True, fg=typer.colors.RED)
+        message = f"scancel exited {result.returncode}"
+        if cancelled:
+            message += f"; jobs {', '.join(cancelled)} may not be cancelled"
+        typer.secho(message, err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1)
     if cancelled:
         Console().print(
             f"✅ Cancelled {len(cancelled)} of your jobs: {', '.join(cancelled)}"

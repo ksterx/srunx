@@ -13,12 +13,15 @@ from __future__ import annotations
 import pytest
 
 from srunx.slurm.scancel import (
+    SCANCEL_UNSET_PREFIX,
     CancelOutcome,
     classify_scancel,
     kill_errors,
     normalize_state_filter,
     other_errors,
+    parse_uid,
     scancel_argv,
+    scancel_env,
     terminated_job_ids,
     validate_scancel_job_id,
 )
@@ -75,7 +78,20 @@ class TestValidateScancelJobId:
         assert validate_scancel_job_id(job_id) == job_id
 
     # squeue prints these range forms, but scancel's own parser rejects them.
-    @pytest.mark.parametrize("job_id", ["123_[1-9:2]", "123_[1-5%2]", "12a", "1.0"])
+    @pytest.mark.parametrize(
+        "job_id",
+        [
+            "123_[1-9:2]",
+            "123_[1-5%2]",
+            "12a",
+            "1.0",
+            "0",
+            "00_4",
+            "123_[3-1]",
+            "123_[1--3]",
+            "123_[1,,3]",
+        ],
+    )
     def test_rejects_other_forms(self, job_id: str) -> None:
         with pytest.raises(ValueError):
             validate_scancel_job_id(job_id)
@@ -164,12 +180,63 @@ class TestClassifyScancel:
     def test_missing_scancel_binary(self) -> None:
         got = classify_scancel(["9"], 127, "bash: scancel: command not found\n")
         assert got == [
-            CancelOutcome("9", "unknown", "bash: scancel: command not found")
+            CancelOutcome(
+                "9", "unknown", "bash: scancel: command not found; scancel exited 127"
+            )
         ]
+
+    @pytest.mark.parametrize("returncode", [-9, 2, 124, 137, 255])
+    def test_abnormal_exit_unconfirms_terminating_ids(self, returncode: int) -> None:
+        # scancel itself only exits 0 or 1; "Terminating" precedes the kill
+        # request, so a scancel killed mid-run confirmed nothing.
+        stderr = _term("1") + _term("2") + _err("2", INVALID)
+        got = classify_scancel(["1", "2"], returncode, stderr)
+        assert got[0] == CancelOutcome("1", "unknown", f"scancel exited {returncode}")
+        assert got[1] == CancelOutcome("2", "not_found", INVALID)
+
+    def test_exit_1_keeps_confirmed_ids(self) -> None:
+        stderr = _term("1") + _term("2") + _err("2", DENIED)
+        assert classify_scancel(["1", "2"], 1, stderr)[0] == _ok("1")
 
     def test_silent_nonzero_exit(self) -> None:
         got = classify_scancel(["1"], 2, "")
         assert got == [CancelOutcome("1", "unknown", "scancel exited 2")]
+
+
+class TestEnvironment:
+    def test_scancel_env_drops_target_and_option_variables(self) -> None:
+        env = {
+            "PATH": "/bin",
+            "SLURM_CLUSTERS": "a,b",
+            "SLURM_CONF": "/etc/slurm/slurm.conf",
+            "SCANCEL_NAME": "x",
+            "SCANCEL_INTERACTIVE": "true",
+            "SCANCEL_FUTURE": "1",
+        }
+        assert scancel_env(env) == {
+            "PATH": "/bin",
+            "SLURM_CONF": "/etc/slurm/slurm.conf",
+        }
+
+    def test_shell_prefix_unsets_every_variable_scancel_reads(self) -> None:
+        prefix = SCANCEL_UNSET_PREFIX
+        assert prefix.startswith("unset SLURM_CLUSTERS ")
+        assert prefix.endswith("; ")
+        for name in ("SCANCEL_NAME", "SCANCEL_USER", "SCANCEL_INTERACTIVE"):
+            assert f" {name}" in prefix
+
+
+class TestParseUid:
+    def test_marker_line_among_profile_output(self) -> None:
+        out = "Welcome!\n42\nsrunx-uid=1001\nbye\n"
+        assert parse_uid(out) == "1001"
+
+    @pytest.mark.parametrize(
+        "out", ["", "1001\n", "srunx-uid=me\n", "srunx-uid=1\nsrunx-uid=2\n"]
+    )
+    def test_fails_closed(self, out: str) -> None:
+        with pytest.raises(ValueError):
+            parse_uid(out)
 
 
 class TestTerminatedJobIds:

@@ -107,6 +107,17 @@ class TestStringJobIds:
     def test_squeue_only_range_form_exits_2(self) -> None:
         _assert_one_line_usage_error(_invoke("--cluster", "dgx", "123_[1-9:2]"))
 
+    @pytest.mark.parametrize("bad", ["0", "123_[3-1]", "123_[1--3]", "123_[1,,2]"])
+    def test_ids_slurm_would_reject_cancel_nothing_anywhere(self, bad: str) -> None:
+        _record("20", "ssh:dgx")
+        _record("21", "ssh:foo")
+        dgx, foo = _answering(), _answering()
+        with _ssh(("dgx", dgx), ("foo", foo)):
+            result = _invoke("20", "21", bad)
+        _assert_one_line_usage_error(result)
+        dgx.cancel_many.assert_not_called()
+        foo.cancel_many.assert_not_called()
+
 
 class TestMultipleIds:
     def test_one_scancel_for_every_id(self) -> None:
@@ -141,6 +152,13 @@ class TestMultipleIds:
         assert "Job 1 cancelled" in result.stdout
         assert "Job 2 not found" in result.stderr
         assert f"Job 3_4 not cancelled: {DONE}" in result.stderr
+
+    def test_interrupted_scancel_confirms_nothing(self) -> None:
+        with _ssh(("dgx", _answering(137, _term("1") + _term("2")))):
+            result = _invoke("--cluster", "dgx", "1", "2")
+        assert result.exit_code == 1
+        assert "cancelled successfully" not in result.stdout
+        assert "Job 1 may not be cancelled: scancel exited 137" in result.stderr
 
     def test_unconfirmed_id_fails(self) -> None:
         with _ssh(("dgx", _answering(0, _term("1")))):
@@ -260,6 +278,14 @@ class TestFilters:
         assert result.exit_code == 1
         assert "Cancelled 1 of your jobs: 7" in result.stdout
         assert f"Job 8 not cancelled: {DONE}" in result.stderr
+
+    def test_interrupted_filter_run_claims_nothing(self) -> None:
+        with _ssh(("dgx", _answering(124, _term("7") + _term("8")))):
+            result = _invoke("-n", "train", "--cluster", "dgx")
+        assert result.exit_code == 1
+        assert "Cancelled" not in result.stdout
+        assert "scancel exited 124" in result.stderr
+        assert "7, 8 may not be cancelled" in result.stderr
 
     def test_scancel_failure_exits_1_with_its_message(self) -> None:
         stderr = "scancel: error: Unable to contact slurm controller\n"

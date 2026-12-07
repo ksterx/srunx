@@ -439,12 +439,9 @@ class TestArrayJobIds:
             return_value=_completed("", returncode=0, stderr=stderr),
         ) as run:
             result = LocalClient().cancel_many(["1", "2", "3_[1-3]"])
-        run.assert_called_once_with(
-            ["scancel", "-v", "1", "2", "3_[1-3]"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        run.assert_called_once()
+        assert run.call_args.args[0] == ["scancel", "-v", "1", "2", "3_[1-3]"]
+        assert run.call_args.kwargs["check"] is False
         assert result.outcomes == [
             CancelOutcome("1", "cancelled"),
             CancelOutcome("2", "not_found", "Invalid job id specified"),
@@ -468,6 +465,23 @@ class TestArrayJobIds:
         ]
         assert result.outcomes == []
         assert result.returncode == 0
+
+    def test_cancel_many_drops_inherited_cluster_and_scancel_variables(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"SLURM_CLUSTERS": "a,b", "SCANCEL_NAME": "x", "SRUNX_KEEP": "1"},
+            ),
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", stderr="scancel: Terminating job 1\n"),
+            ) as run,
+        ):
+            LocalClient().cancel_many(["1"])
+        env = run.call_args.kwargs["env"]
+        assert "SLURM_CLUSTERS" not in env
+        assert "SCANCEL_NAME" not in env
+        assert env["SRUNX_KEEP"] == "1"
 
     def test_cancel_many_without_scancel_binary_leaves_ids_unknown(self) -> None:
         with patch(

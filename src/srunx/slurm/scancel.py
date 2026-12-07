@@ -29,11 +29,18 @@ needs Slurm 22.05; ``--user`` with a numeric uid is what ``--me`` sends).
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from srunx.domain.job_ids import base_job_id, normalize_job_id
+from srunx.domain.job_ids import (
+    array_task,
+    base_job_id,
+    has_positive_base,
+    is_array_range,
+    is_well_formed_task_range,
+    normalize_job_id,
+)
 
 CancelStatus = Literal["cancelled", "not_found", "refused", "unknown"]
 
@@ -48,6 +55,45 @@ _KILL_ERROR_RE = re.compile(
     r"^scancel: error: Kill job error on job id (?P<id>\S+?): (?P<reason>.*\S)$"
 )
 _UID_RE = re.compile(r"\d+")
+
+
+# ``SLURM_CLUSTERS`` picks the clusters scancel acts on (opt.c ``_opt_env``),
+# so an inherited ``a,b`` would cancel on ``b`` too; ``SCANCEL_*`` add filters
+# (NAME, USER, STATE, ...) or change behaviour (INTERACTIVE prompts, BATCH,
+# FULL, CTLD, ...). Every name read by opt.c from 20.11 through master:
+SCANCEL_ENV_VARS = (
+    "SLURM_CLUSTERS",
+    "SCANCEL_ACCOUNT",
+    "SCANCEL_BATCH",
+    "SCANCEL_CRON",
+    "SCANCEL_CTLD",
+    "SCANCEL_FULL",
+    "SCANCEL_HURRY",
+    "SCANCEL_INTERACTIVE",
+    "SCANCEL_NAME",
+    "SCANCEL_PARTITION",
+    "SCANCEL_QOS",
+    "SCANCEL_STATE",
+    "SCANCEL_USER",
+    "SCANCEL_VERBOSE",
+    "SCANCEL_WCKEY",
+)
+# Remote form: runs after srunx's environment setup (secrets file, login
+# profile), so nothing exported there reaches scancel either.
+SCANCEL_UNSET_PREFIX = f"unset {' '.join(SCANCEL_ENV_VARS)}; "
+
+# ``id -u`` behind a marker: ``bash -l`` may print profile output to stdout.
+UID_COMMAND = "printf 'srunx-uid=%s\\n' \"$(id -u)\""
+_UID_LINE_RE = re.compile(r"srunx-uid=(\d+)")
+
+
+def scancel_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """*environ* without ``SLURM_CLUSTERS`` and any ``SCANCEL_*`` variable."""
+    return {
+        key: value
+        for key, value in environ.items()
+        if key != "SLURM_CLUSTERS" and not key.startswith("SCANCEL_")
+    }
 
 
 @dataclass(frozen=True)
@@ -67,9 +113,19 @@ class ScancelResult:
 
 
 def validate_scancel_job_id(value: str) -> str:
-    """*value* if scancel accepts it as a job id; ``ValueError`` otherwise."""
+    """*value* if scancel can act on it as a job id; ``ValueError`` otherwise.
+
+    Checked before any scancel runs, so a bad id never leaves a multi-cluster
+    cancel half done: a positive job id, and a task range of comma-separated
+    ids or ``start-end`` spans with start <= end.
+    """
     job_id = normalize_job_id(value)
-    if not _SCANCEL_ID_RE.fullmatch(job_id):
+    task = array_task(job_id)
+    if (
+        not _SCANCEL_ID_RE.fullmatch(job_id)
+        or not has_positive_base(job_id)
+        or (is_array_range(job_id) and not is_well_formed_task_range(task or ""))
+    ):
         raise ValueError(f"Invalid job id for scancel: {value!r}")
     return job_id
 
@@ -112,12 +168,18 @@ def scancel_argv(
     return [*argv, *ids]
 
 
-def parse_uid(text: str) -> str:
-    """The uid printed by ``id -u``; ``ValueError`` unless it is one number."""
-    uid = text.strip()
-    if not _UID_RE.fullmatch(uid):
-        raise ValueError(f"unexpected output from 'id -u': {text!r}")
-    return uid
+def parse_uid(stdout: str) -> str:
+    """The uid from :data:`UID_COMMAND`'s stdout; ``ValueError`` unless exactly
+    one ``srunx-uid=<number>`` line is there (other lines are profile output).
+    """
+    uids = [
+        match[1]
+        for line in stdout.splitlines()
+        if (match := _UID_LINE_RE.fullmatch(line.strip()))
+    ]
+    if len(uids) != 1:
+        raise ValueError(f"could not read the uid from {stdout!r}")
+    return uids[0]
 
 
 @dataclass
@@ -168,7 +230,14 @@ def classify_scancel(
         prefix = "" if owner == reported else f"{reported}: "
         reasons.setdefault(owner, []).extend(prefix + r for r in own)
 
-    if parsed.other_errors:
+    # scancel itself exits 0 or 1. Anything else (killed, timed out, SSH
+    # failure) may have stopped it after "Terminating" but before the kill
+    # request, so a Terminating line confirms nothing then.
+    abnormal = returncode not in (0, 1)
+    if abnormal:
+        confirmed.clear()
+        unconfirmed = "; ".join([*parsed.other_errors, f"scancel exited {returncode}"])
+    elif parsed.other_errors:
         unconfirmed = "; ".join(parsed.other_errors)
     elif returncode != 0:
         unconfirmed = f"scancel exited {returncode}"
