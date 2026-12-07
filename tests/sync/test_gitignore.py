@@ -302,10 +302,30 @@ class TestCheckIgnored:
         with pytest.raises(GitIgnoreError):
             gitignore.check_ignored(repo, ["a.txt"])
 
-    def test_is_ignored(self, tmp_path, make_repo):
-        repo = make_repo(tmp_path / "r", ["run.sh", "ok.sh"], "run.sh\n")
-        assert gitignore.is_ignored(repo, repo / "run.sh") is True
-        assert gitignore.is_ignored(repo, repo / "ok.sh") is False
+
+class TestPushSkips:
+    def test_file_and_files_under_an_ignored_dir(self, tmp_path, make_repo):
+        repo = make_repo(
+            tmp_path / "r", ["run.sh", "ok.sh", "build/sub/x.sh"], "run.sh\nbuild/\n"
+        )
+        assert gitignore.push_skips(repo, repo / "run.sh") is True
+        assert gitignore.push_skips(repo, repo / "build" / "sub" / "x.sh") is True
+        assert gitignore.push_skips(repo, repo / "ok.sh") is False
+
+    def test_root_ignored_mount_is_pushed_unfiltered(self, tmp_path, make_repo):
+        """``data/`` ignored in the parent repo: a push of ``data`` sends all."""
+        repo = make_repo(tmp_path / "r", ["data/run.sh"], "data/\n")
+        assert gitignore.push_skips(repo / "data", repo / "data" / "run.sh") is False
+
+    def test_compares_in_nfc(self, tmp_path, make_repo):
+        nfc = unicodedata.normalize("NFC", "café.sh")
+        repo = make_repo(tmp_path / "r", [nfc], nfc + "\n")
+        nfd = unicodedata.normalize("NFD", "café.sh")
+        assert gitignore.push_skips(repo, repo / nfd) is True
+
+    def test_not_a_work_tree(self, tmp_path, git_config):
+        (tmp_path / "run.sh").write_text("x")
+        assert gitignore.push_skips(tmp_path, tmp_path / "run.sh") is False
 
 
 class TestRootIgnored:

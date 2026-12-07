@@ -59,9 +59,9 @@ __all__ = [
     "claim_notice",
     "exclude_file",
     "ignored_paths",
-    "is_ignored",
     "notice_shown",
     "protect_rules",
+    "push_skips",
     "root_ignored_notice",
     "root_is_ignored",
     "rsync_excludes",
@@ -240,11 +240,25 @@ def check_ignored(root: str | Path, paths_: Iterable[str]) -> set[str]:
     return {p for p in wanted if unicodedata.normalize("NFC", p) in hits}
 
 
-def is_ignored(root: str | Path, path: str | Path) -> bool:
-    """Whether the file *path* (under *root*) is git-ignored and untracked."""
+def push_skips(root: str | Path, path: str | Path) -> bool:
+    """Whether a filtered push of *root* leaves out the file *path*.
+
+    True only when *path* is one of :func:`ignored_paths` or lies under one of
+    its ``dir/`` entries, compared in NFC: exactly what :func:`rsync_excludes`
+    keeps from being sent. A root that is itself ignored is pushed unfiltered
+    (:func:`ignored_paths` lists nothing there), so nothing under it is skipped.
+
+    Raises:
+        GitIgnoreError: If git fails inside a work tree.
+    """
     root = Path(root)
     rel = Path(path).resolve().relative_to(root.resolve()).as_posix()
-    return bool(check_ignored(root, [rel]))
+    rel = unicodedata.normalize("NFC", rel)
+    for entry in ignored_paths(root) or ():
+        entry = unicodedata.normalize("NFC", entry)
+        if entry == rel or (entry.endswith("/") and rel.startswith(entry)):
+            return True
+    return False
 
 
 def root_is_ignored(root: str | Path) -> bool:

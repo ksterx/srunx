@@ -58,7 +58,7 @@ def reject_gitignored_script(script_path: Path, mount: MountConfig) -> None:
         return
     from srunx.sync import gitignore
 
-    if not gitignore.is_ignored(mount.local, script_path):
+    if not gitignore.push_skips(mount.local, script_path):
         return
     raise GitIgnoredScriptError(
         f"The job script {script_path} is git-ignored, so syncing mount "

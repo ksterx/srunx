@@ -69,3 +69,21 @@ class TestCollectTouchedMountsGitignore:
         from srunx.common.exceptions import WorkflowValidationError
 
         assert issubclass(GitIgnoredScriptError, WorkflowValidationError)
+
+    def test_script_in_a_root_ignored_mount_is_allowed(
+        self, tmp_path: Path, make_repo: Callable[..., Path]
+    ) -> None:
+        """An extra ``data/`` mount ignored by the parent repo is synced
+        unfiltered, so its script is uploaded and must not be refused."""
+        repo = make_repo(tmp_path / "proj", ["data/run.sh"], "data/\n")
+        data = repo / "data"
+        wf = _Workflow(ShellJob(name="a", script_path=str(data / "run.sh")))
+        assert [m.name for m in collect_touched_mounts(wf, _profile(data))] == ["ml"]
+
+    def test_script_under_an_ignored_directory_is_rejected(
+        self, tmp_path: Path, make_repo: Callable[..., Path]
+    ) -> None:
+        repo = make_repo(tmp_path / "proj", ["scratch/run.sh"], "scratch/\n")
+        wf = _Workflow(ShellJob(name="a", script_path=str(repo / "scratch/run.sh")))
+        with pytest.raises(GitIgnoredScriptError, match="run.sh"):
+            collect_touched_mounts(wf, _profile(repo))
