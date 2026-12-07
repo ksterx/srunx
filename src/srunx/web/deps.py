@@ -113,8 +113,15 @@ def job_canceller(
         if selected is not None and key == selected.scheduler_key:
             return selected.cancel_job
         if key == "local":
+            # Jobs from before V5 were all labelled ``local``, including
+            # remote ones; scancel them here only when this machine really
+            # is a configured local cluster.
+            from srunx.common.config import load_settings
             from srunx.slurm.clients.local import LocalClient
 
+            clusters = load_settings().clusters.values()
+            if not any(c.transport == "local" for c in clusters):
+                raise RuntimeError("no local cluster is configured here")
             return LocalClient().cancel
         if key.startswith("ssh:") and key != "ssh:":
             try:

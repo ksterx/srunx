@@ -198,9 +198,22 @@ def _cancel_jobs(
     skipped with a warning: the same id on the cluster ``cancel_job`` talks to
     may be an unrelated job.
     """
+    from srunx.common.exceptions import (
+        TransportAuthError,
+        TransportConnectionError,
+        TransportTimeoutError,
+    )
+
+    unreachable = (TransportConnectionError, TransportAuthError, TransportTimeoutError)
     cancelled: list[str] = []
     warnings: list[str] = []
+    # A scheduler that could not be reached is not retried for every
+    # remaining job (each retry would wait out its own connect timeout).
+    down: dict[str, str] = {}
     for job_id, label, key in jobs:
+        if key in down:
+            warnings.append(f"{label}: job {job_id} on {key} skipped: {down[key]}")
+            continue
         canceller = cancel_job
         if cancel_for is not None and key:
             try:
@@ -217,6 +230,10 @@ def _cancel_jobs(
         try:
             canceller(job_id)
             cancelled.append(job_id)
+        except unreachable as exc:
+            if key:
+                down[key] = str(exc)
+            warnings.append(f"{label}: {exc}")
         except Exception as exc:  # noqa: BLE001 — one failure must not stop the rest
             warnings.append(f"{label}: {exc}")
     return cancelled, warnings

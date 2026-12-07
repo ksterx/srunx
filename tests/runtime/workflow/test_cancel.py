@@ -532,3 +532,23 @@ class TestCancelJobsPerScheduler:
         )
         assert cancelled == []
         assert len(warnings) == 1 and "ssh:gone" in warnings[0]
+
+    def test_an_unreachable_scheduler_is_tried_once(self) -> None:
+        from srunx.common.exceptions import TransportConnectionError
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        calls: list[str] = []
+
+        def down(job_id: str) -> None:
+            calls.append(job_id)
+            raise TransportConnectionError("connect timed out")
+
+        ok: list[str] = []
+        cancelled, warnings = _cancel_jobs(
+            [("1", "a", "ssh:down"), ("2", "b", "ssh:down"), ("3", "c", "ssh:up")],
+            lambda _j: None,
+            cancel_for=lambda key: down if key == "ssh:down" else ok.append,
+        )
+        assert calls == ["1"]
+        assert cancelled == ["3"] and ok == ["3"]
+        assert len(warnings) == 2 and "skipped" in warnings[1]

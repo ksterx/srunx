@@ -31,9 +31,21 @@ class TestJobCanceller:
             assert job_canceller(None)("ssh:b") == other.cancel_job
 
     def test_local_uses_local_scancel(self) -> None:
+        # The autouse isolation fixture configures a ``local`` cluster.
         with patch("srunx.slurm.clients.local.LocalClient") as local:
             fn = job_canceller(None)("local")
         assert fn == local.return_value.cancel
+
+    def test_local_without_a_local_cluster_raises(self) -> None:
+        settings = MagicMock()
+        settings.clusters = {"gpu": MagicMock(transport="ssh")}
+        with (
+            patch("srunx.common.config.load_settings", return_value=settings),
+            patch("srunx.slurm.clients.local.LocalClient") as local,
+            pytest.raises(RuntimeError, match="no local cluster"),
+        ):
+            job_canceller(None)("local")
+        local.assert_not_called()
 
     def test_unconfigured_cluster_raises_with_the_reason(self) -> None:
         exc = HTTPException(404, "Unknown cluster 'gone'")
