@@ -89,6 +89,64 @@ class TestAggregateParentState:
         assert got.started_at == t1
         assert got.completed_at == t3
 
+    def test_finished_parent_duration_spans_first_start_to_last_end(self) -> None:
+        got = aggregate_parent_state(
+            active=[],
+            accounting=[
+                _snap(
+                    "COMPLETED",
+                    started_at=datetime(2026, 1, 1, 10, 0, 5),
+                    completed_at=datetime(2026, 1, 1, 10, 0, 15),
+                ),
+                _snap(
+                    "COMPLETED",
+                    started_at=datetime(2026, 1, 1, 10, 0, 0),
+                    completed_at=datetime(2026, 1, 1, 10, 0, 20),
+                ),
+            ],
+        )
+        assert got is not None
+        assert got.duration_secs == 20
+
+    def test_finished_parent_duration_needs_every_task_time(self) -> None:
+        got = aggregate_parent_state(
+            active=[],
+            accounting=[
+                _snap(
+                    "COMPLETED",
+                    started_at=datetime(2026, 1, 1, 10, 0, 0),
+                    completed_at=datetime(2026, 1, 1, 10, 0, 20),
+                ),
+                # Cancelled before it started: no start time.
+                _snap("CANCELLED", completed_at=datetime(2026, 1, 1, 10, 0, 30)),
+            ],
+        )
+        assert got is not None
+        assert got.status == "CANCELLED"
+        assert got.duration_secs is None
+
+    def test_active_parent_has_no_duration(self) -> None:
+        """No elapsed-so-far is made up: that needs the cluster's clock."""
+        got = aggregate_parent_state(
+            active=[],
+            accounting=[
+                _snap(
+                    "RUNNING",
+                    started_at=datetime(2026, 1, 1, 10, 0, 0),
+                    duration_secs=30,
+                ),
+                _snap(
+                    "COMPLETED",
+                    started_at=datetime(2026, 1, 1, 10, 0, 0),
+                    completed_at=datetime(2026, 1, 1, 10, 0, 20),
+                    duration_secs=20,
+                ),
+            ],
+        )
+        assert got is not None
+        assert got.status == "RUNNING"
+        assert got.duration_secs is None
+
 
 def _no_accounting(_ids: list[str]) -> list[tuple[str, JobSnapshot]] | None:
     return None

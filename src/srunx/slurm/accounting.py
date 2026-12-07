@@ -14,12 +14,21 @@ subprocess / SSH fetchers that share the same row shape.
 
 from __future__ import annotations
 
+import re
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from srunx.domain.job_ids import normalize_job_id
+from srunx.common.exceptions import SchedulerUnavailableError
+from srunx.domain.job_ids import (
+    array_task,
+    is_array_range,
+    normalize_job_id,
+    try_parse_job_id,
+)
+from srunx.slurm.protocols import JobSnapshot, parse_slurm_duration
 
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
@@ -319,3 +328,156 @@ def filter_out_steps(rows: Iterable[SacctRow]) -> list[SacctRow]:
     tests can exercise it directly without spinning up the CLI.
     """
     return [row for row in rows if not row.is_step]
+
+
+# --- Batched state query (``srunx history`` refresh, #257) -----------------
+
+SlurmRunner = Callable[[Sequence[str]], tuple[str, str, int]]
+"""Argv runner returning ``(stdout, stderr, exit code)``; see
+:func:`srunx.transport.registry.slurm_runner_for`."""
+
+STATE_QUERY_CHUNK = 500
+_STATE_QUERY_FORMAT = "JobID,State,Start,End,Elapsed"
+
+
+STATE_QUERY_TIMEOUT = 20
+# Run the command under coreutils ``timeout`` when the machine has it (the
+# snapshot code does the same); without it the command runs unbounded here
+# and only the caller's own deadline applies.
+_BOUNDED = (
+    "if command -v timeout >/dev/null 2>&1; "
+    f'then exec timeout {STATE_QUERY_TIMEOUT} "$@"; else exec "$@"; fi'
+)
+
+
+def build_state_query_argv(job_ids: Sequence[str]) -> list[str]:
+    """``sacct`` argv asking for the state of *job_ids* in one call.
+
+    ``SLURM_TIME_FORMAT=%s`` makes ``Start`` / ``End`` epoch seconds, so the
+    times do not depend on the cluster's time zone. ``--allocations`` drops
+    job steps; array tasks are allocations of their own and stay. The command
+    is limited to :data:`STATE_QUERY_TIMEOUT` seconds (exit 124) where
+    ``timeout`` exists.
+    """
+    return [
+        "sh",
+        "-c",
+        _BOUNDED,
+        "sh",
+        "env",
+        "SLURM_TIME_FORMAT=%s",
+        # Otherwise sacct cuts array task expressions (``123_[5-9,...]``) at
+        # 64 bytes and the row no longer parses.
+        "SLURM_BITSTR_LEN=0",
+        "sacct",
+        "--noheader",
+        "--parsable2",
+        "--allocations",
+        "--jobs",
+        ",".join(normalize_job_id(j) for j in job_ids),
+        f"--format={_STATE_QUERY_FORMAT}",
+    ]
+
+
+def _epoch(value: str) -> datetime | None:
+    value = value.strip()
+    if not value.isdigit() or int(value) == 0:
+        return None
+    return datetime.fromtimestamp(int(value), tz=UTC)
+
+
+_STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
+_LEADING_ID_RE = re.compile(r"^(\d+)")
+
+
+def parse_state_rows(
+    stdout: str, *, unreadable: set[str] | None = None
+) -> list[tuple[str, JobSnapshot]]:
+    """Parse :func:`build_state_query_argv` output into ``(job id, snapshot)``.
+
+    Step rows are skipped. A row that cannot be read (wrong field count, no
+    state, an id the job id parser does not model such as a cut-off range
+    ``123_[5-9,1`` or ``123+0``) is skipped too, and the leading numeric id
+    it starts with is added to *unreadable* so the caller can fail closed for
+    that job.
+    """
+    rows: list[tuple[str, JobSnapshot]] = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if _STEP_ID_RE.match(parts[0]):
+            continue
+        job_id = try_parse_job_id(parts[0])
+        if (
+            len(parts) != len(_STATE_QUERY_FORMAT.split(","))
+            or job_id is None
+            or not parts[1]
+        ):
+            lead = _LEADING_ID_RE.match(parts[0])
+            if unreadable is not None and lead is not None:
+                unreadable.add(lead.group(1))
+            continue
+        _, state, start, end, elapsed = parts
+        rows.append(
+            (
+                job_id,
+                JobSnapshot(
+                    # ``CANCELLED by 1000`` -> ``CANCELLED``.
+                    status=state.split()[0],
+                    started_at=_epoch(start),
+                    completed_at=_epoch(end),
+                    duration_secs=parse_slurm_duration(elapsed),
+                    is_array_range=is_array_range(job_id),
+                ),
+            )
+        )
+    return rows
+
+
+def query_job_states(
+    run: SlurmRunner,
+    job_ids: Sequence[str],
+    *,
+    recorded_arrays: Collection[str] = frozenset(),
+) -> dict[str, JobSnapshot]:
+    """Ask ``sacct`` for the state of *job_ids*: one command per 500 ids.
+
+    Keys are the requested ids that accounting reported; an id it does not
+    report is absent. An array parent id is answered from its task and range
+    rows (:mod:`srunx.slurm.array_state`). A requested id that is not a task
+    id gets ``UNKNOWN`` when a row starting with it could not be read:
+    aggregating only the readable rows could call a still-running array
+    finished.
+
+    Raises:
+        SchedulerUnavailableError: ``sacct`` exited non-zero (not installed,
+            no slurmdbd, permission denied). Nothing is guessed then.
+    """
+    from srunx.slurm.array_state import resolve_queue_by_ids
+
+    if not job_ids:
+        return {}
+    ids = [normalize_job_id(j) for j in job_ids]
+    unreadable: set[str] = set()
+
+    def fetch(missing: list[str]) -> list[tuple[str, JobSnapshot]]:
+        rows: list[tuple[str, JobSnapshot]] = []
+        for start in range(0, len(missing), STATE_QUERY_CHUNK):
+            chunk = missing[start : start + STATE_QUERY_CHUNK]
+            stdout, stderr, rc = run(build_state_query_argv(chunk))
+            if rc != 0:
+                raise SchedulerUnavailableError(
+                    "SLURM accounting (sacct) is unavailable",
+                    detail=(stderr or "").strip() or f"sacct exit {rc}",
+                )
+            rows.extend(parse_state_rows(stdout, unreadable=unreadable))
+        return rows
+
+    result = resolve_queue_by_ids(
+        ids, [], fetch_accounting=fetch, recorded_arrays=recorded_arrays
+    )
+    for jid in ids:
+        if array_task(jid) is None and jid in unreadable:
+            result[jid] = JobSnapshot(status="UNKNOWN")
+    return result

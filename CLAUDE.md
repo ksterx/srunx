@@ -17,8 +17,9 @@ Command names mirror SLURM's CLI where it makes sense (`sbatch` / `squeue` /
 srunx-specific commands that don't map to a SLURM binary:
 
 - `history` — srunx's own submission history (SQLite-backed). Named
-  `history` rather than `sacct` because it shares no backend with real
-  `sacct`; only jobs submitted via srunx are listed.
+  `history` rather than `sacct` because its rows come from srunx's
+  database, not the cluster's accounting (it only asks `sacct` to refresh
+  unfinished rows); only jobs submitted via srunx are listed.
 - `gpus` — GPU aggregate summary across partitions.
 - `tail` / `watch` — log tailing and cluster watching.
 
@@ -40,7 +41,9 @@ srunx-specific commands that don't map to a SLURM binary:
 - `uv run srunx gpus` - GPU aggregate summary (what the old `srunx sinfo` showed)
 - `uv run srunx gpus --cluster <name> --partition gpu` - GPU summary scoped to one partition on a remote cluster
 - Where a cluster denies `sinfo` to the user (`Permission denied` / exit 126), `sinfo`, `gpus` and `watch resources` exit 1 naming the command and cluster; `watch cluster` exits 1 when its first report hits the denial (later scheduled reports log it and continue); MCP resource tools return `unavailable`; `/api/resources` returns 502 with the message; the Web snapshotter warns once. There is deliberately no `squeue`-based fallback (it sees only visible jobs). See `SchedulerCommandDeniedError` in `src/srunx/common/exceptions.py`
-- `uv run srunx history` - DB-backed submission history (srunx's own SQLite). Only jobs submitted via srunx are listed
+- `uv run srunx history` - DB-backed submission history (srunx's own SQLite). Only jobs submitted via srunx are listed. Rows whose recorded status is not terminal are refreshed first: grouped by cluster and batched (one `sacct` per 500 jobs per cluster; `SLURM_TIME_FORMAT=%s`, `SLURM_BITSTR_LEN=0`; array parents folded from task rows, a finished parent's duration spanning first task start to last task end when every task has both times (an active parent gets none), and a parent with a row that cannot be parsed is `UNKNOWN`; a task id is never answered by a range row), each cluster bounded to 30 s (daemon-thread deadline, plus remote `timeout 20` on `sacct` when available; while a query to a cluster that passed its deadline is still running, no new one starts and the cluster is reported unavailable; concurrent queries within their deadline all run), and the result is stored in `jobs` with compare-and-set (a row whose status changed since it was read, or is terminal, is left alone and shown as stored, status, end and duration together; with the status unchanged a stored duration is never made smaller) plus a `poller` transition. Jobs with an open watch are shown refreshed but never written (the ActiveWatchPoller owns them: a status without a transition would be reverted by it, a transition would suppress its notification). A cluster that cannot be queried in time (not configured, SSH failure, timeout, `sacct` unavailable) shows its rows as `UNKNOWN` with one stderr warning per cluster; a job `sacct` does not report, or whose rows could not be read, is also shown `UNKNOWN` (one warning per cluster naming it). `UNKNOWN` is never stored. See `src/srunx/observability/history_refresh.py`
+- `uv run srunx history --no-refresh` - Pure DB read, no scheduler contact
+- `uv run srunx history --format json` - Rows as JSON with the stored ISO 8601 times (UTC `...Z` for submission times and times the refresh wrote; `completed_at` written by the ActiveWatchPoller may be naive cluster-local time, left as is), plus `scheduler_key` and `state_source` (`history` = recorded value, `sacct` = refreshed now, `unavailable` / `not_found` = shown as `UNKNOWN`). The table shows Submitted in local time with its UTC offset
 - `uv run srunx history -j <job_id>` - Filter history to a specific job (replaces `srunx status` for finished jobs)
 - `uv run srunx history --cluster <name>` - Scope history to a single cluster's jobs (`scheduler_key` filter: `local` / `ssh:<cluster>`)
 - `uv run srunx sacct` - Real SLURM `sacct` wrapper (cluster accounting DB — includes manual sbatch jobs, needs slurmdbd). Default columns: Job ID, User, Name, Partition, State, ExitCode, Elapsed
@@ -460,7 +463,9 @@ same job, sync, snapshot and workflow operations as the CLI.
 - **Tools.** Jobs: `submit_job` (sbatch parity incl. `script_path`, `sbatch_args`,
   `snapshot`, `dry_run`; plans through `runtime/sbatch`), `list_jobs`,
   `get_job_status`, `cancel_job`, `get_job_logs`, `wait_for_job`, `job_history`
-  (srunx SQLite), `sacct` (cluster accounting). Cluster: `sinfo`,
+  (srunx SQLite; refreshes non-terminal rows from the given `cluster` only, as
+  `srunx history` does, unless `refresh=false`; unlearnable states are
+  `UNKNOWN` plus `warnings`, not an error), `sacct` (cluster accounting). Cluster: `sinfo`,
   `get_resources`, `wait_for_gpus`, `list_clusters`, `show_cluster`
   (`env_var_names` only), `test_cluster`, `config_paths`, `get_config`.
   Sync: `sync_files` (`direction`, `exclude`), `inspect_mount`. Snapshots:
@@ -891,7 +896,7 @@ set (e.g. to keep it off an NFS home). See `get_db_path()` in
 Tables (abbreviated):
 - `jobs` — every SLURM submission, annotated with `submission_source` (`cli` / `web` / `workflow`) and `workflow_run_id`.
 - `workflow_runs` + `workflow_run_jobs` — Web UI workflow runs, replacing the former in-memory `RunRegistry`.
-- `job_state_transitions` — single source of truth for observed state changes, fed by both `ActiveWatchPoller` (`source='poller'`) and `JobMonitor` (`source='cli_monitor'`).
+- `job_state_transitions` — single source of truth for observed state changes, fed by `ActiveWatchPoller` and the `srunx history` / MCP `job_history` refresh (`source='poller'`, both observations made by asking the scheduler) and `JobMonitor` (`source='cli_monitor'`).
 - `resource_snapshots` — periodic GPU/node stats; `gpu_utilization` is a STORED generated column (NULL when `gpus_total=0`).
 - `endpoints` + `watches` + `subscriptions` + `events` + `deliveries` — the notification 5-concept outbox. `events` has a UNIQUE `(kind, source_ref, payload_hash)` dedup index; `deliveries` has UNIQUE `(endpoint_id, idempotency_key)`. `deliveries` uses a SELECT-then-UPDATE claim pattern inside `BEGIN IMMEDIATE` (stock Python `sqlite3` lacks `UPDATE ... LIMIT RETURNING`).
 

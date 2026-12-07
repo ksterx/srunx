@@ -392,3 +392,151 @@ class TestStringJobIds:
     def test_malformed_id_exits_2(self, runner: CliRunner, cmd: str) -> None:
         result = runner.invoke(app, [cmd, "-j", "12a"])
         assert result.exit_code == 2
+
+
+class TestHistoryRefresh:
+    """``srunx history`` refreshes non-terminal states (#257)."""
+
+    _QUERY = "srunx.observability.history_refresh.query_states_by_scheduler_key"
+
+    @staticmethod
+    def _record(job_id: str) -> None:
+        from srunx.domain import Job, JobEnvironment, JobResource
+        from srunx.observability.storage.cli_helpers import (
+            record_submission_from_job,
+        )
+
+        record_submission_from_job(
+            Job(
+                name=f"job{job_id}",
+                command=["true"],
+                resources=JobResource(),
+                environment=JobEnvironment(),
+                job_id=job_id,
+            )
+        )
+
+    def test_default_refreshes_and_stores(self, runner: CliRunner) -> None:
+        from srunx.slurm.protocols import JobSnapshot
+
+        self._record("41")
+        with patch(
+            self._QUERY,
+            return_value={"41": JobSnapshot(status="COMPLETED", duration_secs=75)},
+        ) as query:
+            result = runner.invoke(app, ["history"])
+
+        assert result.exit_code == 0, result.output
+        query.assert_called_once_with("local", ["41"])
+        assert "COMPLETED" in result.stdout
+        assert "PENDING" not in result.stdout
+        assert "1m 15s" in result.stdout
+
+        with patch(self._QUERY) as again:
+            listed = runner.invoke(app, ["history", "--no-refresh"])
+        again.assert_not_called()
+        assert "COMPLETED" in listed.stdout
+
+    def test_no_refresh_makes_no_scheduler_call(self, runner: CliRunner) -> None:
+        self._record("42")
+        with patch(self._QUERY) as query:
+            result = runner.invoke(app, ["history", "--no-refresh"])
+        assert result.exit_code == 0, result.output
+        query.assert_not_called()
+        assert "PENDING" in result.stdout
+
+    def test_unreachable_cluster_is_unknown_with_one_warning(
+        self, runner: CliRunner
+    ) -> None:
+        self._record("43")
+        self._record("44")
+        with patch(self._QUERY, side_effect=RuntimeError("ssh: connect timed out")):
+            result = runner.invoke(app, ["history"])
+
+        assert result.exit_code == 0, result.output
+        assert "UNKNOWN" in result.stdout
+        assert "PENDING" not in result.stdout
+        assert result.stderr.count("warning:") == 1
+        assert "connect timed out" in result.stderr
+
+    def test_long_warning_stays_on_one_line(self, runner: CliRunner) -> None:
+        self._record("49")
+        reason = "slurmdbd refused " + "x" * 300
+        with patch(self._QUERY, side_effect=RuntimeError(reason)):
+            result = runner.invoke(app, ["history"])
+        lines = [ln for ln in result.stderr.splitlines() if ln.startswith("warning:")]
+        assert len(lines) == 1
+        assert reason in lines[0]
+
+    def test_help_mentions_no_refresh(self, runner: CliRunner) -> None:
+        import re
+
+        result = runner.invoke(app, ["history", "--help"])
+        # Rich styles help output under GITHUB_ACTIONS even with NO_COLOR.
+        assert "--no-refresh" in re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+
+    def test_json_carries_refreshed_values_and_source(self, runner: CliRunner) -> None:
+        from datetime import UTC, datetime
+
+        from srunx.slurm.protocols import JobSnapshot
+
+        self._record("45")
+        self._record("46")
+        end = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+        with patch(
+            self._QUERY,
+            return_value={
+                "45": JobSnapshot(status="FAILED", completed_at=end, duration_secs=9)
+            },
+        ):
+            result = runner.invoke(app, ["history", "--format", "json"])
+
+        assert result.exit_code == 0, result.output
+        rows = {r["job_id"]: r for r in json.loads(result.stdout)}
+        assert rows["45"]["status"] == "FAILED"
+        assert rows["45"]["state_source"] == "sacct"
+        assert rows["45"]["duration_seconds"] == 9
+        assert rows["45"]["completed_at"] == "2026-12-01T10:00:00.000Z"
+        assert rows["46"]["status"] == "UNKNOWN"
+        assert rows["46"]["state_source"] == "not_found"
+        submitted = datetime.fromisoformat(rows["45"]["submitted_at"])
+        assert submitted.utcoffset() is not None
+
+    def test_json_without_refresh_marks_rows_as_recorded(
+        self, runner: CliRunner
+    ) -> None:
+        self._record("47")
+        result = runner.invoke(app, ["history", "--no-refresh", "-f", "json"])
+        assert result.exit_code == 0, result.output
+        (row,) = json.loads(result.stdout)
+        assert (row["status"], row["state_source"]) == ("PENDING", "history")
+
+    def test_submitted_is_local_time_with_offset(
+        self, runner: CliRunner, monkeypatch
+    ) -> None:
+        import time
+
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        time.tzset()
+        try:
+            from srunx.observability.storage.connection import (
+                initialized_connection,
+            )
+
+            self._record("48")
+            with initialized_connection() as conn:
+                conn.execute(
+                    "UPDATE jobs SET submitted_at = '2026-12-01T01:02:00.000Z' "
+                    "WHERE job_id = '48'"
+                )
+            result = runner.invoke(app, ["history", "--no-refresh"])
+        finally:
+            monkeypatch.delenv("TZ")
+            time.tzset()
+
+        assert result.exit_code == 0, result.output
+        assert "2026-12-01 10:02 +09:00" in result.stdout
+
+    def test_bad_format_exits_2(self, runner: CliRunner) -> None:
+        result = runner.invoke(app, ["history", "--format", "yaml"])
+        assert result.exit_code == 2

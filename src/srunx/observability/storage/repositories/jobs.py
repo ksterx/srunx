@@ -499,7 +499,8 @@ class JobRepository(BaseRepository):
                     j.duration_secs  AS duration_seconds,
                     wr.workflow_name AS workflow_name,
                     j.log_file,
-                    j.metadata
+                    j.metadata,
+                    j.scheduler_key
                 FROM jobs j
                 LEFT JOIN workflow_runs wr ON wr.id = j.workflow_run_id
                 WHERE j.job_id IN ({placeholders}){scheduler_clause}
@@ -537,7 +538,8 @@ class JobRepository(BaseRepository):
                 j.duration_secs  AS duration_seconds,
                 wr.workflow_name AS workflow_name,
                 j.log_file,
-                j.metadata
+                j.metadata,
+                j.scheduler_key
             FROM jobs j
             LEFT JOIN workflow_runs wr ON wr.id = j.workflow_run_id{where_clause}
             ORDER BY j.submitted_at DESC

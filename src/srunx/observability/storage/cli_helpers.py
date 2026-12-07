@@ -11,6 +11,7 @@ This replaces the dual-write helpers that lived inside
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from srunx.common.logging import get_logger
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
         TransportType,
         WorkflowRunTriggeredBy,
     )
+    from srunx.slurm.protocols import JobSnapshot
 
 logger = get_logger(__name__)
 
@@ -221,6 +223,124 @@ def record_completion(
                 )
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug(f"record_completion failed: {exc}")
+
+
+def record_refreshed_states(
+    scheduler_key: str, updates: dict[str, tuple[str, JobSnapshot]]
+) -> dict[str, dict[str, Any]]:
+    """Store states that a history refresh read from the scheduler.
+
+    *updates* maps a job id to ``(status the row was read with, snapshot)``.
+    Inside one ``BEGIN IMMEDIATE`` transaction each row is re-read and written
+    only when its status still equals the one it was read with and is not
+    terminal (compare-and-set). Otherwise another observer (the poller, a CLI
+    monitor) wrote after the read, its value may be newer than this ``sacct``
+    answer, and it is kept.
+
+    A job with an open watch is not written at all: the ActiveWatchPoller
+    owns it. A status stored here without a transition would be put back by
+    the poller's own older observation, and a transition stored here would
+    stop the poller from emitting the watch's notification.
+
+    When the status is unchanged a stored duration is never made smaller
+    (two refreshes that read the same row can finish in either order).
+
+    A write updates the ``jobs`` row (status, start / end, duration) and
+    appends a ``poller`` transition when the status changed: the refresh is a
+    one-shot poll of the scheduler, the same kind of observation the
+    ActiveWatchPoller records. ``UNKNOWN`` is never stored.
+
+    Returns, for each row left alone because it changed since the read, the
+    stored ``status`` / ``completed_at`` / ``duration_seconds`` (the
+    :meth:`JobRepository.list_recent_as_dict` names) so the caller can show
+    the stored row as a whole. Best-effort like the other recorders: errors
+    are logged at debug and an empty dict is returned.
+    """
+    try:
+        from srunx.domain.job_ids import normalize_job_id
+        from srunx.observability.history_refresh import TERMINAL_STATES
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.observability.storage.repositories.watches import WatchRepository
+
+        kept: dict[str, dict[str, Any]] = {}
+        with initialized_connection() as conn:
+            jobs = JobRepository(conn)
+            transitions = JobStateTransitionRepository(conn)
+            watches = WatchRepository(conn)
+            with transaction(conn, "IMMEDIATE"):
+                for job_id, (read_status, snap) in updates.items():
+                    if snap.status == "UNKNOWN":
+                        continue
+                    if watches.list_by_target("job", f"job:{scheduler_key}:{job_id}"):
+                        continue
+                    row = conn.execute(
+                        "SELECT status, completed_at, duration_secs FROM jobs "
+                        "WHERE scheduler_key = ? AND job_id = ?",
+                        (scheduler_key, normalize_job_id(job_id)),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    stored = str(row["status"])
+                    if stored != read_status or stored in TERMINAL_STATES:
+                        kept[job_id] = {
+                            "status": stored,
+                            "completed_at": row["completed_at"],
+                            "duration_seconds": row["duration_secs"],
+                        }
+                        continue
+                    duration = snap.duration_secs
+                    stored_duration = row["duration_secs"]
+                    if (
+                        snap.status == stored
+                        and duration is not None
+                        and stored_duration is not None
+                        and duration < stored_duration
+                    ):
+                        # Same status, smaller duration: an older answer
+                        # written after a newer one. Keep the larger value.
+                        duration = None
+                    latest = transitions.latest_for_job(
+                        job_id, scheduler_key=scheduler_key
+                    )
+                    latest_status = latest.to_status if latest is not None else None
+                    if latest_status != snap.status:
+                        transitions.insert(
+                            job_id=job_id,
+                            from_status=latest_status,
+                            to_status=snap.status,
+                            source="poller",
+                            scheduler_key=scheduler_key,
+                        )
+                    jobs.update_status(
+                        job_id,
+                        snap.status,
+                        scheduler_key=scheduler_key,
+                        started_at=utc_iso(snap.started_at),
+                        completed_at=utc_iso(snap.completed_at),
+                        duration_secs=duration,
+                    )
+        return kept
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug(f"record_refreshed_states failed: {exc}")
+        return {}
+
+
+def utc_iso(value: datetime | None) -> str | None:
+    """``now_iso``'s format (UTC, ``Z``); a naive value is taken as UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return (
+        value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    )
 
 
 def record_job_metadata(

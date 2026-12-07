@@ -236,3 +236,190 @@ class TestRecordJobMetadata:
             "srunx.observability.storage.connection.initialized_connection", boom
         )
         record_job_metadata("1", {"array": True}, scheduler_key="local")  # no raise
+
+
+class TestRecordRefreshedStates:
+    """``srunx history`` refresh write-back (#257)."""
+
+    @staticmethod
+    def _latest(job_id: str):
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+
+        with initialized_connection() as conn:
+            return JobStateTransitionRepository(conn).latest_for_job(
+                job_id, scheduler_key="local"
+            )
+
+    def test_updates_row_and_appends_poller_transition(self, _isolated_db):
+        from datetime import UTC, datetime
+
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 5))
+        end = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+        changed = record_refreshed_states(
+            "local",
+            {
+                "5": (
+                    "PENDING",
+                    JobSnapshot(status="FAILED", completed_at=end, duration_secs=42),
+                )
+            },
+        )
+        assert changed == {}
+
+        row = list_recent_jobs(job_ids=["5"])[0]
+        assert row["status"] == "FAILED"
+        assert row["duration_seconds"] == 42
+        assert row["completed_at"] == "2026-12-01T10:00:00.000Z"
+        latest = self._latest("5")
+        assert latest is not None
+        # A one-shot scheduler poll: same source as the ActiveWatchPoller.
+        assert (latest.to_status, latest.source) == ("FAILED", "poller")
+
+    def test_unknown_and_unrecorded_ids_are_ignored(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 6))
+        record_refreshed_states(
+            "local",
+            {
+                "6": ("PENDING", JobSnapshot(status="UNKNOWN")),
+                "999": ("PENDING", JobSnapshot(status="RUNNING")),
+            },
+        )
+        assert list_recent_jobs(job_ids=["6"])[0]["status"] == "PENDING"
+        assert list_recent_jobs(job_ids=["999"]) == []
+
+    def test_open_watch_row_is_left_to_the_poller(self, _isolated_db):
+        """No write at all: a status without a transition would be reverted by
+        the poller's older observation (and a transition would suppress its
+        notification)."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.watches import WatchRepository
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 7))
+        with initialized_connection() as conn:
+            WatchRepository(conn).create(kind="job", target_ref="job:local:7")
+        record_refreshed_states(
+            "local", {"7": ("PENDING", JobSnapshot(status="COMPLETED"))}
+        )
+
+        assert list_recent_jobs(job_ids=["7"])[0]["status"] == "PENDING"
+        latest = self._latest("7")
+        assert latest is not None and latest.to_status == "PENDING"
+
+    @pytest.mark.parametrize("newer", ["COMPLETED", "RUNNING"])
+    def test_row_changed_since_read_is_not_overwritten(self, _isolated_db, newer):
+        """Compare-and-set: another observer wrote after history read the row."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 900))
+        with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
+            JobStateTransitionRepository(conn).insert(
+                job_id="900",
+                from_status="PENDING",
+                to_status=newer,
+                source="poller",
+                scheduler_key="local",
+            )
+            JobRepository(conn).update_status(
+                "900",
+                newer,
+                scheduler_key="local",
+                completed_at=(
+                    "2026-12-01T10:00:00.000Z" if newer == "COMPLETED" else None
+                ),
+                duration_secs=60,
+            )
+
+        # Read as PENDING; the lagging sacct answer is older than the poller's.
+        stale = "RUNNING" if newer == "COMPLETED" else "PENDING"
+        changed = record_refreshed_states(
+            "local", {"900": ("PENDING", JobSnapshot(status=stale))}
+        )
+
+        # The stored row comes back whole, so the display stays consistent.
+        assert changed == {
+            "900": {
+                "status": newer,
+                "completed_at": (
+                    "2026-12-01T10:00:00.000Z" if newer == "COMPLETED" else None
+                ),
+                "duration_seconds": 60,
+            }
+        }
+        assert list_recent_jobs(job_ids=["900"])[0]["status"] == newer
+        latest = self._latest("900")
+        assert latest is not None and latest.to_status == newer
+
+    def test_same_status_never_moves_duration_backwards(self, _isolated_db):
+        """Two refreshes both read RUNNING; the stale one writes last."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 902))
+        record_refreshed_states(
+            "local", {"902": ("PENDING", JobSnapshot(status="RUNNING"))}
+        )
+        record_refreshed_states(
+            "local",
+            {"902": ("RUNNING", JobSnapshot(status="RUNNING", duration_secs=300))},
+        )
+        record_refreshed_states(
+            "local",
+            {"902": ("RUNNING", JobSnapshot(status="RUNNING", duration_secs=120))},
+        )
+
+        row = list_recent_jobs(job_ids=["902"])[0]
+        assert (row["status"], row["duration_seconds"]) == ("RUNNING", 300)
+
+    def test_status_change_still_writes_its_duration(self, _isolated_db):
+        """A new status (e.g. requeued and running again) is a new observation."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 903))
+        record_refreshed_states(
+            "local",
+            {"903": ("PENDING", JobSnapshot(status="RUNNING", duration_secs=300))},
+        )
+        record_refreshed_states(
+            "local",
+            {"903": ("RUNNING", JobSnapshot(status="REQUEUED", duration_secs=0))},
+        )
+
+        row = list_recent_jobs(job_ids=["903"])[0]
+        assert (row["status"], row["duration_seconds"]) == ("REQUEUED", 0)
+
+    def test_terminal_row_is_never_overwritten(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 901))
+        with initialized_connection() as conn:
+            JobRepository(conn).update_status("901", "FAILED", scheduler_key="local")
+
+        changed = record_refreshed_states(
+            "local", {"901": ("FAILED", JobSnapshot(status="RUNNING"))}
+        )
+        assert changed["901"]["status"] == "FAILED"
+        assert list_recent_jobs(job_ids=["901"])[0]["status"] == "FAILED"

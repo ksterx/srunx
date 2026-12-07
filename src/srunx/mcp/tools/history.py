@@ -1,9 +1,12 @@
 """MCP tools: srunx submission history and SLURM accounting (sacct).
 
 ``job_history`` reads srunx's own SQLite (only jobs srunx submitted) scoped to
-the explicit cluster's scheduler key. ``sacct`` asks the cluster's accounting
-database; when that cannot answer (denied, no slurmdbd, non-zero exit) the
-result is an ``unavailable`` error, never an empty success.
+the explicit cluster's scheduler key and, unless ``refresh=False``, refreshes
+non-terminal states from that cluster only (batched: one ``sacct`` per 500
+jobs); a state it
+cannot learn is ``UNKNOWN`` with a warning. ``sacct`` asks the cluster's
+accounting database; when that cannot answer (denied, no slurmdbd, non-zero
+exit) the result is an ``unavailable`` error, never an empty success.
 """
 
 from __future__ import annotations
@@ -15,6 +18,10 @@ from srunx.domain.job_ids import normalize_job_id
 from srunx.mcp.app import blocking_tool
 from srunx.mcp.helpers import err, error_from_exception, ok, unavailable
 from srunx.mcp.transport import MCP_POLICY, mcp_transport
+from srunx.observability.history_refresh import (
+    query_states_via_transport,
+    refresh_history_rows,
+)
 from srunx.observability.storage.cli_helpers import list_recent_jobs
 from srunx.slurm.accounting import (
     SacctRow,
@@ -23,6 +30,7 @@ from srunx.slurm.accounting import (
     fetch_sacct_rows_ssh,
     filter_out_steps,
 )
+from srunx.slurm.protocols import JobSnapshot
 from srunx.transport.registry import peek_scheduler_key
 
 
@@ -42,18 +50,37 @@ def job_history(
     cluster: str | None = None,
     limit: int = 50,
     job_ids: list[str] | None = None,
+    refresh: bool = True,
 ) -> dict[str, Any]:
     """List jobs srunx submitted to a cluster (srunx's own history).
 
     Reads srunx's local SQLite; jobs submitted outside srunx (a manual
     ``sbatch`` on the cluster) are not listed, use ``sacct`` for those.
 
+    With ``refresh`` (default) the jobs whose recorded status is not
+    terminal are looked up on ``cluster`` (batched: one ``sacct`` per 500
+    jobs, at most 30 s; while an earlier query to the cluster that timed
+    out is still running none is started) and the result is stored, except for a row that
+    changed meanwhile (the stored row is shown) or a job with an open watch
+    (shown refreshed, stored by the poller). A row whose state could not be learned (cluster
+    unreachable, ``sacct`` unavailable, job not reported) has ``status:
+    "UNKNOWN"`` (not stored) and the reason is in ``warnings``. Every row
+    carries ``state_source``: ``"history"`` (recorded value), ``"sacct"``
+    (refreshed now), ``"unavailable"`` or ``"not_found"``. With
+    ``refresh=False`` the tool is a pure database read.
+
+    Times are the stored ISO 8601 strings: UTC (``Z``) for submission times
+    and for times this refresh wrote; an end time written by the Web poller
+    may be the cluster's local time without an offset.
+
     Args:
         cluster: Cluster name (required; see ``list_clusters``). Results are
-            scoped to that cluster's scheduler key.
+            scoped to that cluster's scheduler key; only this cluster is
+            contacted when refreshing.
         limit: Maximum number of jobs (most recent first).
         job_ids: Restrict to these job ids (strings; array ids such as
             ``"123_4"`` are allowed). Not limited by ``limit``.
+        refresh: Ask the cluster for non-terminal jobs' current state.
     """
     try:
         if limit <= 0:
@@ -63,7 +90,26 @@ def job_history(
         jobs = list_recent_jobs(
             limit=limit, job_ids=wanted, scheduler_key=scheduler_key
         )
-        return ok(jobs=jobs, count=len(jobs), scheduler_key=scheduler_key)
+        warnings: list[str] = []
+        if refresh:
+
+            def query(key: str, ids: list[str]) -> dict[str, JobSnapshot]:
+                if key != scheduler_key:
+                    raise ValueError(f"row from {key!r}, not {scheduler_key!r}")
+                with mcp_transport(cluster) as rt:
+                    return query_states_via_transport(rt, ids)
+
+            result = refresh_history_rows(jobs, query)
+            jobs, warnings = result.rows, result.warnings
+        else:
+            jobs = [{**job, "state_source": "history"} for job in jobs]
+        return ok(
+            jobs=jobs,
+            count=len(jobs),
+            scheduler_key=scheduler_key,
+            refreshed=refresh,
+            warnings=warnings,
+        )
     except Exception as e:
         return error_from_exception(e)
 
