@@ -61,7 +61,7 @@ class TestJobHistory:
                 "srunx.mcp.tools.history.list_recent_jobs", return_value=rows
             ) as lister,
         ):
-            result = job_history(cluster="c", limit=5, job_ids=["123_4"])
+            result = job_history(cluster="c", limit=5, job_ids=["123_4"], refresh=False)
         assert peek.call_args.kwargs["cluster"] == "c"
         assert peek.call_args.kwargs["policy"].allow_implicit is False
         lister.assert_called_once_with(
@@ -70,7 +70,8 @@ class TestJobHistory:
         assert result["success"] is True
         assert result["scheduler_key"] == "ssh:c"
         assert result["count"] == 1
-        assert result["jobs"] == rows
+        assert result["jobs"] == [{**rows[0], "state_source": "history"}]
+        assert result["refreshed"] is False
 
     def test_rejects_malformed_job_id(self):
         with patch("srunx.mcp.tools.history.peek_scheduler_key", return_value="local"):
@@ -81,6 +82,84 @@ class TestJobHistory:
     def test_limit_must_be_positive(self):
         result = job_history(cluster="local", limit=0)
         assert result["error_code"] == "usage_error"
+
+
+class TestJobHistoryRefresh:
+    """``job_history`` refreshes only from the explicit cluster (#257)."""
+
+    @staticmethod
+    def _rows():
+        return [
+            {"job_id": "1", "status": "PENDING", "scheduler_key": "ssh:c"},
+            {"job_id": "2", "status": "COMPLETED", "scheduler_key": "ssh:c"},
+        ]
+
+    def test_refreshes_non_terminal_rows_on_the_given_cluster(self):
+        from srunx.slurm.protocols import JobSnapshot
+
+        rt = _rt("ssh")
+        seen: list[str] = []
+
+        @contextmanager
+        def transport(cluster, **kwargs):
+            seen.append(cluster)
+            yield rt
+
+        with (
+            patch("srunx.mcp.tools.history.peek_scheduler_key", return_value="ssh:c"),
+            patch(
+                "srunx.mcp.tools.history.list_recent_jobs", return_value=self._rows()
+            ),
+            patch("srunx.mcp.tools.history.mcp_transport", transport),
+            patch(
+                "srunx.mcp.tools.history.query_states_via_transport",
+                return_value={"1": JobSnapshot(status="RUNNING")},
+            ) as query,
+            patch("srunx.observability.history_refresh.record_refreshed_states"),
+        ):
+            result = job_history(cluster="c")
+
+        assert result["success"] is True
+        assert seen == ["c"]
+        query.assert_called_once_with(rt, ["1"])
+        jobs = {j["job_id"]: j for j in result["jobs"]}
+        assert (jobs["1"]["status"], jobs["1"]["state_source"]) == ("RUNNING", "sacct")
+        assert jobs["2"]["state_source"] == "history"
+        assert result["warnings"] == []
+
+    def test_unreachable_cluster_is_unknown_not_an_error(self):
+        @contextmanager
+        def transport(cluster, **kwargs):
+            raise RuntimeError("ssh connect failed")
+            yield  # pragma: no cover
+
+        with (
+            patch("srunx.mcp.tools.history.peek_scheduler_key", return_value="ssh:c"),
+            patch(
+                "srunx.mcp.tools.history.list_recent_jobs", return_value=self._rows()
+            ),
+            patch("srunx.mcp.tools.history.mcp_transport", transport),
+        ):
+            result = job_history(cluster="c")
+
+        assert result["success"] is True
+        jobs = {j["job_id"]: j for j in result["jobs"]}
+        assert jobs["1"]["status"] == "UNKNOWN"
+        assert jobs["1"]["state_source"] == "unavailable"
+        assert len(result["warnings"]) == 1
+        assert "ssh connect failed" in result["warnings"][0]
+
+    def test_refresh_false_contacts_nothing(self):
+        with (
+            patch("srunx.mcp.tools.history.peek_scheduler_key", return_value="ssh:c"),
+            patch(
+                "srunx.mcp.tools.history.list_recent_jobs", return_value=self._rows()
+            ),
+            patch("srunx.mcp.tools.history.mcp_transport") as transport,
+        ):
+            result = job_history(cluster="c", refresh=False)
+        transport.assert_not_called()
+        assert [j["status"] for j in result["jobs"]] == ["PENDING", "COMPLETED"]
 
 
 class TestSacct:
