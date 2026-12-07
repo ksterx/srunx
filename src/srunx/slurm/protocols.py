@@ -156,13 +156,14 @@ class JobOperations(Protocol):
         name: str | None = None,
         state: str | None = None,
     ) -> ScancelResult:
-        """Cancel *job_ids* and/or jobs matching ``--name`` / ``--state``.
+        """Cancel *job_ids* and/or the caller's jobs matching ``--name`` / ``--state``.
 
-        One native ``scancel`` call; the result holds one outcome per id
-        (``cancelled`` / ``not_found`` / ``refused`` / ``failed``) and never
-        raises for scancel's own answer. Filters are passed to scancel as is,
-        so it cancels exactly what native ``scancel`` would. Transport failures
-        raise :class:`~srunx.common.exceptions.TransportError` subclasses.
+        One native ``scancel -v`` call; the result holds one outcome per id
+        (``cancelled`` / ``not_found`` / ``refused`` / ``unknown``, see
+        :mod:`srunx.slurm.scancel`) and never raises for scancel's own answer.
+        Filters always carry ``--user=<uid of the account scancel runs as>``.
+        Transport failures raise
+        :class:`~srunx.common.exceptions.TransportError` subclasses.
         """
         ...
 

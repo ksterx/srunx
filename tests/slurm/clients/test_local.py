@@ -425,47 +425,58 @@ class TestArrayJobIds:
         ):
             LocalClient().cancel("5")
 
-    def test_cancel_many_runs_one_scancel_for_every_id(self) -> None:
+    def test_cancel_many_runs_one_verbose_scancel_for_every_id(self) -> None:
         from srunx.slurm.scancel import CancelOutcome
 
         stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: Terminating job 3_[1-3]\n"
             "scancel: error: Kill job error on job id 2: Invalid job id specified\n"
         )
         with patch(
             "srunx.slurm.clients.local.subprocess.run",
-            return_value=_completed("", returncode=1, stderr=stderr),
+            return_value=_completed("", returncode=0, stderr=stderr),
         ) as run:
             result = LocalClient().cancel_many(["1", "2", "3_[1-3]"])
         run.assert_called_once_with(
-            ["scancel", "1", "2", "3_[1-3]"],
+            ["scancel", "-v", "1", "2", "3_[1-3]"],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert result.returncode == 1
         assert result.outcomes == [
             CancelOutcome("1", "cancelled"),
             CancelOutcome("2", "not_found", "Invalid job id specified"),
             CancelOutcome("3_[1-3]", "cancelled"),
         ]
 
-    def test_cancel_many_with_filters_only(self) -> None:
-        with patch(
-            "srunx.slurm.clients.local.subprocess.run", return_value=_completed("")
-        ) as run:
+    def test_cancel_many_filters_are_limited_to_the_caller(self) -> None:
+        with (
+            patch(
+                "srunx.slurm.clients.local.subprocess.run", return_value=_completed("")
+            ) as run,
+            patch("srunx.slurm.clients.local.os.getuid", return_value=1234),
+        ):
             result = LocalClient().cancel_many([], name="train", state="pending")
-        assert run.call_args.args[0] == ["scancel", "--name=train", "--state=PENDING"]
+        assert run.call_args.args[0] == [
+            "scancel",
+            "-v",
+            "--name=train",
+            "--state=PENDING",
+            "--user=1234",
+        ]
         assert result.outcomes == []
         assert result.returncode == 0
 
-    def test_cancel_many_without_scancel_binary_fails_every_id(self) -> None:
+    def test_cancel_many_without_scancel_binary_leaves_ids_unknown(self) -> None:
         with patch(
             "srunx.slurm.clients.local.subprocess.run",
             side_effect=FileNotFoundError("scancel"),
         ):
             result = LocalClient().cancel_many(["1", "2"])
         assert result.returncode == 127
-        assert [o.status for o in result.outcomes] == ["failed", "failed"]
+        assert [o.status for o in result.outcomes] == ["unknown", "unknown"]
 
     def test_cancel_many_rejects_malformed_id_before_running(self) -> None:
         with (

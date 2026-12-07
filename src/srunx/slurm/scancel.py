@@ -1,21 +1,29 @@
-"""One native ``scancel`` call for several job ids, and what it did to each.
+"""One native ``scancel -v`` call for several job ids, and what it did to each.
 
-``scancel 1 2 3`` cancels every id it can and reports the others on stderr
-(``scancel: error: Kill job error on job id 2: Invalid job id specified``),
-exiting 1 if any failed. :func:`classify_scancel` turns that answer back into
-one :class:`CancelOutcome` per requested id:
+Formats are those of SchedMD's ``src/scancel/scancel.c`` (21.08 through master)
+printed through ``src/common/log.c``:
 
-* ``cancelled`` - scancel named no error for the id;
-* ``not_found`` - ``Invalid job id`` (unknown, or purged from the controller);
-* ``refused`` - another error for the id (already finished, not your job, ...);
-* ``failed`` - scancel failed without naming the id (controller unreachable,
-  ``scancel`` missing), so whether the id was cancelled is not known.
+* ``scancel: Terminating job <id>`` - logged by ``-v`` for every job scancel
+  signals, *before* the kill request is sent;
+* ``scancel: error: Kill job error on job id <id>: <reason>`` - the request
+  failed. Without ``-v`` scancel hides ``Invalid job id specified`` and
+  ``Job/step already completing or completed`` and still exits 0, which is
+  why srunx always passes ``-v``.
 
-An error line naming an array task (``5_2``) belongs to the only requested id
-with the same base (``5`` or ``5_[1-3]``). A request for a single id takes
-every ``scancel:`` line, because some Slurm versions omit the id from the
-message. Other stderr lines (a login banner over SSH) only matter when the exit
-code is non-zero.
+:func:`classify_scancel` gives one :class:`CancelOutcome` per requested id:
+
+* ``not_found`` / ``refused`` - an error line names the id (``Invalid job id``
+  / any other reason, e.g. already finished or not your job);
+* ``cancelled`` - a ``Terminating`` line names the id and no error line does;
+* ``unknown`` - scancel confirmed nothing for the id (controller unreachable,
+  ``scancel`` missing, an id it never reported).
+
+A line naming an array task (``5_2``, as ``scancel --ctld`` reports them)
+belongs to the only requested id with the same base (``5`` or ``5_[1-3]``).
+
+Filters (``--name`` / ``--state``) always carry ``--user=<uid>``: native
+scancel only limits filters to the caller with ``--me`` / ``--user`` (``--me``
+needs Slurm 22.05; ``--user`` with a numeric uid is what ``--me`` sends).
 """
 
 from __future__ import annotations
@@ -27,14 +35,19 @@ from typing import Literal
 
 from srunx.domain.job_ids import base_job_id, normalize_job_id
 
-CancelStatus = Literal["cancelled", "not_found", "refused", "failed"]
+CancelStatus = Literal["cancelled", "not_found", "refused", "unknown"]
 
 # Native scancel's ``--state`` accepts only these (scancel(1)).
 SCANCEL_STATES = frozenset({"PENDING", "PD", "RUNNING", "R", "SUSPENDED", "S"})
 
-# ``job id <id>: <reason>``; the id ends at the first ": " so a range with a
-# step (``7_[1-9:2]``) stays whole.
-_ERROR_RE = re.compile(r"\bjob (?:step )?id (?P<id>\S+?):\s+(?P<reason>.*\S)")
+# What scancel's own id parser accepts (opt.c ``_xlate_job_step_ids``): a range
+# is a hostlist expression, so squeue's ``[1-9:2]`` / ``[1-5%2]`` are invalid.
+_SCANCEL_ID_RE = re.compile(r"\d+(_(\d+|\[[0-9,\-]+\]))?")
+_TERMINATING_RE = re.compile(r"^scancel: Terminating (?:\w+ )?job (?P<id>\S+)$")
+_KILL_ERROR_RE = re.compile(
+    r"^scancel: error: Kill job error on job id (?P<id>\S+?): (?P<reason>.*\S)$"
+)
+_UID_RE = re.compile(r"\d+")
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,14 @@ class ScancelResult:
     stderr: str
 
 
+def validate_scancel_job_id(value: str) -> str:
+    """*value* if scancel accepts it as a job id; ``ValueError`` otherwise."""
+    job_id = normalize_job_id(value)
+    if not _SCANCEL_ID_RE.fullmatch(job_id):
+        raise ValueError(f"Invalid job id for scancel: {value!r}")
+    return job_id
+
+
 def normalize_state_filter(value: str) -> str:
     """Upper-cased ``--state`` value; ``ValueError`` unless scancel accepts it."""
     state = value.strip().upper()
@@ -68,61 +89,121 @@ def scancel_argv(
     *,
     name: str | None = None,
     state: str | None = None,
+    user: str | None = None,
 ) -> list[str]:
-    """``scancel`` argv for *job_ids* and filters; ``ValueError`` on bad input."""
-    ids = [normalize_job_id(j) for j in job_ids]
-    if not ids and name is None and state is None:
+    """``scancel -v`` argv for *job_ids* and filters; ``ValueError`` on bad input.
+
+    *user* (a numeric uid) is required with a filter, so a filter never
+    reaches other users' jobs.
+    """
+    ids = [validate_scancel_job_id(j) for j in job_ids]
+    has_filter = name is not None or state is not None
+    if not ids and not has_filter:
         raise ValueError("scancel needs a job id, a name or a state")
-    argv = ["scancel"]
+    if has_filter and (user is None or not _UID_RE.fullmatch(user)):
+        raise ValueError(f"a filter needs the owner's numeric uid, got {user!r}")
+    argv = ["scancel", "-v"]
     if name is not None:
         argv.append(f"--name={name}")
     if state is not None:
         argv.append(f"--state={normalize_state_filter(state)}")
+    if has_filter:
+        argv.append(f"--user={user}")
     return [*argv, *ids]
 
 
-def _owner(error_id: str, job_ids: Sequence[str]) -> str | None:
-    if error_id in job_ids:
-        return error_id
-    same_base = [j for j in job_ids if base_job_id(j) == base_job_id(error_id)]
+def parse_uid(text: str) -> str:
+    """The uid printed by ``id -u``; ``ValueError`` unless it is one number."""
+    uid = text.strip()
+    if not _UID_RE.fullmatch(uid):
+        raise ValueError(f"unexpected output from 'id -u': {text!r}")
+    return uid
+
+
+@dataclass
+class _Parsed:
+    terminating: list[str]
+    errors: dict[str, list[str]]
+    other_errors: list[str]
+
+
+def _parse(stderr: str) -> _Parsed:
+    parsed = _Parsed([], {}, [])
+    for raw in stderr.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if match := _TERMINATING_RE.match(line):
+            parsed.terminating.append(match["id"])
+        elif match := _KILL_ERROR_RE.match(line):
+            parsed.errors.setdefault(match["id"], []).append(match["reason"])
+        elif not line.startswith("scancel: ") or line.startswith("scancel: error: "):
+            # Other ``scancel:`` lines are ``-v`` chatter (plugin loading etc.).
+            parsed.other_errors.append(line.removeprefix("scancel: "))
+    return parsed
+
+
+def _owner(reported_id: str, job_ids: Sequence[str]) -> str | None:
+    if reported_id in job_ids:
+        return reported_id
+    same_base = [j for j in job_ids if base_job_id(j) == base_job_id(reported_id)]
     return same_base[0] if len(same_base) == 1 else None
 
 
 def classify_scancel(
     job_ids: Sequence[str], returncode: int, stderr: str
 ) -> list[CancelOutcome]:
-    """One outcome per id in *job_ids* from a ``scancel`` exit code and stderr."""
+    """One outcome per id in *job_ids* from a ``scancel -v`` exit code and stderr."""
+    parsed = _parse(stderr)
+    confirmed: set[str] = set()
+    for reported in parsed.terminating:
+        if (owner := _owner(reported, job_ids)) is not None:
+            confirmed.add(owner)
     reasons: dict[str, list[str]] = {}
-    unattributed: list[str] = []
-    for raw in stderr.splitlines():
-        line = raw.strip()
-        if not line:
+    for reported, own in parsed.errors.items():
+        owner = _owner(reported, job_ids)
+        if owner is None:
+            parsed.other_errors.extend(f"{reported}: {r}" for r in own)
             continue
-        match = _ERROR_RE.search(line)
-        owner = _owner(match["id"], job_ids) if match else None
-        if match and owner is not None:
-            reason = match["reason"]
-            if owner != match["id"]:
-                reason = f"{match['id']}: {reason}"
-            reasons.setdefault(owner, []).append(reason)
-        elif len(job_ids) == 1 and line.startswith("scancel:"):
-            reasons.setdefault(job_ids[0], []).append(
-                line.removeprefix("scancel: ").removeprefix("error: ")
-            )
-        else:
-            unattributed.append(line)
+        prefix = "" if owner == reported else f"{reported}: "
+        reasons.setdefault(owner, []).extend(prefix + r for r in own)
 
-    unexplained = returncode != 0 and (bool(unattributed) or not reasons)
-    failure = "; ".join(unattributed) or f"scancel exited {returncode}"
+    if parsed.other_errors:
+        unconfirmed = "; ".join(parsed.other_errors)
+    elif returncode != 0:
+        unconfirmed = f"scancel exited {returncode}"
+    else:
+        unconfirmed = "scancel did not confirm the job"
+
     outcomes: list[CancelOutcome] = []
     for job_id in job_ids:
-        own = reasons.get(job_id)
-        if own:
-            not_found = all("invalid job id" in r.lower() for r in own)
+        if errors := reasons.get(job_id):
+            not_found = all("invalid job id" in r.lower() for r in errors)
             status: CancelStatus = "not_found" if not_found else "refused"
-            outcomes.append(CancelOutcome(job_id, status, "; ".join(own)))
-        elif unexplained:
-            outcomes.append(CancelOutcome(job_id, "failed", failure))
-        else:
+            outcomes.append(CancelOutcome(job_id, status, "; ".join(errors)))
+        elif job_id in confirmed:
             outcomes.append(CancelOutcome(job_id, "cancelled"))
+        else:
+            outcomes.append(CancelOutcome(job_id, "unknown", unconfirmed))
     return outcomes
+
+
+def terminated_job_ids(stderr: str) -> list[str]:
+    """Jobs a filter-only ``scancel -v`` signalled with no error reported for them."""
+    parsed = _parse(stderr)
+    seen = dict.fromkeys(parsed.terminating)
+    return [j for j in seen if j not in parsed.errors]
+
+
+def kill_errors(stderr: str) -> list[tuple[str, str]]:
+    """``(job id, reason)`` for every ``Kill job error`` line."""
+    return [
+        (job_id, reason)
+        for job_id, reasons in _parse(stderr).errors.items()
+        for reason in reasons
+    ]
+
+
+def other_errors(stderr: str) -> list[str]:
+    """Error lines that name no job (``-v`` chatter is left out)."""
+    return _parse(stderr).other_errors

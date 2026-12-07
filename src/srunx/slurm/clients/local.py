@@ -515,13 +515,16 @@ class LocalClient:
         name: str | None = None,
         state: str | None = None,
     ) -> ScancelResult:
-        """Cancel *job_ids* (and/or jobs matching the filters) with one ``scancel``.
+        """Cancel *job_ids* (and/or this user's jobs matching the filters).
 
+        One ``scancel -v``; filters carry ``--user=<this process's uid>``.
         Never raises for scancel's answer: each id's outcome is in the result.
         Raises ``ValueError`` for a malformed id or state before running anything.
         """
-        argv = scancel_argv(job_ids, name=name, state=state)
-        ids = [normalize_job_id(j) for j in job_ids]
+        has_filter = name is not None or state is not None
+        user = str(os.getuid()) if has_filter else None
+        argv = scancel_argv(job_ids, name=name, state=state, user=user)
+        ids = list(job_ids)
         logger.info(f"Running {' '.join(argv)}")
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, check=False)

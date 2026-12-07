@@ -1,26 +1,27 @@
-"""``srunx scancel`` — cancel jobs by id, or by ``--name`` / ``--state``.
+"""``srunx scancel`` — cancel jobs by id, or your own jobs by ``--name`` / ``--state``.
 
-Several ids go to one native ``scancel`` per cluster. Without ``--cluster``
-each id's cluster comes from srunx history and the ids are cancelled per
-cluster; an id with no single cluster in history stops the whole command
-(exit 2) before anything is cancelled. Each id is reported as cancelled, not
-found, not cancelled (scancel refused it) or failed, and the exit code is 1
-when any id was not cancelled.
+Several ids go to one native ``scancel -v`` per cluster. Without ``--cluster``
+each id's cluster comes from srunx history (an array task or range matches its
+recorded parent) and the ids are cancelled per cluster; an id with no single
+cluster in history stops the whole command (exit 2) before anything is
+cancelled. Each id is reported as cancelled (scancel confirmed it), not found,
+not cancelled (scancel refused it) or "may not be cancelled" (scancel confirmed
+nothing), and the exit code is 1 when any id was not confirmed cancelled.
 
-``--name`` / ``--state`` are passed to native ``scancel`` on the selected
-cluster, so they cancel exactly what ``scancel --name/--state`` would there.
-They cannot be combined with ids: scancel then skips non-matching ids without
-saying so, and srunx could not report each id truthfully.
+``--name`` / ``--state`` need an explicit ``--cluster`` and only reach the
+caller's own jobs there (``--user=<uid>`` is always added; native scancel
+would otherwise ask to cancel every matching job of every user). They cannot
+be combined with ids: scancel then skips non-matching ids without saying so.
+
+Errors in the arguments exit 2 with one ``Error: ...`` line.
 """
 
-from typing import Annotated
+from typing import Annotated, NoReturn
 
-import click
 import typer
 from rich.console import Console
 
 import srunx.slurm.local as _slurm_local  # noqa: E402,I001 — kept so ``patch("srunx.slurm.local.Slurm")`` intercepts all call sites
-from srunx.cli._helpers.job_id_args import parse_job_ids
 from srunx.cli._helpers.transport import (
     jobs_by_cluster,
     peek_scheduler_key,
@@ -30,24 +31,28 @@ from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.slurm.scancel import (
     CancelOutcome,
     ScancelResult,
+    kill_errors,
     normalize_state_filter,
+    other_errors,
+    terminated_job_ids,
+    validate_scancel_job_id,
 )
 from srunx.transport.registry import ResolvedTransport, TransportSource
 
 
-def _parse_name(value: str | None) -> str | None:
-    if value is not None and not value.strip():
-        raise typer.BadParameter("must not be empty")
-    return value
+def _usage_error(message: str) -> NoReturn:
+    typer.secho(f"Error: {message}", err=True, fg=typer.colors.RED)
+    raise typer.Exit(code=2)
 
 
-def _parse_state(value: str | None) -> str | None:
-    if value is None:
-        return None
-    try:
-        return normalize_state_filter(value)
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from None
+def _parse_ids(values: list[str]) -> list[str]:
+    ids: list[str] = []
+    for value in values:
+        try:
+            ids.append(validate_scancel_job_id(value))
+        except ValueError:
+            _usage_error(f"invalid job id {value!r} (expected 123, 123_4 or 123_[1-3])")
+    return list(dict.fromkeys(ids))
 
 
 def _cancel_many(
@@ -69,7 +74,7 @@ def _cancel_group(
     except (typer.Exit, typer.BadParameter):
         raise
     except Exception as exc:  # noqa: BLE001 — one cluster failing must not hide the others' results
-        return [CancelOutcome(j, "failed", str(exc)) for j in job_ids]
+        return [CancelOutcome(j, "unknown", str(exc)) for j in job_ids]
 
 
 def _report(outcome: CancelOutcome, console: Console) -> None:
@@ -82,12 +87,12 @@ def _report(outcome: CancelOutcome, console: Console) -> None:
     elif outcome.status == "refused":
         message = f"Job {job_id} not cancelled: {outcome.detail}"
     else:
-        message = f"Error cancelling job {job_id}: {outcome.detail}"
+        message = f"Job {job_id} may not be cancelled: {outcome.detail}"
     typer.secho(message, err=True, fg=typer.colors.RED)
 
 
 def _cancel_by_filter(
-    cluster: str | None, name: str | None, state: str | None, quiet: bool
+    cluster: str, name: str | None, state: str | None, quiet: bool
 ) -> None:
     try:
         with resolve_transport(cluster=cluster, quiet=quiet) as rt:
@@ -97,19 +102,33 @@ def _cancel_by_filter(
     except Exception as exc:  # noqa: BLE001 — reported as one line, exit 1
         typer.secho(f"Error running scancel: {exc}", err=True, fg=typer.colors.RED)
         raise typer.Exit(code=1) from None
-    if result.stderr.strip():
-        typer.echo(result.stderr.rstrip(), err=True)
-    if result.returncode != 0:
-        typer.secho(
-            f"scancel exited {result.returncode}", err=True, fg=typer.colors.RED
-        )
-        raise typer.Exit(code=1)
+
     filters = " ".join(
         f"--{flag}={value}"
         for flag, value in (("name", name), ("state", state))
         if value is not None
     )
-    Console().print(f"✅ scancel {filters} done")
+    cancelled = terminated_job_ids(result.stderr)
+    if cancelled:
+        Console().print(
+            f"✅ Cancelled {len(cancelled)} of your jobs: {', '.join(cancelled)}"
+        )
+    errors = kill_errors(result.stderr)
+    for job_id, reason in errors:
+        typer.secho(
+            f"Job {job_id} not cancelled: {reason}", err=True, fg=typer.colors.RED
+        )
+    if result.returncode != 0:
+        for line in other_errors(result.stderr):
+            typer.secho(line, err=True, fg=typer.colors.RED)
+        typer.secho(
+            f"scancel exited {result.returncode}", err=True, fg=typer.colors.RED
+        )
+        raise typer.Exit(code=1)
+    if errors:
+        raise typer.Exit(code=1)
+    if not cancelled:
+        Console().print(f"No job of yours matched {filters}")
 
 
 def scancel(
@@ -120,7 +139,6 @@ def scancel(
                 "Job IDs to cancel: 123 (a whole array), array task 123_4, "
                 "range 123_[1-3]. Several are sent to one scancel per cluster."
             ),
-            callback=parse_job_ids,
             show_default=False,
         ),
     ] = None,
@@ -129,8 +147,7 @@ def scancel(
         typer.Option(
             "--name",
             "-n",
-            help="Cancel jobs with this name (native scancel --name).",
-            callback=_parse_name,
+            help="Cancel your jobs with this name (needs --cluster).",
         ),
     ] = None,
     state: Annotated[
@@ -139,35 +156,50 @@ def scancel(
             "--state",
             "-t",
             help=(
-                "Cancel jobs in this state: PENDING, RUNNING or SUSPENDED "
-                "(native scancel --state)."
+                "Cancel your jobs in this state: PENDING, RUNNING or "
+                "SUSPENDED (needs --cluster)."
             ),
-            callback=_parse_state,
         ),
     ] = None,
     cluster: ClusterOpt = None,
     quiet: QuietOpt = False,
 ) -> None:
-    """Cancel jobs by ID, or by --name / --state like native scancel."""
-    ids = list(dict.fromkeys(job_ids or []))
+    """Cancel jobs by ID, or your own jobs by --name / --state."""
+    ids = _parse_ids(job_ids or [])
+    if name is not None and not name.strip():
+        _usage_error("--name must not be empty")
+    if state is not None:
+        try:
+            state = normalize_state_filter(state)
+        except ValueError as exc:
+            _usage_error(f"--state: {exc}")
     has_filter = name is not None or state is not None
     if not ids and not has_filter:
-        raise click.UsageError(
+        _usage_error(
             "Missing argument 'JOB_IDS...': give one or more job IDs, "
-            "or --name / --state."
+            "or --name / --state with --cluster."
         )
     if ids and has_filter:
-        raise click.UsageError(
+        _usage_error(
             "--name / --state cannot be combined with job IDs "
             "(srunx could not tell which IDs matched); use one or the other."
         )
-    if not ids:
-        _cancel_by_filter(cluster, name, state, quiet)
-        return
 
-    groups = jobs_by_cluster(ids, cluster)
-    for target, _source, _ids in groups:
-        peek_scheduler_key(cluster=target)  # unknown cluster: exit 2, nothing cancelled
+    try:
+        if not ids:
+            if not cluster:
+                _usage_error(
+                    "--name / --state need an explicit --cluster "
+                    "($SRUNX_CLUSTER and default clusters are not used)."
+                )
+            peek_scheduler_key(cluster=cluster)
+            _cancel_by_filter(cluster, name, state, quiet)
+            return
+        groups = jobs_by_cluster(ids, cluster)
+        for target, _source, _ids in groups:
+            peek_scheduler_key(cluster=target)  # unknown cluster: cancel nothing
+    except typer.BadParameter as exc:
+        _usage_error(" ".join(exc.format_message().split()))
 
     console = Console()
     failed = False

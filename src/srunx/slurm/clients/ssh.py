@@ -76,7 +76,13 @@ from srunx.slurm.clients._ssh_types import (
     SSHMonitorTimeoutError,
     _resolve_monitor_timeout_default,
 )
-from srunx.slurm.scancel import ScancelResult, classify_scancel, scancel_argv
+from srunx.slurm.scancel import (
+    ScancelResult,
+    classify_scancel,
+    parse_uid,
+    scancel_argv,
+    validate_scancel_job_id,
+)
 from srunx.ssh.core.client import SSHSlurmClient
 from srunx.ssh.core.config import (
     ConfigManager,
@@ -887,23 +893,37 @@ class SlurmSSHClient:
         name: str | None = None,
         state: str | None = None,
     ) -> ScancelResult:
-        """Cancel *job_ids* (and/or jobs matching the filters) with one remote ``scancel``.
+        """Cancel *job_ids* (and/or the remote user's jobs matching the filters).
 
-        scancel's answer never raises: each id's outcome is in the result.
-        SSH-layer failures raise :class:`TransportError` subclasses, like
-        :meth:`cancel`.
+        One remote ``scancel -v``; filters carry ``--user=<uid>`` where the uid
+        is read with ``id -u`` first (a failure there cancels nothing and
+        raises :class:`RemoteCommandError`). scancel's answer never raises:
+        each id's outcome is in the result. SSH-layer failures raise
+        :class:`TransportError` subclasses, like :meth:`cancel`.
         """
         import paramiko
 
         from srunx.common.exceptions import (
+            RemoteCommandError,
             TransportAuthError,
             TransportConnectionError,
             TransportTimeoutError,
         )
 
-        argv = scancel_argv(job_ids, name=name, state=state)
-        ids = [normalize_job_id(j) for j in job_ids]
+        ids = [validate_scancel_job_id(j) for j in job_ids]
         try:
+            user = None
+            if name is not None or state is not None:
+                uid_out, uid_err, uid_code = self.run_slurm_command("id -u")
+                try:
+                    if uid_code != 0:
+                        raise ValueError(uid_err.strip() or f"exit {uid_code}")
+                    user = parse_uid(uid_out)
+                except ValueError as exc:
+                    raise RemoteCommandError(
+                        f"Could not read the remote uid: {exc}"
+                    ) from exc
+            argv = scancel_argv(ids, name=name, state=state, user=user)
             _stdout, stderr, code = self.run_slurm_command(shlex.join(argv))
         except paramiko.AuthenticationException as exc:
             raise TransportAuthError(f"SSH authentication failed: {exc}") from exc

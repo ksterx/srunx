@@ -189,12 +189,15 @@ def test_cancel_service_tries_an_unreachable_cluster_once(monkeypatch):
 
 class TestCancelMany:
     @staticmethod
-    def _adapter(answer):
+    def _adapter(*answers):
+        """An adapter whose ``run_slurm_command`` gives *answers* in turn."""
         commands: list[str] = []
+        queue = list(answers)
         adapter = object.__new__(SlurmSSHClient)
 
         def run(cmd: str):
             commands.append(cmd)
+            answer = queue.pop(0)
             if isinstance(answer, BaseException):
                 raise answer
             return answer
@@ -202,26 +205,41 @@ class TestCancelMany:
         adapter.run_slurm_command = run  # type: ignore[method-assign]
         return adapter, commands
 
-    def test_one_quoted_scancel_for_every_id(self):
+    def test_one_quoted_verbose_scancel_for_every_id(self):
         from srunx.slurm.scancel import CancelOutcome
 
         stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: Terminating job 3_[1-3]\n"
             "scancel: error: Kill job error on job id 2: "
             "Job/step already completing or completed\n"
         )
-        adapter, commands = self._adapter(("", stderr, 1))
+        adapter, commands = self._adapter(("", stderr, 0))
         result = adapter.cancel_many(["1", "2", "3_[1-3]"])
-        assert commands == ["scancel 1 2 '3_[1-3]'"]
+        assert commands == ["scancel -v 1 2 '3_[1-3]'"]
         assert result.outcomes == [
             CancelOutcome("1", "cancelled"),
             CancelOutcome("2", "refused", "Job/step already completing or completed"),
             CancelOutcome("3_[1-3]", "cancelled"),
         ]
 
-    def test_filters_are_quoted(self):
-        adapter, commands = self._adapter(("", "", 0))
+    def test_filters_are_limited_to_the_remote_uid(self):
+        adapter, commands = self._adapter(("1001\n", "", 0), ("", "", 0))
         adapter.cancel_many([], name="my job", state="R")
-        assert commands == ["scancel '--name=my job' --state=R"]
+        assert commands == [
+            "id -u",
+            "scancel -v '--name=my job' --state=R --user=1001",
+        ]
+
+    @pytest.mark.parametrize("answer", [("", "id: boom\n", 1), ("me\n", "", 0)])
+    def test_unreadable_uid_cancels_nothing(self, answer):
+        from srunx.common.exceptions import RemoteCommandError
+
+        adapter, commands = self._adapter(answer)
+        with pytest.raises(RemoteCommandError):
+            adapter.cancel_many([], name="train")
+        assert commands == ["id -u"]
 
     def test_ssh_failure_is_a_transport_error(self):
         import paramiko

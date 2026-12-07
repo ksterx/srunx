@@ -1,4 +1,8 @@
-"""Tests for ``srunx scancel``."""
+"""Tests for ``srunx scancel``.
+
+Fake ``cancel_many`` answers use real ``scancel -v`` stderr lines (see
+``tests/slurm/test_scancel.py``).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +17,17 @@ from srunx.common.exceptions import TransportConnectionError
 from srunx.slurm.scancel import ScancelResult, classify_scancel
 from srunx.transport.registry import TransportHandle
 
+INVALID = "Invalid job id specified"
+DONE = "Job/step already completing or completed"
+
+
+def _term(job_id: str) -> str:
+    return f"scancel: Terminating job {job_id}\n"
+
+
+def _err(job_id: str, reason: str) -> str:
+    return f"scancel: error: Kill job error on job id {job_id}: {reason}\n"
+
 
 def _handle(job_ops: MagicMock, name: str = "dgx") -> TransportHandle:
     return TransportHandle(
@@ -26,17 +41,19 @@ def _handle(job_ops: MagicMock, name: str = "dgx") -> TransportHandle:
     )
 
 
-def _answering(returncode: int = 0, stderr: str = "") -> MagicMock:
-    """A ``job_ops`` whose ``cancel_many`` answers like scancel would."""
+def _answering(returncode: int = 0, stderr: str | None = None) -> MagicMock:
+    """A ``job_ops`` whose ``cancel_many`` answers like ``scancel -v`` would.
+
+    ``stderr=None`` confirms every requested id with a ``Terminating`` line.
+    """
     job_ops = MagicMock()
 
     def cancel_many(
         job_ids: Sequence[str], *, name: str | None = None, state: str | None = None
     ) -> ScancelResult:
         ids = list(job_ids)
-        return ScancelResult(
-            classify_scancel(ids, returncode, stderr), returncode, stderr
-        )
+        text = "".join(_term(j) for j in ids) if stderr is None else stderr
+        return ScancelResult(classify_scancel(ids, returncode, text), returncode, text)
 
     job_ops.cancel_many.side_effect = cancel_many
     return job_ops
@@ -69,6 +86,13 @@ def _invoke(*args: str):
     return CliRunner().invoke(app, ["scancel", *args])
 
 
+def _assert_one_line_usage_error(result) -> None:
+    assert result.exit_code == 2, result.output
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, result.stderr
+    assert lines[0].startswith("Error: ")
+
+
 class TestStringJobIds:
     def test_scancel_passes_array_task_id(self) -> None:
         job_ops = _answering()
@@ -78,8 +102,10 @@ class TestStringJobIds:
         job_ops.cancel_many.assert_called_once_with(["123_4"])
 
     def test_malformed_id_exits_2(self) -> None:
-        result = _invoke("12a")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(_invoke("12a"))
+
+    def test_squeue_only_range_form_exits_2(self) -> None:
+        _assert_one_line_usage_error(_invoke("--cluster", "dgx", "123_[1-9:2]"))
 
 
 class TestMultipleIds:
@@ -101,29 +127,38 @@ class TestMultipleIds:
         assert result.exit_code == 0, result.output
         job_ops.cancel_many.assert_called_once_with(["5", "6"])
 
-    def test_reports_each_failure_and_exits_1(self) -> None:
+    def test_unknown_and_finished_ids_fail_even_when_scancel_exits_0(self) -> None:
         stderr = (
-            "scancel: error: Kill job error on job id 2: Invalid job id specified\n"
-            "scancel: error: Kill job error on job id 3: "
-            "Job/step already completing or completed\n"
+            _term("1")
+            + _term("2")
+            + _term("3_4")
+            + _err("2", INVALID)
+            + _err("3_4", DONE)
         )
-        with _ssh(("dgx", _answering(1, stderr))):
-            result = _invoke("--cluster", "dgx", "1", "2", "3")
+        with _ssh(("dgx", _answering(0, stderr))):
+            result = _invoke("--cluster", "dgx", "1", "2", "3_4")
         assert result.exit_code == 1
         assert "Job 1 cancelled" in result.stdout
         assert "Job 2 not found" in result.stderr
-        assert "Job 3 not cancelled: Job/step already completing" in result.stderr
+        assert f"Job 3_4 not cancelled: {DONE}" in result.stderr
+
+    def test_unconfirmed_id_fails(self) -> None:
+        with _ssh(("dgx", _answering(0, _term("1")))):
+            result = _invoke("--cluster", "dgx", "1", "2")
+        assert result.exit_code == 1
+        assert "Job 1 cancelled" in result.stdout
+        assert "Job 2 may not be cancelled: scancel did not confirm" in result.stderr
 
     def test_malformed_id_cancels_nothing(self) -> None:
         job_ops = _answering()
         with _ssh(("dgx", job_ops)):
             result = _invoke("--cluster", "dgx", "1", "2;rm")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(result)
         job_ops.cancel_many.assert_not_called()
 
     def test_no_ids_and_no_filters_is_a_usage_error(self) -> None:
         result = _invoke("--cluster", "dgx")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(result)
         assert "Missing argument" in result.stderr
 
     def test_transport_error_fails_the_ids_with_exit_1(self) -> None:
@@ -132,8 +167,8 @@ class TestMultipleIds:
         with _ssh(("dgx", job_ops)):
             result = _invoke("--cluster", "dgx", "1", "2")
         assert result.exit_code == 1
-        assert "Error cancelling job 1: unreachable" in result.stderr
-        assert "Error cancelling job 2: unreachable" in result.stderr
+        assert "Job 1 may not be cancelled: unreachable" in result.stderr
+        assert "Job 2 may not be cancelled: unreachable" in result.stderr
 
     def test_local_cluster_goes_through_slurm(self) -> None:
         with patch("srunx.slurm.local.Slurm") as slurm_cls:
@@ -156,6 +191,15 @@ class TestClusterFromHistory:
         foo.cancel_many.assert_called_once_with(["11"])
         assert result.stderr.count("via job history") == 2
 
+    def test_array_forms_resolve_through_the_recorded_parent(self) -> None:
+        _record("800", "ssh:dgx")
+        dgx = _answering()
+        with _ssh(("dgx", dgx)):
+            result = _invoke("800_4", "800_[1-3]", "800")
+        assert result.exit_code == 0, result.output
+        dgx.cancel_many.assert_called_once_with(["800_4", "800_[1-3]", "800"])
+        assert "via job history" in result.stderr
+
     def test_one_unreachable_cluster_does_not_stop_the_others(self) -> None:
         _record("10", "ssh:dgx")
         _record("11", "ssh:foo")
@@ -165,7 +209,7 @@ class TestClusterFromHistory:
         with _ssh(("dgx", dgx), ("foo", foo)):
             result = _invoke("10", "11")
         assert result.exit_code == 1
-        assert "Error cancelling job 10: down" in result.stderr
+        assert "Job 10 may not be cancelled: down" in result.stderr
         assert "Job 11 cancelled" in result.stdout
 
     def test_unresolved_ids_cancel_nothing_and_are_all_named(self) -> None:
@@ -175,29 +219,47 @@ class TestClusterFromHistory:
         dgx = _answering()
         with _ssh(("dgx", dgx)):
             result = _invoke("10", "11", "13")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(result)
         dgx.cancel_many.assert_not_called()
-        flat = " ".join(result.stderr.split())
-        assert "11 is not in srunx history" in flat
-        assert "13 exists on several clusters" in flat
+        assert "11 is not in srunx history" in result.stderr
+        assert "13 exists on several clusters" in result.stderr
 
 
 class TestFilters:
-    def test_name_and_state_go_to_native_scancel(self) -> None:
+    def test_name_and_state_go_to_scancel_on_the_named_cluster(self) -> None:
         with patch("srunx.slurm.local.Slurm") as slurm_cls:
-            slurm_cls.return_value = _answering()
-            result = _invoke("--name", "train", "-t", "pending")
+            slurm_cls.return_value = _answering(0, _term("41") + _term("42"))
+            result = _invoke("--cluster", "local", "--name", "train", "-t", "pending")
         assert result.exit_code == 0, result.output
         slurm_cls.return_value.cancel_many.assert_called_once_with(
             [], name="train", state="PENDING"
         )
+        assert "Cancelled 2 of your jobs: 41, 42" in result.stdout
 
-    def test_short_name_flag_on_explicit_cluster(self) -> None:
-        job_ops = _answering()
+    def test_short_name_flag_on_ssh_cluster(self) -> None:
+        job_ops = _answering(0, _term("7"))
         with _ssh(("dgx", job_ops)):
             result = _invoke("-n", "train", "--cluster", "dgx")
         assert result.exit_code == 0, result.output
         job_ops.cancel_many.assert_called_once_with([], name="train", state=None)
+
+    def test_nothing_matched(self) -> None:
+        stderr = (
+            "scancel: error: No active jobs match ALL job filters, including: "
+            "job_name=train user_name=1000\n"
+        )
+        with _ssh(("dgx", _answering(0, stderr))):
+            result = _invoke("-n", "train", "--cluster", "dgx")
+        assert result.exit_code == 0, result.output
+        assert "No job of yours matched --name=train" in result.stdout
+
+    def test_kill_errors_exit_1(self) -> None:
+        stderr = _term("7") + _term("8") + _err("8", DONE)
+        with _ssh(("dgx", _answering(0, stderr))):
+            result = _invoke("--state", "RUNNING", "--cluster", "dgx")
+        assert result.exit_code == 1
+        assert "Cancelled 1 of your jobs: 7" in result.stdout
+        assert f"Job 8 not cancelled: {DONE}" in result.stderr
 
     def test_scancel_failure_exits_1_with_its_message(self) -> None:
         stderr = "scancel: error: Unable to contact slurm controller\n"
@@ -206,18 +268,26 @@ class TestFilters:
         assert result.exit_code == 1
         assert "Unable to contact slurm controller" in result.stderr
 
+    @pytest.mark.parametrize("env_cluster", [None, "dgx"])
+    def test_filters_need_an_explicit_cluster(self, monkeypatch, env_cluster) -> None:
+        if env_cluster:
+            monkeypatch.setenv("SRUNX_CLUSTER", env_cluster)
+        with patch("srunx.slurm.local.Slurm") as slurm_cls:
+            result = _invoke("--name", "train")
+        _assert_one_line_usage_error(result)
+        assert "--cluster" in result.stderr
+        slurm_cls.return_value.cancel_many.assert_not_called()
+
     def test_filters_with_ids_are_refused(self) -> None:
         job_ops = _answering()
         with _ssh(("dgx", job_ops)):
             result = _invoke("--cluster", "dgx", "--name", "train", "1")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(result)
         job_ops.cancel_many.assert_not_called()
 
     @pytest.mark.parametrize("state", ["COMPLETED", "bogus"])
     def test_bad_state_exits_2(self, state: str) -> None:
-        result = _invoke("--state", state, "--cluster", "dgx")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(_invoke("--state", state, "--cluster", "dgx"))
 
     def test_empty_name_exits_2(self) -> None:
-        result = _invoke("--name", "", "--cluster", "dgx")
-        assert result.exit_code == 2
+        _assert_one_line_usage_error(_invoke("--name", "", "--cluster", "dgx"))
