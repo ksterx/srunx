@@ -43,7 +43,8 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterator, Sequence
+import unicodedata
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 from srunx.common import paths
@@ -54,10 +55,15 @@ from srunx.sync.errors import SyncAbortedError
 __all__ = [
     "GITIGNORE_FILTER_MARKER",
     "GitIgnoreError",
+    "check_ignored",
     "claim_notice",
     "exclude_file",
     "ignored_paths",
+    "is_ignored",
     "notice_shown",
+    "protect_rules",
+    "root_ignored_notice",
+    "root_is_ignored",
     "rsync_excludes",
     "summarize",
 ]
@@ -97,10 +103,13 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+def _run_git(
+    root: Path, *args: str, stdin: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(  # noqa: S603
             ["git", "-C", str(root), *args],  # noqa: S607
+            input=stdin,
             capture_output=True,
             env=_git_env(),
             timeout=_GIT_TIMEOUT_SECONDS,
@@ -108,7 +117,7 @@ def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
         )
     except subprocess.TimeoutExpired as exc:
         raise GitIgnoreError(
-            f"git did not finish listing ignored files under {root} within "
+            f"git did not finish checking ignored files under {root} within "
             f"{_GIT_TIMEOUT_SECONDS}s, so nothing was sent. Set gitignore = false "
             "for this mount to sync without the filter."
         ) from exc
@@ -123,6 +132,27 @@ def _git_error(root: Path, proc: subprocess.CompletedProcess[bytes]) -> str:
     )
 
 
+def _in_work_tree(root: Path) -> bool:
+    """Whether *root* is a directory inside a git work tree.
+
+    False when it is not, or ``git`` is not installed — the "no filter"
+    answer. Any other git failure raises, so a broken repository never reads
+    as "nothing is ignored".
+    """
+    if not root.is_dir():
+        return False
+    try:
+        probe = _run_git(root, "rev-parse", "--is-inside-work-tree")
+    except FileNotFoundError:
+        return False
+    if probe.returncode != 0:
+        if b"not a git repository" in probe.stderr:
+            return False
+        raise GitIgnoreError(_git_error(root, probe))
+    # "false" inside a .git directory or a bare repository.
+    return probe.stdout.strip() == b"true"
+
+
 def ignored_paths(root: str | Path) -> list[str] | None:
     """Untracked paths git ignores under *root*, relative to it.
 
@@ -130,22 +160,16 @@ def ignored_paths(root: str | Path) -> list[str] | None:
     git work tree, is not a directory, or ``git`` is not installed — the "no
     filter" answer. An empty list means a work tree with nothing ignored.
 
+    Names come back as git reports them. On macOS git precomposes Unicode
+    (``core.precomposeunicode``), so a file stored decomposed (NFD) is reported
+    composed (NFC); :func:`rsync_excludes` emits both forms for that reason.
+
     Raises:
         GitIgnoreError: If git fails inside a work tree.
     """
     root = Path(root)
-    if not root.is_dir():
+    if not _in_work_tree(root):
         return None
-    try:
-        probe = _run_git(root, "rev-parse", "--is-inside-work-tree")
-    except FileNotFoundError:
-        return None
-    if probe.returncode != 0:
-        if b"not a git repository" in probe.stderr:
-            return None
-        raise GitIgnoreError(_git_error(root, probe))
-    if probe.stdout.strip() != b"true":
-        return None  # inside a .git directory or a bare repository
 
     listing = _run_git(
         root,
@@ -173,6 +197,95 @@ def ignored_paths(root: str | Path) -> list[str] | None:
     return out
 
 
+def check_ignored(root: str | Path, paths_: Iterable[str]) -> set[str]:
+    """The members of *paths_* (relative to *root*) that git ignores.
+
+    Unlike :func:`ignored_paths` the paths need not exist locally, which is
+    what protecting remote-only paths from a mirror needs. A directory must be
+    passed with its trailing ``/`` for a directory-only rule (``outputs/``) to
+    match it. Tracked paths are never ignored, as in git.
+
+    Each path is also asked in its NFC and NFD forms, and counts as ignored when
+    any form is: the rule and the name may be normalised differently, and
+    macOS git precomposes what it reads. Over-matching two names that differ
+    only in normalisation errs towards keeping a file.
+
+    Returns an empty set outside a git work tree.
+
+    Raises:
+        GitIgnoreError: If git fails inside a work tree, or a path holds a NUL.
+    """
+    root = Path(root)
+    wanted = list(dict.fromkeys(paths_))
+    if not wanted or not _in_work_tree(root):
+        return set()
+    queries = list(dict.fromkeys(form for p in wanted for form in _forms(p)))
+    if any("\0" in q for q in queries):
+        raise GitIgnoreError("A path to check contains a NUL byte; nothing was sent.")
+    proc = _run_git(
+        root,
+        "check-ignore",
+        "-z",
+        "--stdin",
+        stdin=b"".join(os.fsencode(q) + b"\0" for q in queries),
+    )
+    # Exit 1 means "none of them is ignored"; anything else but 0 is an error.
+    if proc.returncode not in (0, 1):
+        raise GitIgnoreError(_git_error(root, proc))
+    hits = {
+        unicodedata.normalize("NFC", os.fsdecode(raw))
+        for raw in proc.stdout.split(b"\0")
+        if raw
+    }
+    return {p for p in wanted if unicodedata.normalize("NFC", p) in hits}
+
+
+def is_ignored(root: str | Path, path: str | Path) -> bool:
+    """Whether the file *path* (under *root*) is git-ignored and untracked."""
+    root = Path(root)
+    rel = Path(path).resolve().relative_to(root.resolve()).as_posix()
+    return bool(check_ignored(root, [rel]))
+
+
+def root_is_ignored(root: str | Path) -> bool:
+    """Whether the mount root itself is git-ignored (see the module docstring)."""
+    return bool(check_ignored(root, ["./"]))
+
+
+def _forms(path: str) -> list[str]:
+    """*path* with its NFC and NFD spellings, deduplicated, original first."""
+    return list(
+        dict.fromkeys(
+            [
+                path,
+                unicodedata.normalize("NFC", path),
+                unicodedata.normalize("NFD", path),
+            ]
+        )
+    )
+
+
+def _check_line(path: str) -> None:
+    if "\n" in path or "\r" in path:
+        raise GitIgnoreError(
+            f"The git-ignored path {path!r} contains a line break, which "
+            "cannot be expressed as an rsync filter rule, so nothing was sent. "
+            "Rename or remove it, or set gitignore = false for this mount."
+        )
+
+
+def _escape(path: str, *, wildcard: bool = False) -> str:
+    """Escape *path* for an rsync pattern.
+
+    rsync matches a pattern literally unless it holds ``*``, ``?`` or ``[``; in
+    a wildcard pattern ``\\`` is an escape character too. ``wildcard=True``
+    says a wildcard will be appended, so the name must be escaped regardless.
+    """
+    if wildcard or _WILDCARD_RE.search(path):
+        return _ESCAPE_RE.sub(r"\\\1", path)
+    return path
+
+
 def rsync_excludes(paths_: Sequence[str]) -> list[str]:
     """Turn git's relative paths into anchored rsync exclude patterns.
 
@@ -182,6 +295,11 @@ def rsync_excludes(paths_: Sequence[str]) -> list[str]:
     them rsync compares the pattern as a plain string, and a backslash is
     left alone.
 
+    Every name is emitted in both its NFC and NFD form. macOS git reports
+    ``café.env`` composed while the file on disk may be stored decomposed, and
+    rsync compares the bytes it reads from the directory — a pattern in the
+    other form never matches and the file is uploaded.
+
     Raises:
         GitIgnoreError: For a name containing a line break. rsync reads the
             filter file line by line (``\\r`` ends a line too), so the name
@@ -190,16 +308,36 @@ def rsync_excludes(paths_: Sequence[str]) -> list[str]:
     """
     patterns: list[str] = []
     for path in paths_:
-        if "\n" in path or "\r" in path:
-            raise GitIgnoreError(
-                f"The git-ignored path {path!r} contains a line break, which "
-                "cannot be expressed as an rsync exclude, so nothing was sent. "
-                "Rename or remove it, or set gitignore = false for this mount."
-            )
-        if _WILDCARD_RE.search(path):
-            path = _ESCAPE_RE.sub(r"\\\1", path)
-        patterns.append("/" + path)
-    return patterns
+        _check_line(path)
+        patterns.extend("/" + _escape(form) for form in _forms(path))
+    return list(dict.fromkeys(patterns))
+
+
+def protect_rules(paths_: Iterable[str]) -> list[str]:
+    """rsync ``P`` (protect) rules keeping *paths_* from ``--delete``.
+
+    For a ``--filter=merge`` file. Protecting differs from excluding: the path
+    is still transferred, only never deleted on the receiving side. Each
+    directory (``dir/``) also gets ``dir/**``, because rsync still descends into
+    a protected directory that exists on both sides and judges its contents one
+    by one. Every parent directory is protected as well, so a protected file is
+    not deleted along with the directory holding it. NFC and NFD forms both, as
+    in :func:`rsync_excludes`.
+
+    Raises:
+        GitIgnoreError: For a name containing a line break.
+    """
+    rules: list[str] = []
+    for path in paths_:
+        _check_line(path)
+        parts = path.rstrip("/").split("/")
+        parents = ["/".join(parts[:i]) + "/" for i in range(1, len(parts))]
+        for target in [*parents, path]:
+            for form in _forms(target):
+                rules.append("P /" + _escape(form))
+                if form.endswith("/") and target == path:
+                    rules.append("P /" + _escape(form, wildcard=True) + "**")
+    return list(dict.fromkeys(rules))
 
 
 @contextlib.contextmanager
@@ -227,14 +365,31 @@ def _display(path: str) -> str:
 
 
 def summarize(paths_: Sequence[str]) -> str:
-    """One line naming how many git-ignored paths were skipped, and how to opt out."""
+    """One line naming how many git-ignored paths were skipped, and how to opt out.
+
+    Also says that copies uploaded before the filter existed are left alone:
+    they are excluded now, so neither reported nor removed by a mirror, and
+    the user has to delete them on the cluster.
+    """
     sample = [_display(p) for p in paths_[:_SAMPLE_SIZE]]
     if len(paths_) > _SAMPLE_SIZE:
         sample.append("…")
     return (
         f"Skipped {len(paths_)} git-ignored path(s) ({', '.join(sample)}). "
         "To send them, set gitignore = false on the mount in .srunx/config.toml "
-        "or [sync] gitignore = false in your user config."
+        "or [sync] gitignore = false in your user config. Copies uploaded "
+        "before srunx skipped them stay on the cluster and are no longer "
+        "reported or removed by a mirror; delete them there by hand."
+    )
+
+
+def root_ignored_notice() -> str:
+    """Why a mount whose root is git-ignored is synced without the filter."""
+    return (
+        "The git-ignore filter does not apply to this mount: its local root is "
+        "itself git-ignored, so git cannot tell which files under it to skip. "
+        "Everything under it is sent; add explicit exclude patterns to the "
+        "mount for files that must stay local."
     )
 
 

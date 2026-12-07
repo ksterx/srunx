@@ -1666,3 +1666,164 @@ class TestEffectiveExcludesGitignore:
         off = client.effective_excludes(["data/"])
         assert on == [*off, GITIGNORE_FILTER_MARKER]
         assert GITIGNORE_FILTER_MARKER not in client.exclude_patterns
+
+
+class TestMirrorProtectsRemoteOnlyGitignoredPaths:
+    """REQ-3: ``ls-files`` lists only local paths, so remote-only ignored
+    paths need protecting from ``--delete`` separately."""
+
+    def _setup(self, tmp_path, make_repo):
+        repo = make_repo(
+            tmp_path / "r",
+            ["code.py", "junk-local/keep.py"],
+            "outputs/\n.env\n*.log\n",
+        )
+        dst = tmp_path / "dst"
+        for rel, text in {
+            "outputs/ckpt/500.pt": "job output",
+            ".env": "old secret copy",
+            "junk/.env": "nested ignored",
+            "junk/stale.py": "stale",
+            "logs/run.log": "log",
+            "stale.py": "stale",
+        }.items():
+            (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+            (dst / rel).write_text(text)
+        return repo, dst
+
+    def test_real_mirror_keeps_remote_only_ignored_paths(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo, dst = self._setup(tmp_path, make_repo)
+        result = local_rsync.push(repo, str(dst) + "/", delete=True, gitignore=True)
+        assert result.success, result.stderr
+
+        assert (dst / "outputs/ckpt/500.pt").exists()
+        assert (dst / ".env").exists()
+        assert (dst / "junk/.env").exists()
+        assert (dst / "logs/run.log").exists()
+        # Not ignored, gone locally: still mirrored away.
+        assert not (dst / "stale.py").exists()
+        assert (dst / "code.py").exists()
+
+    def test_preview_shows_only_unprotected_deletions(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo, dst = self._setup(tmp_path, make_repo)
+        result = local_rsync.push(
+            repo,
+            str(dst) + "/",
+            delete=True,
+            dry_run=True,
+            itemize=True,
+            gitignore=True,
+        )
+        assert result.success, result.stderr
+        deleting = [
+            ln for ln in result.stdout.splitlines() if ln.startswith("*deleting")
+        ]
+        names = {ln.split(None, 1)[1] for ln in deleting}
+        assert "stale.py" in names
+        for protected in (
+            "outputs/",
+            ".env",
+            "junk/.env",
+            "logs/run.log",
+            "outputs/ckpt/500.pt",
+        ):
+            assert protected not in names
+        # Nothing was changed by the preview.
+        assert (dst / "stale.py").exists()
+
+    def test_max_delete_counts_only_unprotected_deletions(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo, dst = self._setup(tmp_path, make_repo)
+        # stale.py plus junk/stale.py: two real deletions; the ignored ones are
+        # not candidates, so a cap of 2 is not exceeded.
+        result = local_rsync.push(
+            repo, str(dst) + "/", delete=True, gitignore=True, max_delete=2
+        )
+        assert result.success, result.stderr
+        assert (dst / "outputs/ckpt/500.pt").exists()
+
+    def test_without_the_filter_the_mirror_deletes_them(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo, dst = self._setup(tmp_path, make_repo)
+        assert local_rsync.push(repo, str(dst) + "/", delete=True).success
+        assert not (dst / "outputs").exists()
+
+
+class TestPullDeleteProtectsLocalGitignoredPaths:
+    def _setup(self, tmp_path, make_repo):
+        repo = make_repo(
+            tmp_path / "r",
+            [".env", "data/train.bin", "code.py"],
+            ".env\ndata/\nresults/\n",
+        )
+        remote = tmp_path / "remote"
+        (remote / "data").mkdir(parents=True)
+        (remote / "data" / "other.bin").write_text("remote data")
+        (remote / "results").mkdir()
+        (remote / "results" / "r.csv").write_text("1")
+        (remote / "code.py").write_text("x")
+        return repo, remote
+
+    def test_local_ignored_files_survive_a_pull_mirror(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo, remote = self._setup(tmp_path, make_repo)
+        result = local_rsync.pull(str(remote) + "/", repo, delete=True, gitignore=True)
+        assert result.success, result.stderr
+        assert (repo / ".env").exists()
+        assert (repo / "data" / "train.bin").exists()
+        # Ignored remote content is still pulled.
+        assert (repo / "data" / "other.bin").exists()
+        assert (repo / "results" / "r.csv").exists()
+
+    def test_preview_does_not_list_them(self, tmp_path, make_repo, local_rsync):
+        repo, remote = self._setup(tmp_path, make_repo)
+        result = local_rsync.pull(
+            str(remote) + "/",
+            repo,
+            delete=True,
+            dry_run=True,
+            itemize=True,
+            gitignore=True,
+        )
+        assert result.success, result.stderr
+        deleting = {
+            ln.split(None, 1)[1]
+            for ln in result.stdout.splitlines()
+            if ln.startswith("*deleting")
+        }
+        # Only the tracked file the remote lacks; no ignored local path.
+        assert deleting == {".gitignore"}
+
+
+class TestDecodeRsyncPathGitignore:
+    """Deletion candidates go to ``git check-ignore`` as exact names."""
+
+    def test_restores_every_escape(self):
+        from srunx.sync.rsync import decode_rsync_path
+
+        assert decode_rsync_path("caf\\#303\\#251.env") == "café.env"
+        assert decode_rsync_path("a\\#012b") == "a\nb"
+        # An escaped backslash does not start a second escape.
+        assert decode_rsync_path("a\\#134#012b") == "a\\#012b"
+        assert decode_rsync_path("plain.txt") == "plain.txt"
+
+    def test_non_ascii_remote_only_ignored_file_is_protected(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo = make_repo(tmp_path / "r", ["code.py"], "*.env\n")
+        dst = tmp_path / "dst"
+        dst.mkdir()
+        (dst / "café.env").write_text("old secret")
+        (dst / "stalé.py").write_text("stale")
+        result = local_rsync.push(repo, str(dst) + "/", delete=True, gitignore=True)
+        assert result.success, result.stderr
+        names = {p.name for p in dst.iterdir()}
+        assert any(n.endswith(".env") for n in names)
+        assert not any(n.endswith(".py") and n != "code.py" for n in names)

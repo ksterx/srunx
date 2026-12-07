@@ -8,6 +8,7 @@ only restate.
 from __future__ import annotations
 
 import subprocess
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -235,3 +236,116 @@ def test_git_is_queried_with_a_c_locale(tmp_path, make_repo, monkeypatch):
     monkeypatch.setattr(gitignore.subprocess, "run", spy)
     ignored_paths(Path(tmp_path))
     assert seen and all(env.get("LC_ALL") == "C" for env in seen)
+
+
+class TestUnicodeNormalisation:
+    """macOS git (core.precomposeunicode) reports NFC; the disk may hold NFD."""
+
+    def test_both_forms_are_excluded(self):
+        nfc = unicodedata.normalize("NFC", "café.env")
+        nfd = unicodedata.normalize("NFD", "café.env")
+        assert rsync_excludes([nfc]) == ["/" + nfc, "/" + nfd]
+        assert rsync_excludes(["plain.env"]) == ["/plain.env"]
+
+    def test_nfd_named_ignored_file_is_not_pushed(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        nfd_file = unicodedata.normalize("NFD", "café.env")
+        nfd_dir = unicodedata.normalize("NFD", "données")
+        repo = make_repo(
+            tmp_path / "r",
+            [nfd_file, f"{nfd_dir}/raw.bin", "code.py"],
+            "*.env\n" + unicodedata.normalize("NFC", "données") + "/\n",
+        )
+        dst = tmp_path / "dst"
+        result = local_rsync.push(repo, str(dst) + "/", gitignore=True)
+        assert result.success, result.stderr
+        sent = {unicodedata.normalize("NFC", p) for p in tree(dst)}
+        assert "code.py" in sent
+        assert unicodedata.normalize("NFC", "café.env") not in sent
+        assert not any(
+            p.startswith(unicodedata.normalize("NFC", "données")) for p in sent
+        )
+
+        listed = local_rsync.list_local_files(repo, gitignore=True)
+        assert not any("env" in p or "raw.bin" in p for p in listed)
+
+
+class TestCheckIgnored:
+    def test_reports_ignored_inputs_including_absent_paths(self, tmp_path, make_repo):
+        repo = make_repo(
+            tmp_path / "r",
+            ["code.py", "tracked.log"],
+            "outputs/\n.env\n*.log\n",
+            tracked=["tracked.log"],
+        )
+        (repo / "tracked.log").unlink()  # tracked, deleted locally: not ignored
+        got = gitignore.check_ignored(
+            repo,
+            ["outputs/", "outputs/a.bin", "sub/.env", "junk/", "old.py", "tracked.log"],
+        )
+        assert got == {"outputs/", "outputs/a.bin", "sub/.env"}
+
+    def test_nfd_input_matches_an_nfc_rule(self, tmp_path, make_repo):
+        repo = make_repo(
+            tmp_path / "r", ["code.py"], unicodedata.normalize("NFC", "café.env") + "\n"
+        )
+        nfd = unicodedata.normalize("NFD", "café.env")
+        assert gitignore.check_ignored(repo, [nfd]) == {nfd}
+
+    def test_not_a_work_tree_ignores_nothing(self, tmp_path, git_config):
+        assert gitignore.check_ignored(tmp_path, [".env"]) == set()
+
+    def test_git_failure_raises(self, tmp_path, make_repo):
+        repo = make_repo(tmp_path / "r", ["a.txt"], tracked=["a.txt"])
+        (repo / ".git" / "index").write_bytes(b"not an index")
+        with pytest.raises(GitIgnoreError):
+            gitignore.check_ignored(repo, ["a.txt"])
+
+    def test_is_ignored(self, tmp_path, make_repo):
+        repo = make_repo(tmp_path / "r", ["run.sh", "ok.sh"], "run.sh\n")
+        assert gitignore.is_ignored(repo, repo / "run.sh") is True
+        assert gitignore.is_ignored(repo, repo / "ok.sh") is False
+
+
+class TestRootIgnored:
+    def test_detects_an_ignored_mount_root(self, tmp_path, make_repo):
+        repo = make_repo(tmp_path / "r", ["data/a.bin", "sub/b.py"], "data/\n")
+        assert gitignore.root_is_ignored(repo / "data") is True
+        assert gitignore.root_is_ignored(repo / "sub") is False
+        assert gitignore.root_is_ignored(repo) is False
+
+    def test_not_a_work_tree(self, tmp_path, git_config):
+        assert gitignore.root_is_ignored(tmp_path) is False
+
+    def test_summary_explains_the_unfiltered_root(self):
+        text = gitignore.root_ignored_notice()
+        assert "git-ignored" in text
+        assert "exclude" in text
+
+
+class TestProtectRules:
+    def test_files_dirs_and_parents(self):
+        rules = gitignore.protect_rules(["outputs/", "junk/sub/.env"])
+        assert "P /outputs/" in rules
+        assert "P /outputs/**" in rules
+        assert "P /junk/sub/.env" in rules
+        # Parents are protected so the directory holding a protected file is
+        # not deleted out from under it.
+        assert "P /junk/" in rules
+        assert "P /junk/sub/" in rules
+
+    def test_subtree_rule_escapes_backslashes(self):
+        rules = gitignore.protect_rules(["we\\ird/"])
+        assert "P /we\\ird/" in rules
+        # ``**`` makes it a wildcard pattern, so the backslash must be escaped.
+        assert "P /we\\\\ird/**" in rules
+
+    def test_line_break_fails_closed(self):
+        with pytest.raises(GitIgnoreError):
+            gitignore.protect_rules(["bad\nname"])
+
+
+def test_summary_mentions_copies_left_on_the_cluster():
+    text = gitignore.summarize([".env"])
+    assert "by hand" in text
