@@ -608,6 +608,9 @@ def sync_files(
                     itemize=True,
                     max_delete=cap,
                     exclude_patterns=excludes,
+                    # A mirror must not delete local ignored files (.env,
+                    # data) that the cluster never had.
+                    gitignore=mount_cfg.gitignore,
                 )
             return rsync.push(
                 mount_cfg.local,

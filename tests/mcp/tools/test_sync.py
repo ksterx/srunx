@@ -1004,6 +1004,7 @@ class TestSyncPull:
             itemize=True,
             max_delete=None,
             exclude_patterns=["*.log"],
+            gitignore=True,
         )
 
     def test_pull_never_needs_approval_or_writes_manifest(
@@ -1474,7 +1475,9 @@ class TestSyncGitignore:
             True,
         ]
 
-    def test_pull_has_no_gitignore_fields(self, mock_cm_cls, mock_build):
+    def test_pull_forwards_gitignore_without_report_fields(
+        self, mock_cm_cls, mock_build
+    ):
         cm = MagicMock()
         cm.get_profile.return_value = _profile_with_mount()
         mock_cm_cls.return_value = cm
@@ -1486,7 +1489,8 @@ class TestSyncGitignore:
         )
 
         assert result["success"] is True
-        assert "gitignore" not in rsync.pull.call_args.kwargs
+        # Forwarded so a pull mirror protects local ignored paths.
+        assert rsync.pull.call_args.kwargs["gitignore"] is True
         assert "gitignored_skipped" not in result
 
     def test_git_failure_is_a_sync_failure(self, mock_cm_cls, mock_build):

@@ -71,11 +71,32 @@ class TestSyncGitignore:
         assert fake_rsync.push.call_args.kwargs["gitignore"] is False
         assert "git-ignored" not in r.output
 
-    def test_pull_is_unaffected(self, project, fake_rsync):
-        r = runner.invoke(app, ["cluster", "sync", "gpu", "--pull"])
+    def test_pull_protects_local_ignored_paths(self, project, fake_rsync):
+        """A pull mirror must not delete local .env / data that never left."""
+        r = runner.invoke(app, ["cluster", "sync", "gpu", "--pull", "--delete"])
         assert r.exit_code == 0, r.output
-        assert "gitignore" not in fake_rsync.pull.call_args.kwargs
+        assert fake_rsync.pull.call_args.kwargs["gitignore"] is True
         assert "git-ignored" not in r.output
+
+    def test_summary_says_older_copies_stay(self, project, fake_rsync):
+        r = runner.invoke(app, ["cluster", "sync", "gpu", "--yes"])
+        assert "by hand" in r.output
+
+    def test_root_ignored_mount_is_reported(self, project, fake_rsync, monkeypatch):
+        fake_rsync.push.return_value = RsyncResult(0, "", "")
+        monkeypatch.setattr("srunx.sync.gitignore.root_is_ignored", lambda root: True)
+        r = runner.invoke(app, ["cluster", "sync", "gpu", "--yes"])
+        assert r.exit_code == 0, r.output
+        assert "root is itself git-ignored" in " ".join(r.output.split())
+
+    def test_root_check_skipped_when_opted_out(self, project, fake_rsync, monkeypatch):
+        append_user_config("[sync]\ngitignore = false\n")
+        fake_rsync.push.return_value = RsyncResult(0, "", "")
+        called = MagicMock(return_value=True)
+        monkeypatch.setattr("srunx.sync.gitignore.root_is_ignored", called)
+        r = runner.invoke(app, ["cluster", "sync", "gpu", "--yes"])
+        assert r.exit_code == 0, r.output
+        called.assert_not_called()
 
     def test_git_failure_fails_the_sync(self, project, fake_rsync):
         from srunx.sync.gitignore import GitIgnoreError

@@ -108,6 +108,9 @@ def _gitignore_notice(profile_name: str, mount: MountConfig) -> str | None:
     rather than threading the push's own list through
     :func:`sync_mount_by_name`, and only until the notice has been shown.
 
+    A mount whose root is itself git-ignored is synced unfiltered, and that is
+    said once too, so the user knows to add explicit excludes.
+
     Never raises: the files have already landed, and a notice that cannot be
     produced must not fail the submission.
     """
@@ -117,14 +120,20 @@ def _gitignore_notice(profile_name: str, mount: MountConfig) -> str | None:
         if gitignore.notice_shown(profile_name, mount.remote):
             return None
         skipped = gitignore.ignored_paths(mount.local) or []
-        if not skipped or not gitignore.claim_notice(profile_name, mount.remote):
+        if skipped:
+            text = gitignore.summarize(skipped)
+        elif gitignore.root_is_ignored(mount.local):
+            text = gitignore.root_ignored_notice()
+        else:
+            return None
+        if not gitignore.claim_notice(profile_name, mount.remote):
             return None
     except Exception as exc:  # noqa: BLE001 — informational only
         logger.debug(
             "Could not build the git-ignore notice for '{}': {}", mount.name, exc
         )
         return None
-    return f"Mount '{mount.name}': {gitignore.summarize(skipped)}"
+    return f"Mount '{mount.name}': {text}"
 
 
 @contextlib.contextmanager

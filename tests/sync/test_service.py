@@ -328,3 +328,19 @@ class TestGitignoreNotice:
             outcome = self._sync(profile, profile.mounts[0])
         assert outcome.performed is True
         assert outcome.warnings == ()
+
+    def test_root_ignored_mount_is_explained_once(self, tmp_path: Path) -> None:
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+        mount = profile.mounts[0]
+
+        with (
+            patch("srunx.sync.gitignore.ignored_paths", return_value=[]),
+            patch("srunx.sync.gitignore.root_is_ignored", return_value=True),
+        ):
+            first = self._sync(profile, mount)
+            second = self._sync(profile, mount)
+        (notice,) = first.warnings
+        assert "root is itself git-ignored" in notice
+        assert second.warnings == ()
