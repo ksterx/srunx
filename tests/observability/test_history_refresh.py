@@ -126,7 +126,7 @@ class TestRefreshHistoryRows:
         stored = _by_id(list_recent_jobs())["1"]
         assert stored["status"] == "COMPLETED"
         assert stored["duration_seconds"] == 90
-        assert stored["completed_at"].startswith("2026-12-01T10:01:30")
+        assert stored["completed_at"] == "2026-12-01T10:01:30.000Z"
         with initialized_connection() as conn:
             job = JobRepository(conn).get("1", scheduler_key="local")
             latest = JobStateTransitionRepository(conn).latest_for_job(

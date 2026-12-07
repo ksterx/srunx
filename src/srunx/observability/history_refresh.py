@@ -27,6 +27,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from srunx.common.logging import get_logger
+from srunx.observability.storage.cli_helpers import (
+    record_refreshed_states,
+    utc_iso,
+)
 from srunx.slurm.array_state import SEVERITY
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
@@ -103,7 +107,7 @@ def refresh_history_rows(
             if snap.duration_secs is not None:
                 row["duration_seconds"] = snap.duration_secs
             if snap.completed_at is not None:
-                row["completed_at"] = snap.completed_at.isoformat()
+                row["completed_at"] = utc_iso(snap.completed_at)
         if missing:
             shown = ", ".join(missing[:_MAX_IDS_IN_WARNING])
             more = len(missing) - _MAX_IDS_IN_WARNING
@@ -114,10 +118,6 @@ def refresh_history_rows(
                 "shown as UNKNOWN (the recorded status is kept)."
             )
         if persist:
-            from srunx.observability.storage.cli_helpers import (
-                record_refreshed_states,
-            )
-
             record_refreshed_states(
                 scheduler_key,
                 {jid: s for jid, s in states.items() if s.status != "UNKNOWN"},
@@ -133,7 +133,7 @@ def _mark_unknown(row: dict[str, Any], source: StateSource) -> None:
 
 def _reason(exc: Exception) -> str:
     detail = str(getattr(exc, "detail", "") or "").strip()
-    text = str(exc).strip() or type(exc).__name__
+    text = str(exc).strip().rstrip(".") or type(exc).__name__
     return f"{text} ({detail})" if detail else text
 
 

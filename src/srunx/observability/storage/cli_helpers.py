@@ -278,15 +278,15 @@ def record_refreshed_states(
                         job_id,
                         snap.status,
                         scheduler_key=scheduler_key,
-                        started_at=_utc_iso(snap.started_at),
-                        completed_at=_utc_iso(snap.completed_at),
+                        started_at=utc_iso(snap.started_at),
+                        completed_at=utc_iso(snap.completed_at),
                         duration_secs=snap.duration_secs,
                     )
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug(f"record_refreshed_states failed: {exc}")
 
 
-def _utc_iso(value: datetime | None) -> str | None:
+def utc_iso(value: datetime | None) -> str | None:
     """``now_iso``'s format (UTC, ``Z``); a naive value is taken as UTC."""
     if value is None:
         return None

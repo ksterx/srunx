@@ -13,7 +13,9 @@ Two related-but-distinct surfaces live here:
 ``sreport`` was dropped earlier; see commit history.
 """
 
+import json
 import sys
+from datetime import UTC, datetime
 from typing import Annotated
 
 import typer
@@ -44,6 +46,21 @@ def history(
     limit: Annotated[
         int, typer.Option("--limit", "-n", help="Number of jobs to show")
     ] = 50,
+    refresh: Annotated[
+        bool,
+        typer.Option(
+            "--refresh/--no-refresh",
+            help=(
+                "Ask each cluster (one sacct per cluster) for the current state "
+                "of jobs that are not finished, and store it. --no-refresh "
+                "only reads srunx's database (no scheduler contact)."
+            ),
+        ),
+    ] = True,
+    format: Annotated[
+        str,
+        typer.Option("--format", "-f", help="Output format: table or json."),
+    ] = "table",
     cluster: ClusterOpt = None,
     quiet: QuietOpt = False,
 ) -> None:
@@ -52,23 +69,35 @@ def history(
     Lists jobs that srunx itself submitted (from the local SQLite at
     ``$XDG_STATE_HOME/srunx/srunx.db``). Jobs submitted outside srunx
     — e.g. from a manual ``sbatch`` on the cluster — are **not**
-    listed. Use the cluster's own ``sacct`` for that.
+    listed. Use ``srunx sacct`` for that.
 
     With ``--cluster <name>`` results are filtered to that cluster;
     otherwise history from every cluster is shown.
+
+    Jobs whose recorded status is not terminal are refreshed first: one
+    batched ``sacct`` per cluster, and the result is stored. When a
+    cluster cannot be queried, or ``sacct`` does not report a job, the
+    row shows ``UNKNOWN`` (the stored status is left as it was) and a
+    warning goes to stderr. Submitted times are shown in local time with
+    the UTC offset; ``--format json`` keeps the stored ISO 8601 values
+    and adds ``state_source`` (``history`` / ``sacct`` / ``unavailable``
+    / ``not_found``).
     """
+    if format not in ("table", "json"):
+        raise typer.BadParameter(
+            "must be 'table' or 'json'", param_hint="'--format' / '-f'"
+        )
     try:
         from srunx.cli._helpers.transport import (
             peek_scheduler_key,
             resolve_transport_source,
         )
+        from srunx.observability import history_refresh
         from srunx.observability.storage.cli_helpers import list_recent_jobs
         from srunx.transport import emit_transport_banner
 
-        # history is a pure DB query — no SSH connection needed even
-        # for SSH profiles. ``peek_scheduler_key`` gives us the WHERE
-        # filter without paying the round-trip cost of opening an
-        # SSH adapter just to read the local SQLite history.
+        # Reading history needs no connection; ``peek_scheduler_key`` gives
+        # the WHERE filter without opening an SSH adapter.
         scheduler_key: str | None = None
         if cluster:
             source = resolve_transport_source(cluster=cluster)
@@ -82,12 +111,28 @@ def history(
             limit=limit, job_ids=wanted_ids, scheduler_key=scheduler_key
         )
 
-        if not jobs:
-            console = Console()
-            console.print("[yellow]No job history found[/yellow]")
+        if refresh:
+            result = history_refresh.refresh_history_rows(
+                jobs, history_refresh.query_states_by_scheduler_key
+            )
+            jobs = result.rows
+            err = Console(stderr=True)
+            for warning in result.warnings:
+                err.print(
+                    f"warning: {warning}", style="yellow", markup=False, highlight=False
+                )
+        else:
+            jobs = [{**job, "state_source": "history"} for job in jobs]
+
+        if format == "json":
+            typer.echo(json.dumps(jobs, indent=2, default=str))
             return
 
         console = Console()
+        if not jobs:
+            console.print("[yellow]No job history found[/yellow]")
+            return
+
         table = Table()
         table.add_column("Job ID", style="cyan")
         table.add_column("Name", style="magenta")
@@ -97,31 +142,12 @@ def history(
         table.add_column("GPUs", justify="right")
 
         for job in jobs:
-            duration = ""
-            if job["duration_seconds"]:
-                mins, secs = divmod(int(job["duration_seconds"]), 60)
-                hours, mins = divmod(mins, 60)
-                if hours > 0:
-                    duration = f"{hours}h {mins}m"
-                elif mins > 0:
-                    duration = f"{mins}m {secs}s"
-                else:
-                    duration = f"{secs}s"
-
-            submitted_at = job["submitted_at"]
-            if submitted_at:
-                # Parse and format date
-                from datetime import datetime
-
-                dt = datetime.fromisoformat(submitted_at)
-                submitted_at = dt.strftime("%Y-%m-%d %H:%M")
-
             table.add_row(
                 str(job["job_id"]),
                 job["job_name"],
                 job["status"],
-                submitted_at,
-                duration,
+                _local_time(job["submitted_at"]),
+                _format_duration(job["duration_seconds"]),
                 str(job["gpus_per_node"] or 0),
             )
 
@@ -132,6 +158,35 @@ def history(
     except Exception as e:
         logger.error(f"Error retrieving job history: {e}")
         sys.exit(1)
+
+
+def _format_duration(seconds: int | None) -> str:
+    if not seconds:
+        return ""
+    mins, secs = divmod(int(seconds), 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def _local_time(stored: str | None) -> str:
+    """A stored UTC timestamp in local time with its offset (``+09:00``).
+
+    srunx stores ``submitted_at`` in UTC; a value without an offset is
+    taken as UTC too.
+    """
+    if not stored:
+        return ""
+    try:
+        dt = datetime.fromisoformat(stored)
+    except ValueError:
+        return stored
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M %:z")
 
 
 def sacct(
@@ -235,7 +290,6 @@ def sacct(
         srunx sacct --show-steps
         srunx sacct --cluster dgx -j 9876 --format json
     """
-    import json
     from typing import cast
 
     from srunx.cli._helpers.transport import resolve_transport
