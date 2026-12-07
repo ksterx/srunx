@@ -3,6 +3,7 @@
 from srunx.snapshot.errors import (
     SnapshotError,
     SnapshotLockTimeoutError,
+    SnapshotNotFoundError,
     SnapshotRemoteError,
     SnapshotValidationError,
 )
@@ -17,7 +18,15 @@ from srunx.snapshot.prune import (
     decide,
     parse_duration,
 )
-from srunx.snapshot.service import LeaseHandle, PreparedSnapshot, SnapshotService
+from srunx.snapshot.remote import SnapshotTarget, parse_snapshot_path
+from srunx.snapshot.service import (
+    LeasedSnapshot,
+    LeaseHandle,
+    PreparedSnapshot,
+    SnapshotService,
+    lease_job_ids,
+    resolve_lease_target,
+)
 
 __all__ = [
     "InventoryStore",
@@ -28,13 +37,19 @@ __all__ = [
     "parse_duration",
     "query_job_states",
     "Lease",
+    "LeasedSnapshot",
     "LeaseHandle",
     "PreparedSnapshot",
     "SnapshotError",
     "SnapshotLockTimeoutError",
+    "SnapshotNotFoundError",
     "SnapshotPlan",
     "SnapshotRemoteError",
     "SnapshotService",
+    "SnapshotTarget",
     "SnapshotValidationError",
+    "lease_job_ids",
+    "parse_snapshot_path",
     "plan_snapshot",
+    "resolve_lease_target",
 ]

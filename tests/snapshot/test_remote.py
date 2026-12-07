@@ -546,3 +546,292 @@ def test_generated_scripts_have_no_placeholders_left() -> None:
         ),
     ):
         assert not PLACEHOLDER_RE.search(script)
+
+
+# ------------------------------------------------------- snapshot lease (#253)
+
+from srunx.snapshot.errors import SnapshotNotFoundError  # noqa: E402
+from srunx.snapshot.remote import (  # noqa: E402
+    LOCATE_TIMEOUT,
+    LocatedSnapshot,
+    SnapshotTarget,
+    build_lease_script,
+    build_locate_script,
+    parse_snapshot_path,
+)
+
+REPO_ID = "repo-0123456789ab"
+
+
+def bound_lease(job_id: int = 7, sha: str = SHA) -> Lease:
+    return Lease.new_external(
+        repo_id=REPO_ID,
+        sha=sha,
+        snapshot_path=f"{REPO_DIR}/trees/{sha}",
+        profile="p",
+        job_id=job_id,
+        cluster="clusterA",
+    )
+
+
+def located() -> LocatedSnapshot:
+    return LocatedSnapshot(
+        root="/r/snap",
+        repo_dir=REPO_DIR,
+        git="/usr/bin/git",
+        path=f"{REPO_DIR}/trees/{SHA}",
+    )
+
+
+LOCATE_OUT = (
+    f"ROOT=/r/snap\nREPO={REPO_DIR}\nGIT=/usr/bin/git\nPATH={REPO_DIR}/trees/{SHA}\n"
+)
+
+
+class TestParseSnapshotPath:
+    def test_splits_root_repo_and_sha(self) -> None:
+        t = parse_snapshot_path(
+            f"/home/u/.local/share/srunx/snapshots/{REPO_ID}/trees/{SHA}"
+        )
+        assert t == SnapshotTarget(
+            repo_id=REPO_ID, sha=SHA, root="/home/u/.local/share/srunx/snapshots"
+        )
+
+    def test_one_trailing_slash_is_accepted(self) -> None:
+        assert parse_snapshot_path(f"/r/{REPO_ID}/trees/{SHA}/").root == "/r"
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            f"r/{REPO_ID}/trees/{SHA}",  # relative
+            f"~/snap/{REPO_ID}/trees/{SHA}",  # not expanded remotely
+            f"/r/{REPO_ID}/trees/{SHA[:39]}",  # short sha
+            f"/r/{REPO_ID}/trees/{SHA.upper()}",
+            f"/r/{REPO_ID}/trees/{SHA}.complete",
+            f"/r/{REPO_ID}/trees/{SHA}/sub",  # inside the tree
+            f"/r/{REPO_ID}/leases/{SHA}",
+            f"/r/../{REPO_ID}/trees/{SHA}",
+            f"/r/./{REPO_ID}/trees/{SHA}",
+            f"/r//{REPO_ID}/trees/{SHA}",
+            f"/r/../trees/{SHA}",
+            f"/r/a b/{REPO_ID}/trees/{SHA}",
+            f"/r/$HOME/{REPO_ID}/trees/{SHA}",
+            f"/r/{REPO_ID}/trees/{SHA}//",
+            f"/{REPO_ID}/trees/{SHA}",  # no root above the repo
+            "",
+        ],
+    )
+    def test_rejects(self, bad: str) -> None:
+        with pytest.raises(SnapshotValidationError):
+            parse_snapshot_path(bad)
+
+
+class TestLocateScript:
+    def test_by_revision_has_no_root_check(self) -> None:
+        script = build_locate_script(
+            root_expr=root_expr("/r/snap"),
+            target=SnapshotTarget(repo_id=REPO_ID, sha=SHA),
+        )
+        assert "EXPECT_IN" not in script
+        assert f"REPO=$ROOT/{REPO_ID}\n" in script and f"SHA={SHA}\n" in script
+        assert not PLACEHOLDER_RE.search(script)
+
+    def test_by_path_checks_the_resolved_root(self) -> None:
+        script = build_locate_script(
+            root_expr=root_expr("~/snap"),
+            target=SnapshotTarget(repo_id=REPO_ID, sha=SHA, root="/home/u/snap"),
+        )
+        assert "EXPECT_IN=/home/u/snap\n" in script
+        assert f"exit {int(remote.RemoteExit.ROOT_MISMATCH)}" in script
+        assert not PLACEHOLDER_RE.search(script)
+
+    def test_is_read_only_and_runs_the_trust_checks(self) -> None:
+        script = build_locate_script(
+            root_expr=root_expr("/r/snap"),
+            target=SnapshotTarget(repo_id=REPO_ID, sha=SHA),
+        )
+        body = script[script.index("ROOT_IN=") :]
+        assert "check_store_dirs\n" in body
+        for word in ("acquire", "mkdir", "touch", "write_lease", "rm ", "mv "):
+            assert word not in body
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            SnapshotTarget(repo_id="a/b", sha=SHA),
+            SnapshotTarget(repo_id=REPO_ID, sha="x" * 40),
+            SnapshotTarget(repo_id=REPO_ID, sha=SHA, root="relative"),
+            SnapshotTarget(repo_id=REPO_ID, sha=SHA, root="/a b"),
+        ],
+    )
+    def test_rejects_bad_inputs(self, target: SnapshotTarget) -> None:
+        with pytest.raises(ValueError):
+            build_locate_script(root_expr=root_expr("/r/snap"), target=target)
+
+
+class TestLeaseScript:
+    def _script(self, leases: list[Lease]) -> str:
+        return build_lease_script(
+            repo_dir=REPO_DIR,
+            git="/usr/bin/git",
+            sha=SHA,
+            leases=leases,
+            client_host=HOST,
+            client_pid=PID,
+            token=TOKEN,
+        )
+
+    def test_order_lock_check_refresh_then_every_lease(self) -> None:
+        a, b = bound_lease(1), bound_lease(2)
+        script = self._script([a, b])
+        body = script[script.index("\nacquire\n") :]
+        assert body.index("tree_intact") < body.index("refresh_marker")
+        assert body.index("refresh_marker") < body.index(f"LEASE_ID={a.lease_id}")
+        assert body.index(f"LEASE_ID={a.lease_id}") < body.index(
+            f"LEASE_ID={b.lease_id}"
+        )
+        assert body.count("write_lease\n") == 2
+        assert body.index("write_lease") < body.index("release\n")
+        assert 'touch "$MARK"' in script
+        assert not PLACEHOLDER_RE.search(script)
+
+    def test_lease_json_is_quoted(self) -> None:
+        script = self._script([bound_lease()])
+        assert "LEASE_JSON='{" in script
+
+    def test_rejects_empty_unbound_or_other_sha(self) -> None:
+        with pytest.raises(ValueError):
+            self._script([])
+        with pytest.raises(ValueError):
+            self._script([bound_lease(sha="e" * 40)])
+        with pytest.raises(ValueError):
+            self._script([lease()])  # provisional
+
+    def test_commit_still_refreshes_the_marker_on_reuse(self) -> None:
+        script = commit_script()
+        reuse = script[script.index("STATUS=reused") :]
+        assert reuse.index("refresh_marker") < reuse.index("STATUS=created")
+
+
+class TestStoreLease:
+    def test_locate_parses_and_uses_its_timeout(self) -> None:
+        shell = FakeShell(done("banner\n" + LOCATE_OUT))
+        got = make_store(shell).locate(SnapshotTarget(repo_id=REPO_ID, sha=SHA))
+        assert got == located()
+        assert shell.calls[0][1] == LOCATE_TIMEOUT
+
+    def test_locate_rejects_an_unexpected_layout(self) -> None:
+        out = LOCATE_OUT.replace(f"PATH={REPO_DIR}", "PATH=/elsewhere")
+        with pytest.raises(SnapshotRemoteError, match="unexpected layout"):
+            make_store(FakeShell(done(out))).locate(
+                SnapshotTarget(repo_id=REPO_ID, sha=SHA)
+            )
+
+    def test_locate_requires_every_key(self) -> None:
+        with pytest.raises(SnapshotRemoteError, match="PATH"):
+            make_store(FakeShell(done(LOCATE_OUT.split("PATH=")[0]))).locate(
+                SnapshotTarget(repo_id=REPO_ID, sha=SHA)
+            )
+
+    def test_missing_snapshot_is_not_found(self) -> None:
+        shell = FakeShell(done(rc=34, stderr="snapshot x is missing or incomplete"))
+        with pytest.raises(SnapshotNotFoundError, match="does not exist"):
+            make_store(shell).locate(SnapshotTarget(repo_id=REPO_ID, sha=SHA))
+
+    def test_wrong_root_is_a_validation_error(self) -> None:
+        shell = FakeShell(done(rc=35, stderr="/x is not this cluster's root"))
+        with pytest.raises(SnapshotValidationError, match="snapshot root"):
+            make_store(shell).locate(
+                SnapshotTarget(repo_id=REPO_ID, sha=SHA, root="/x")
+            )
+
+    def test_write_leases_returns_their_paths(self) -> None:
+        a, b = bound_lease(1), bound_lease(2)
+        shell = FakeShell(done(f"PATH={REPO_DIR}/trees/{SHA}\n"))
+        paths = make_store(shell).write_leases(
+            located=located(), sha=SHA, leases=[a, b]
+        )
+        assert paths == (
+            f"{REPO_DIR}/leases/{a.lease_id}.json",
+            f"{REPO_DIR}/leases/{b.lease_id}.json",
+        )
+        assert shell.calls[0][1] == LEASE_TIMEOUT
+
+    def test_write_leases_snapshot_gone_under_lock(self) -> None:
+        shell = FakeShell(done(rc=34, stderr="missing"))
+        with pytest.raises(SnapshotNotFoundError):
+            make_store(shell).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease()]
+            )
+
+
+class TestLeasePartialWrite:
+    def test_script_reports_each_lease_on_stderr_after_writing_it(self) -> None:
+        a, b = bound_lease(1), bound_lease(2)
+        script = build_lease_script(
+            repo_dir=REPO_DIR,
+            git="/usr/bin/git",
+            sha=SHA,
+            leases=[a, b],
+            client_host=HOST,
+            client_pid=PID,
+            token=TOKEN,
+        )
+        body = script[script.index("\nacquire\n") :]
+        first = body.index("write_lease\n")
+        report = body.index("lease written: ")
+        assert first < report < body.index(f"LEASE_ID={b.lease_id}")
+        assert body.count("lease written: ") == 2
+
+    def test_write_failure_lists_what_was_written_and_says_rerun_is_safe(
+        self,
+    ) -> None:
+        stderr = (
+            f"lease written: {REPO_DIR}/leases/{'1' * 32}.json\n"
+            "refusing to overwrite lease target"
+        )
+        shell = FakeShell(done(rc=31, stderr=stderr))
+        with pytest.raises(SnapshotRemoteError) as ei:
+            make_store(shell).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease(1), bound_lease(2)]
+            )
+        msg = str(ei.value)
+        assert f"{REPO_DIR}/leases/{'1' * 32}.json" in msg
+        assert "rerunning is safe" in msg and "duplicate" in msg
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            subprocess.TimeoutExpired(cmd="ssh", timeout=1),
+            done(rc=255, stderr="connection closed"),
+        ],
+    )
+    def test_timeout_or_lost_connection_may_have_written_some(
+        self, result: Any
+    ) -> None:
+        with pytest.raises(SnapshotRemoteError) as ei:
+            make_store(FakeShell(result)).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease()]
+            )
+        assert "may already have been written" in str(ei.value)
+        assert "rerunning is safe" in str(ei.value)
+
+    @pytest.mark.parametrize(
+        ("rc", "kind"),
+        [
+            (30, SnapshotLockTimeoutError),
+            (34, SnapshotNotFoundError),
+            (32, SnapshotRemoteError),
+            (33, SnapshotRemoteError),
+        ],
+    )
+    def test_failures_before_any_write_say_nothing_was_written(
+        self, rc: int, kind: type[Exception]
+    ) -> None:
+        stderr = "LOCK=/r/x/.lock\nowner" if rc == 30 else "detail"
+        with pytest.raises(kind) as ei:
+            make_store(FakeShell(done(rc=rc, stderr=stderr))).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease()]
+            )
+        assert "may already have been written" not in str(ei.value)
+        assert "rerunning is safe" not in str(ei.value)
