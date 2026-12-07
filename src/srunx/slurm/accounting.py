@@ -15,11 +15,14 @@ subprocess / SSH fetchers that share the same row shape.
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from srunx.domain.job_ids import normalize_job_id
+from srunx.common.exceptions import SchedulerUnavailableError
+from srunx.domain.job_ids import is_array_range, normalize_job_id, try_parse_job_id
+from srunx.slurm.protocols import JobSnapshot, parse_slurm_duration
 
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
@@ -319,3 +322,113 @@ def filter_out_steps(rows: Iterable[SacctRow]) -> list[SacctRow]:
     tests can exercise it directly without spinning up the CLI.
     """
     return [row for row in rows if not row.is_step]
+
+
+# --- Batched state query (``srunx history`` refresh, #257) -----------------
+
+SlurmRunner = Callable[[Sequence[str]], tuple[str, str, int]]
+"""Argv runner returning ``(stdout, stderr, exit code)``; see
+:func:`srunx.transport.registry.slurm_runner_for`."""
+
+STATE_QUERY_CHUNK = 500
+_STATE_QUERY_FORMAT = "JobID,State,Start,End,Elapsed"
+
+
+def build_state_query_argv(job_ids: Sequence[str]) -> list[str]:
+    """``sacct`` argv asking for the state of *job_ids* in one call.
+
+    ``SLURM_TIME_FORMAT=%s`` makes ``Start`` / ``End`` epoch seconds, so the
+    times do not depend on the cluster's time zone. ``--allocations`` drops
+    job steps; array tasks are allocations of their own and stay.
+    """
+    return [
+        "env",
+        "SLURM_TIME_FORMAT=%s",
+        "sacct",
+        "--noheader",
+        "--parsable2",
+        "--allocations",
+        "--jobs",
+        ",".join(normalize_job_id(j) for j in job_ids),
+        f"--format={_STATE_QUERY_FORMAT}",
+    ]
+
+
+def _epoch(value: str) -> datetime | None:
+    value = value.strip()
+    if not value.isdigit() or int(value) == 0:
+        return None
+    return datetime.fromtimestamp(int(value), tz=UTC)
+
+
+def parse_state_rows(stdout: str) -> list[tuple[str, JobSnapshot]]:
+    """Parse :func:`build_state_query_argv` output into ``(job id, snapshot)``.
+
+    Rows with the wrong field count, step rows and ids the job id parser does
+    not model (``123+0``) are skipped.
+    """
+    rows: list[tuple[str, JobSnapshot]] = []
+    for line in stdout.splitlines():
+        parts = line.split("|")
+        if len(parts) != len(_STATE_QUERY_FORMAT.split(",")):
+            continue
+        raw_id, state, start, end, elapsed = (p.strip() for p in parts)
+        if "." in raw_id:
+            continue
+        job_id = try_parse_job_id(raw_id)
+        if job_id is None or not state:
+            continue
+        rows.append(
+            (
+                job_id,
+                JobSnapshot(
+                    # ``CANCELLED by 1000`` -> ``CANCELLED``.
+                    status=state.split()[0],
+                    started_at=_epoch(start),
+                    completed_at=_epoch(end),
+                    duration_secs=parse_slurm_duration(elapsed),
+                    is_array_range=is_array_range(job_id),
+                ),
+            )
+        )
+    return rows
+
+
+def query_job_states(
+    run: SlurmRunner,
+    job_ids: Sequence[str],
+    *,
+    recorded_arrays: Collection[str] = frozenset(),
+) -> dict[str, JobSnapshot]:
+    """Ask ``sacct`` for the state of *job_ids*: one command per 500 ids.
+
+    Keys are the requested ids that accounting reported; an id it does not
+    report is absent. An array parent id is answered from its task and range
+    rows (:mod:`srunx.slurm.array_state`).
+
+    Raises:
+        SchedulerUnavailableError: ``sacct`` exited non-zero (not installed,
+            no slurmdbd, permission denied). Nothing is guessed then.
+    """
+    from srunx.slurm.array_state import resolve_queue_by_ids
+
+    if not job_ids:
+        return {}
+    ids = [normalize_job_id(j) for j in job_ids]
+
+    def fetch(missing: list[str]) -> list[tuple[str, JobSnapshot]]:
+        rows: list[tuple[str, JobSnapshot]] = []
+        for start in range(0, len(missing), STATE_QUERY_CHUNK):
+            chunk = missing[start : start + STATE_QUERY_CHUNK]
+            stdout, stderr, rc = run(build_state_query_argv(chunk))
+            if rc != 0:
+                raise SchedulerUnavailableError(
+                    "SLURM accounting (sacct) is unavailable",
+                    detail=(stderr or "").strip() or f"sacct exit {rc}",
+                )
+            rows.extend(parse_state_rows(stdout))
+        return rows
+
+    return resolve_queue_by_ids(
+        ids, [], fetch_accounting=fetch, recorded_arrays=recorded_arrays
+    )

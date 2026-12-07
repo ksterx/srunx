@@ -22,3 +22,108 @@ class TestSacctJobIdFilter:
 
     def test_no_ids_emits_no_jobs_flag(self) -> None:
         assert build_sacct_filter_args(job_ids=None) == []
+
+
+class TestQueryJobStates:
+    """One batched ``sacct`` per call; epoch times; fails loudly (#257)."""
+
+    @staticmethod
+    def _runner(stdout: str, rc: int = 0, stderr: str = ""):
+        calls: list[list[str]] = []
+
+        def run(argv):
+            calls.append(list(argv))
+            return stdout, stderr, rc
+
+        return run, calls
+
+    def test_one_query_for_all_ids_with_epoch_times(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, calls = self._runner(
+            "10|COMPLETED|1765000000|1765000090|00:01:30\n"
+            "11|PENDING|Unknown|Unknown|00:00:00\n"
+        )
+        result = query_job_states(run, ["10", "11"])
+
+        assert len(calls) == 1
+        argv = calls[0]
+        assert argv[:2] == ["env", "SLURM_TIME_FORMAT=%s"]
+        assert "sacct" in argv
+        assert "--allocations" in argv
+        assert argv[argv.index("--jobs") + 1] == "10,11"
+
+        done = result["10"]
+        assert done.status == "COMPLETED"
+        assert done.duration_secs == 90
+        assert done.started_at is not None
+        assert done.started_at.utcoffset() is not None
+        assert int(done.started_at.timestamp()) == 1765000000
+        assert done.completed_at is not None
+        assert int(done.completed_at.timestamp()) == 1765000090
+
+        pending = result["11"]
+        assert pending.status == "PENDING"
+        assert pending.started_at is None
+        assert pending.completed_at is None
+
+    def test_reason_suffix_and_steps_dropped(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner(
+            "10|CANCELLED by 1000|1765000000|1765000010|00:00:10\n"
+            "10.batch|CANCELLED|1765000000|1765000010|00:00:10\n"
+        )
+        result = query_job_states(run, ["10"])
+        assert result["10"].status == "CANCELLED"
+
+    def test_unreported_id_is_absent(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner("10|RUNNING|1765000000|Unknown|00:05:00\n")
+        result = query_job_states(run, ["10", "99"])
+        assert set(result) == {"10"}
+
+    def test_array_parent_aggregates_task_rows(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner(
+            "50_1|COMPLETED|1765000000|1765000010|00:00:10\n"
+            "50_2|FAILED|1765000000|1765000020|00:00:20\n"
+        )
+        result = query_job_states(run, ["50"])
+        assert result["50"].status == "FAILED"
+
+    def test_array_parent_with_pending_range_is_pending(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner(
+            "50_1|COMPLETED|1765000000|1765000010|00:00:10\n"
+            "50_[2-5]|PENDING|Unknown|Unknown|00:00:00\n"
+        )
+        assert query_job_states(run, ["50"])["50"].status == "PENDING"
+
+    @pytest.mark.parametrize("rc", [1, 127])
+    def test_non_zero_exit_raises_unavailable(self, rc: int) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner("", rc=rc, stderr="slurmdbd: connection refused")
+        with pytest.raises(SchedulerUnavailableError) as exc:
+            query_job_states(run, ["10"])
+        assert "connection refused" in exc.value.detail
+
+    def test_no_ids_makes_no_call(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, calls = self._runner("")
+        assert query_job_states(run, []) == {}
+        assert calls == []
+
+    def test_large_batches_are_chunked(self) -> None:
+        from srunx.slurm.accounting import STATE_QUERY_CHUNK, query_job_states
+
+        run, calls = self._runner("")
+        ids = [str(i) for i in range(1, STATE_QUERY_CHUNK + 2)]
+        query_job_states(run, ids)
+        assert len(calls) == 2
