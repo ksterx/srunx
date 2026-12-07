@@ -148,8 +148,8 @@ def _build_web_executor_factory_provider() -> ExecutorFactoryProvider:
         except (ValueError, ConfigError) as exc:
             raise SweepRecoveryRefused(str(exc)) from exc
         mounts: tuple[MountConfig, ...] = tuple(spec.mounts)
-        # Same sizing as a new sweep: one pooled client per job each running
-        # cell monitors at once.
+        # Same sizing as a new sweep: one session per job each running cell
+        # executes at once.
         pool = SlurmSSHExecutorPool(
             spec,
             callbacks=[],

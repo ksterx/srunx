@@ -180,7 +180,7 @@ def _execute_workflow(
         # manager closes any SSH pool on exit. Validation / dry-run /
         # sweep / single-run all branch inside this scope so every path
         # sees the same executor_factory + submission_context.
-        # Every job a run (or sweep cell) monitors holds a pooled SSH client.
+        # A session per job each running run (or sweep cell) executes at once.
         pool_size = executor_pool_size(
             len(workflow_data.get("jobs") or []),
             parallel_runs=sweep_spec.max_parallel if sweep_spec is not None else 1,

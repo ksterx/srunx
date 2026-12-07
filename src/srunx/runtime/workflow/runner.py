@@ -59,20 +59,21 @@ class _NoRunRow(Exception):
     """``create_cli_workflow_run`` could not create the row (DB outage)."""
 
 
-#: Jobs one run executes at once (its job thread pool). Each holds an executor
-#: lease from submission until it ends: the monitor loop polls through it.
+#: Jobs one run executes at once (its job thread pool).
 MAX_PARALLEL_JOBS = 8
-#: Most executor leases (SSH sessions) :func:`executor_pool_size` asks for.
+#: Most SSH sessions :func:`executor_pool_size` asks for.
 EXECUTOR_POOL_CAP = 32
 
 
 def executor_pool_size(job_count: int, *, parallel_runs: int = 1) -> int:
-    """Pool size that lets *parallel_runs* runs of a *job_count*-job workflow
-    hold a lease for every job they monitor at once.
+    """Pool size for *parallel_runs* concurrent runs of a *job_count*-job
+    workflow: one SSH session per job they execute at once.
 
-    A smaller pool makes a ready job wait for another job to end and fail
-    once the pool's lease timeout passes. Capped at :data:`EXECUTOR_POOL_CAP`;
-    the SSH pool opens sessions only on demand, so the size is a ceiling.
+    The SSH pool checks a session out per remote operation (``sbatch``,
+    one status poll, ``scancel``), not for a job's lifetime, so a run
+    needing more than this only waits briefly for a free session (#269).
+    Capped at :data:`EXECUTOR_POOL_CAP`; the pool opens sessions only on
+    demand, so the size is a ceiling.
     """
     per_run = max(1, min(MAX_PARALLEL_JOBS, job_count))
     return max(1, min(per_run * max(1, parallel_runs), EXECUTOR_POOL_CAP))

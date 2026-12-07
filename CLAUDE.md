@@ -836,8 +836,13 @@ Constraints:
 - Cell count capped at 1000 (safety valve; SLURM MaxSubmitJobs is typically ~4096).
 - `fail_fast` defaults to false; one cell failing does not abort peers.
 - Web UI + MCP sweep submissions can route through the configured SSH adapter
-  via a per-sweep `SlurmSSHExecutorPool` (capped at `min(max_parallel, 8)`
-  pooled connections); the pool is closed when the orchestrator returns.
+  via a per-sweep `SlurmSSHExecutorPool` (sized by `executor_pool_size`,
+  at most 32 sessions); the pool is closed when the orchestrator returns.
+  A job holds a pooled session only for each remote operation (`sbatch`,
+  one status poll, `scancel`, a log read), not while it waits between
+  polls, so a sweep with more running jobs than sessions only queues
+  briefly (#269). A poll that finds no free session within the 30 s lease
+  timeout is skipped (the job keeps running and is polled again).
   MCP tools always take an explicit `cluster` argument — MCP never reads
   `$SRUNX_CLUSTER`, the project's `cluster`, or `default_cluster`. The
   orchestrator's default `executor_factory=None` preserves local-SLURM

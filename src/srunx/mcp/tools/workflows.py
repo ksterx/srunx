@@ -771,7 +771,7 @@ def _prepare_launch(
     if profile is not None:
         from srunx.runtime.workflow.runner import executor_pool_size
 
-        # Every job a cell monitors holds a pooled client until it ends.
+        # A session per job each running cell executes at once (a ceiling).
         pool_size = executor_pool_size(
             len(prepared.workflow_data.get("jobs") or []),
             parallel_runs=sweep_spec.max_parallel if sweep_spec else 1,
