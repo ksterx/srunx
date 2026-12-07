@@ -27,6 +27,7 @@ from pathlib import Path
 from srunx.common.config import SyncDefaults
 from srunx.common.logging import get_logger
 from srunx.ssh.core.config import MountConfig, ServerProfile
+from srunx.sync import gitignore
 from srunx.sync.errors import SyncAbortedError
 from srunx.sync.lock import acquire_sync_lock
 from srunx.sync.mount_helpers import (
@@ -96,6 +97,34 @@ def is_dirty_git_worktree(path: Path) -> tuple[bool, str]:
     if len(lines) > 3:
         summary += f", … (+{len(lines) - 3} more)"
     return True, summary
+
+
+def _gitignore_notice(profile_name: str, mount: MountConfig) -> str | None:
+    """Name the git-ignored paths auto-sync skipped, once per target.
+
+    Auto-sync runs on every submission, so repeating the list each time would
+    be noise; the first sync to a ``(cluster, remote)`` target that skips
+    anything explains it, and later ones stay quiet. git is queried again here
+    rather than threading the push's own list through
+    :func:`sync_mount_by_name`, and only until the notice has been shown.
+
+    Never raises: the files have already landed, and a notice that cannot be
+    produced must not fail the submission.
+    """
+    if not mount.gitignore:
+        return None
+    try:
+        if gitignore.notice_shown(profile_name, mount.remote):
+            return None
+        skipped = gitignore.ignored_paths(mount.local) or []
+        if not skipped or not gitignore.claim_notice(profile_name, mount.remote):
+            return None
+    except Exception as exc:  # noqa: BLE001 — informational only
+        logger.debug(
+            "Could not build the git-ignore notice for '{}': {}", mount.name, exc
+        )
+        return None
+    return f"Mount '{mount.name}': {gitignore.summarize(skipped)}"
 
 
 @contextlib.contextmanager
@@ -255,6 +284,11 @@ def mount_sync_session(
             # Verification passed (or was not requested), so the remote really
             # does hold what was sent — only now is it honest to record it.
             record_upload(record_client, mount, mirrored=False, before=before)
+
+            notice = _gitignore_notice(profile_name, mount)
+            if notice is not None:
+                logger.warning(notice)
+                warnings.append(notice)
 
             # Stamp the marker AFTER a successful sync so a failed
             # rsync doesn't claim ownership for a tree we couldn't

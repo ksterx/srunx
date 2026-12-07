@@ -57,6 +57,7 @@ __all__ = [
     "claim_notice",
     "exclude_file",
     "ignored_paths",
+    "notice_shown",
     "rsync_excludes",
     "summarize",
 ]
@@ -241,13 +242,20 @@ def _notice_path() -> Path:
     return paths.state_dir() / "gitignore-notices.json"
 
 
+def notice_shown(cluster: str, remote: str) -> bool:
+    """Whether auto-sync already explained the filter for this target."""
+    return remote in read_json(_notice_path()).get(cluster, [])
+
+
 def claim_notice(cluster: str, remote: str) -> bool:
     """Return True the first time this is called for a ``(cluster, remote)`` target.
 
     Lets auto-sync explain the filter once per target and then stay quiet.
-    Remembered in the state dir next to the approved sync targets.
+    Remembered in the state dir next to the approved sync targets; the
+    check-and-record runs under the file's lock, so two concurrent syncs do not
+    both print it.
     """
-    if remote in read_json(_notice_path()).get(cluster, []):
+    if notice_shown(cluster, remote):
         return False
     claimed = False
 

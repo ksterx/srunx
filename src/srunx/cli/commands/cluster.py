@@ -473,6 +473,7 @@ def sync_cluster(
                         delete=delete,
                         dry_run=dry_run,
                         itemize=dry_run,
+                        gitignore=target.gitignore,
                     )
                 if result.returncode == 0 and not dry_run and not pull:
                     record_upload(rsync, target, mirrored=delete, before=before)
@@ -493,6 +494,12 @@ def sync_cluster(
                 if result.stdout
                 else "[dim]No changes needed[/dim]"
             )
+        if result.gitignored:
+            from rich.markup import escape
+
+            from srunx.sync.gitignore import summarize
+
+            console.print(f"[yellow]{escape(summarize(result.gitignored))}[/yellow]")
         console.print(f"[green]Sync complete: {target.name}[/green]")
 
 
