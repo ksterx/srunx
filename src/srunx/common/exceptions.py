@@ -130,19 +130,22 @@ class SchedulerCommandDeniedError(SchedulerUnavailableError):
 def denied_reason(command: str, output: str, exit_code: int | None) -> str | None:
     """The line saying *command* was refused to the user, or ``None``.
 
-    A denial is exit 126 (the shell found the file but cannot execute it),
-    SLURM's ``Access/permission denied``, or a ``Permission denied`` line that
-    names *command*. Other ``Permission denied`` lines (e.g. a login profile
-    sourcing an unreadable file) do not count: the command itself may have
-    failed for another reason.
+    Any command counts as denied when its binary cannot be executed: exit
+    126 from the shell, or a ``<command>: Permission denied`` line (e.g.
+    ``/usr/bin/sinfo: Permission denied``). SLURM's ``Access/permission
+    denied`` counts only for the capacity commands (``sinfo``): for others
+    it is about one object, such as another user's job in ``scancel``, not
+    about the command. Other ``Permission denied`` lines (e.g. a login
+    profile sourcing an unreadable file) do not count either.
     """
     if exit_code == 0:
         return None
+    name = command.lower()
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     for line in lines:
         lowered = line.lower()
-        if "access/permission denied" in lowered or (
-            "permission denied" in lowered and command.lower() in lowered
+        if f"{name}: permission denied" in lowered or (
+            name in _CAPACITY_COMMANDS and "access/permission denied" in lowered
         ):
             return line[:300]
     if exit_code == 126:

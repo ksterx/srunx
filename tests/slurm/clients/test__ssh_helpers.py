@@ -49,3 +49,14 @@ class TestRunSlurmCmd:
             _run_slurm_cmd(client, "sinfo -o '%P' --noheader")
         assert not isinstance(info.value, SchedulerCommandDeniedError)
         assert "Remote command failed (1)" in str(info.value)
+
+    def test_access_denied_on_another_users_job_stays_plain(self) -> None:
+        """``scancel`` of a job the user may not touch keeps the old error."""
+        stderr = (
+            "scancel: error: Kill job error on job id 1234: Access/permission denied\n"
+        )
+        client = fake_client(stderr=stderr, exit_code=1)
+        with pytest.raises(RuntimeError) as info:
+            _run_slurm_cmd(client, "scancel 1234")
+        assert not isinstance(info.value, SchedulerCommandDeniedError)
+        assert str(info.value) == f"Remote command failed (1): {stderr.strip()}"

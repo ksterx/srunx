@@ -46,11 +46,29 @@ class TestDeniedReason:
             "sinfo: Permission denied"
         )
 
-    def test_slurm_access_denied(self) -> None:
+    def test_slurm_access_denied_for_sinfo(self) -> None:
         from srunx.common.exceptions import denied_reason
 
-        stderr = "slurm_load_node error: Access/permission denied\n"
-        assert denied_reason("scontrol", stderr, 1) == stderr.strip()
+        stderr = "sinfo: error: slurm_load_partitions: Access/permission denied\n"
+        assert denied_reason("sinfo", stderr, 1) == stderr.strip()
+
+    def test_per_object_access_denied_is_not_a_command_denial(self) -> None:
+        """SLURM refusing one job (e.g. another user's) is not a denied binary."""
+        from srunx.common.exceptions import denied_reason
+
+        scancel = (
+            "scancel: error: Kill job error on job id 1234: Access/permission denied\n"
+        )
+        assert denied_reason("scancel", scancel, 1) is None
+        scontrol = "slurm_load_jobs error: Access/permission denied\n"
+        assert denied_reason("scontrol", scontrol, 1) is None
+
+    def test_unexecutable_binary_is_denied_for_any_command(self) -> None:
+        from srunx.common.exceptions import denied_reason
+
+        stderr = "bash: line 1: /usr/bin/scancel: Permission denied\n"
+        assert denied_reason("scancel", stderr, 1) == stderr.strip()
+        assert denied_reason("squeue", "", 126) == "exit 126 (command not executable)"
 
     def test_unrelated_permission_denied_is_not_a_denial(self) -> None:
         """A login-profile line about another file does not deny ``sinfo``."""
