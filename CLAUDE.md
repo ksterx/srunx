@@ -515,16 +515,34 @@ context (`submit_in_context`), so they see the same active config.
   loops, and in sweep cells. A worker that stops on cancel scancels every job
   it submitted.
 - **Run locks** (`runtime/workflow/run_lock.py`): an `flock` on
-  `<state_dir>/locks/run-<kind>-<id>.lock` owned by the process running an MCP
-  run, taken under the creation lock before the rows are visible. A
-  non-terminal run whose lock is free is `orphaned: true` (process died; jobs
-  already submitted may still run; plain runs are not resumed). `orphaned:
-  null` means the run never had a lock (CLI / Web runs). A handled worker
-  failure marks the run `failed` before the lock is released, so it is not
-  reported as orphaned.
+  `<state_dir>/locks/run-<kind>-<id>.lock` (one file per run, kept after the
+  run ends) owned by the process running the run, taken under the creation
+  lock before the rows are visible; if it cannot be taken the new rows are
+  finalized `failed` before the creation lock is released. Every plain run and
+  sweep has one, whichever surface started it: the MCP worker, the CLI
+  (`WorkflowRunner.run` for a row it creates itself, after validating the job
+  selection; `SweepOrchestrator.run` / `materialize_owned`), the Web sweep
+  task, and for a Web plain run the Web process's `RUN_LOCK_KEEPER`
+  (`web/run_ownership.py`), which releases it once the poller has finalized
+  the row. A Web process that runs no active-watch poller
+  (`SRUNX_DISABLE_POLLER=1`, `SRUNX_DISABLE_ACTIVE_WATCH_POLLER=1`,
+  `uvicorn --reload`) releases a Web plain run's lock right after submission
+  instead; at startup a Web process whose poller runs adopts unfinished Web
+  plain runs with an open watch. Helpers: `runtime/workflow/ownership.py`. An
+  owner finalizes the row before it releases the lock (an exception ends the
+  run `failed`, a cancel `cancelled`; a failed status write is retried 3
+  times), so a non-terminal run whose lock is free is `orphaned: true`: its
+  process died, was interrupted with Ctrl+C, or the Web server stopped, and
+  jobs already submitted may still run. A CLI / MCP plain run is then not
+  resumed; a sweep may be resumed by the reconciler. For a Web plain run it
+  means no Web process holds the run: a polling Web process may still
+  finalize it through its open watch. `orphaned: null` means the run never
+  had a lock (created before run locks, or a sweep cell, which is owned
+  through its sweep).
 - **Reconciler rule:** `SweepReconciler` resumes a sweep only if it wins the
   sweep's run lock (non-blocking, under the creation lock) and holds it for
-  the resumed run's lifetime; a live MCP sweep is never resumed.
+  the resumed run's lifetime; a live sweep (CLI, Web or MCP) is never resumed,
+  and one whose process died is.
 - **Held mounts:** the registry records mounts held by background runs from
   lock acquisition to release; `submit_job` / `sync_files` / another
   `run_workflow` on a held mount return `mount_busy` with `held_by` at once

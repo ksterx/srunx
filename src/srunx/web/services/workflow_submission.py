@@ -51,9 +51,12 @@ from srunx.runtime.rendering import (
     render_workflow_for_submission,
 )
 from srunx.runtime.sweep.state_service import WorkflowRunStateService
+from srunx.runtime.workflow.ownership import create_owned_run, finalize_after
+from srunx.runtime.workflow.run_lock import RunLock
 from srunx.runtime.workflow.runner import WorkflowRunner
 from srunx.slurm.clients.ssh import SlurmSSHClient
 
+from ..run_ownership import RUN_LOCK_KEEPER
 from ..schemas.workflows import WorkflowRunRequest
 from ._submission_common import (
     MountScriptRejectedError,
@@ -459,7 +462,54 @@ class WorkflowSubmissionService:
         Caller has already resolved the YAML path (via
         :meth:`WorkflowStorageService.find_yaml`), validated the name
         regex, and confirmed ``run_opts.sweep is None``.
+
+        The run row is created with its run lock held (see
+        :mod:`srunx.web.run_ownership`). On success, when this process runs
+        the active-watch poller (``app.state.follows_web_runs``, set by the
+        lifespan) the lock goes to :data:`RUN_LOCK_KEEPER`, which releases
+        it once the poller has finalized the run; otherwise nothing here
+        advances the run, so the lock is released at once and the run reads
+        as orphaned until a polling Web process adopts it. On an error the
+        run is finalized ``failed`` first, then the lock is released.
         """
+        owned: list[tuple[int, RunLock]] = []
+        try:
+            response = await self._run(
+                name=name,
+                mount=mount,
+                yaml_path=yaml_path,
+                run_opts=run_opts,
+                adapter=adapter,
+                conn=conn,
+                owned=owned,
+            )
+        except BaseException as exc:
+            for run_id, lock in owned:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(
+                        finalize_after, "workflow", run_id, exc
+                    )
+                lock.release()
+            raise
+        follows = bool(getattr(request.app.state, "follows_web_runs", False))
+        for _run_id, lock in owned:
+            if follows:
+                RUN_LOCK_KEEPER.keep(lock)
+            else:
+                lock.release()
+        return response
+
+    async def _run(
+        self,
+        *,
+        name: str,
+        mount: str,
+        yaml_path: Path,
+        run_opts: WorkflowRunRequest,
+        adapter: SlurmSSHClient,
+        conn: sqlite3.Connection,
+        owned: list[tuple[int, RunLock]],
+    ) -> dict[str, Any]:
         # Validate preset up-front — before mounting, rendering, and
         # sbatching. Deferring this check until post-submit means a
         # bogus preset returns 422 with jobs already queued.
@@ -499,17 +549,21 @@ class WorkflowSubmissionService:
         run_repo = WorkflowRunRepository(conn)
         watch_repo = WatchRepository(conn)
 
-        # Create run record (skip for dry runs)
+        # Create run record (skip for dry runs), owned from creation.
         run_id: int | None = None
         if not run_opts.dry_run:
-            run_id = await anyio.to_thread.run_sync(
+            created = await anyio.to_thread.run_sync(
+                create_owned_run,
+                "workflow",
                 lambda: run_repo.create(
                     workflow_name=name,
                     yaml_path=str(yaml_path),
                     args=runner.args or None,
                     triggered_by="web",
-                )
+                ),
             )
+            owned.append(created)
+            run_id = created[0]
 
         terminal = self._terminal
 
@@ -570,9 +624,9 @@ class WorkflowSubmissionService:
                 )
             )
         except HTTPException:
-            # 403 shell-script-root violation: propagate without _fail
-            # side effects (no jobs queued, no cluster state to roll
-            # back).
+            # 403 shell-script-root violation: nothing queued, nothing to
+            # roll back; :meth:`run` marks the row failed before it
+            # releases the run lock.
             raise
         except Exception as exc:
             reason = f"Script rendering failed: {exc}"

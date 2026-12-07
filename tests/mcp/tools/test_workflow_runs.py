@@ -211,7 +211,7 @@ class TestGetWorkflowRun:
         assert get_workflow_run(run_id)["orphaned"] is False
 
     def test_orphaned_null_without_lock_file(self) -> None:
-        run_id = _run("running")  # a CLI / Web run never had a run lock
+        run_id = _run("running")  # created before run locks: never had one
         result = get_workflow_run(run_id)
         assert result["orphaned"] is None
         assert result["cluster"] is None

@@ -28,6 +28,8 @@ from srunx.runtime.rendering import SubmissionRenderContext
 from srunx.runtime.sweep import CellSpec, SweepSpec
 from srunx.runtime.sweep.state_service import WorkflowRunStateService
 from srunx.runtime.workflow.control import RunControl, WorkflowCancelled
+from srunx.runtime.workflow.ownership import create_owned_run, release_when_final
+from srunx.runtime.workflow.run_lock import RunLock
 from srunx.slurm.protocols import WorkflowJobExecutorFactory
 
 # In-process registry of live orchestrators keyed by ``sweep_run_id``.
@@ -277,18 +279,34 @@ class SweepOrchestrator:
     # ------------------------------------------------------------------
 
     def run(self) -> SweepRun:
-        """Execute the sweep synchronously and return the final SweepRun."""
-        return anyio.run(self.arun)
+        """Execute the sweep synchronously and return the final SweepRun.
+
+        The sweep is owned by this call: see :meth:`materialize_owned`.
+        """
+        sweep_run_id, lock = self.materialize_owned()
+        with release_when_final("sweep", sweep_run_id, lock):
+            return anyio.run(self.arun_from_materialized, sweep_run_id)
 
     def materialize(self) -> int:
         """Expand + materialize cells synchronously; return ``sweep_run_id``.
 
         Separated from :meth:`arun` so HTTP callers can materialize
         inside the request (to obtain ``sweep_run_id``) and then spawn
-        :meth:`arun_from_materialized` as a background task.
+        :meth:`arun_from_materialized` as a background task. The caller
+        owns the sweep's run lock; :meth:`materialize_owned` takes it.
         """
         cells = self._expand_cells()
         return self._materialize(cells)
+
+    def materialize_owned(self) -> tuple[int, RunLock]:
+        """:meth:`materialize` under the run creation lock, taking the sweep's lock.
+
+        The caller runs :meth:`arun_from_materialized` and releases the lock
+        once the sweep is final (``release_when_final``), so a sweep whose
+        process died reads as orphaned and the reconciler may resume it,
+        while a live one is never resumed.
+        """
+        return create_owned_run("sweep", self.materialize)
 
     async def arun_from_materialized(self, sweep_run_id: int) -> SweepRun:
         """Run the execution loop for an already-materialized sweep.
@@ -327,12 +345,14 @@ class SweepOrchestrator:
     async def arun(self) -> SweepRun:
         """Execute the sweep with bounded concurrency.
 
-        Steps: expand → materialize → spawn N cells behind an
+        Steps: expand → materialize (owned, see :meth:`materialize_owned`)
+        → spawn N cells behind an
         ``anyio.Semaphore(min(max_parallel, cell_count))`` → return
         the final SweepRun row.
         """
-        sweep_run_id = self.materialize()
-        return await self.arun_from_materialized(sweep_run_id)
+        sweep_run_id, lock = self.materialize_owned()
+        with release_when_final("sweep", sweep_run_id, lock):
+            return await self.arun_from_materialized(sweep_run_id)
 
     async def resume_from_db(
         self,

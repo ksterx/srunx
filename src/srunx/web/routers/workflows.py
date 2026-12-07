@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from srunx.common.logging import get_logger
 from srunx.runtime.sweep import SweepSpec
 from srunx.runtime.sweep.orchestrator import SweepOrchestrator
+from srunx.runtime.workflow.run_lock import RunLock
 from srunx.runtime.workflow.runner import WorkflowRunner
 from srunx.slurm.clients.ssh import SlurmSSHClient
 from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
@@ -167,11 +168,12 @@ async def _run_sweep_background(
     orchestrator: Any,
     sweep_run_id: int,
     pool: SlurmSSHExecutorPool | None = None,
+    run_lock: RunLock | None = None,
 ) -> None:
     """Background-task shim — see :func:`run_sweep_background`."""
     from ..services.sweep_submission import run_sweep_background
 
-    await run_sweep_background(orchestrator, sweep_run_id, pool)
+    await run_sweep_background(orchestrator, sweep_run_id, pool, run_lock)
 
 
 @router.post("/{name}/run", status_code=202)

@@ -262,12 +262,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logger.warning("SweepReconciler startup pass raised", exc_info=True)
 
+    async def _adopt_web_runs_in_background() -> None:
+        try:
+            from .run_ownership import adopt_open_web_runs
+
+            adopted = await anyio.to_thread.run_sync(adopt_open_web_runs)
+            if adopted:
+                logger.info("Following {} unfinished Web run(s)", len(adopted))
+        except Exception:
+            logger.warning("Web run adoption raised", exc_info=True)
+
     # 5. Background pollers. All skipped in --reload dev mode or when
     # SRUNX_DISABLE_POLLER=1. Each poller is also individually toggleable.
     supervisor: PollerSupervisor | None = None
+    adopt_web_runs = False
     if should_start_pollers():
         pollers: list[Poller] = []
         if os.environ.get("SRUNX_DISABLE_ACTIVE_WATCH_POLLER") != "1":
+            # This process's poller finalizes Web plain runs, so it owns
+            # the unfinished ones nobody else holds (see run_ownership).
+            adopt_web_runs = True
             # Watches are grouped by ``scheduler_key``; the registry builds
             # (and caches) a handle per cluster on demand.
             from srunx.transport.registry import TransportRegistry
@@ -354,9 +368,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         async with anyio.create_task_group() as tg:
             app.state.task_group = tg
+            # Whether this process's poller finalizes Web plain runs, so
+            # their run locks are worth keeping here (see run_ownership).
+            app.state.follows_web_runs = adopt_web_runs
             app.state.poller_supervisor = supervisor
             if should_start_pollers():
                 tg.start_soon(_resume_sweeps_in_background, reconciler_provider)
+            if adopt_web_runs:
+                tg.start_soon(_adopt_web_runs_in_background)
             if supervisor is not None:
                 tg.start_soon(supervisor.start_all)
             yield
@@ -367,6 +386,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     logger.warning("Poller shutdown raised", exc_info=True)
             tg.cancel_scope.cancel()
     finally:
+        # This process stops following its Web runs: an unfinished one
+        # now reads as orphaned until another Web process adopts it.
+        from .run_ownership import RUN_LOCK_KEEPER
+
+        RUN_LOCK_KEEPER.release_all()
         # Release the TransportRegistry first so any SSH pools it
         # created (outside the seeded startup adapter) get closed
         # before we drop the startup adapter below. ``close()`` is

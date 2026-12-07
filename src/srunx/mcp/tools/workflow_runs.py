@@ -2,9 +2,10 @@
 
 ``get_workflow_run`` / ``list_workflow_runs`` read srunx's own SQLite (every
 run srunx recorded, whichever surface started it). ``orphaned`` comes from
-the run lock: a non-terminal run whose lock nobody holds has no live owner
-(its process died); runs started outside MCP have no lock file and report
-``orphaned: null``.
+the run lock, which every plain run and sweep holds from creation (MCP, CLI
+and Web): a non-terminal run whose lock nobody holds has no live owner (its
+process died). Runs created before run locks existed, and sweep cells (owned
+through their sweep), have no lock file and report ``orphaned: null``.
 
 ``cancel_workflow_run`` first checks the caller's ``cluster`` against the
 run's recorded target and changes nothing on a mismatch; then it stops an
@@ -176,10 +177,17 @@ def get_workflow_run(run_id: int, kind: str = "workflow") -> dict[str, Any]:
     (``name``, ``job_id``, ``status``), a sweep adds ``cells`` (each with its
     own ``jobs``) and the ``cell_count`` / ``cells_*`` counters.
     ``orphaned`` is ``true`` when the run is not finished but no process
-    owns it any more (it died; jobs already submitted may still run on the
-    cluster, see ``jobs``, and nothing resumes it), ``false`` when owned or
-    finished, ``null`` when the run never had an owner lock (started from
-    the CLI or Web UI). ``in_process`` is ``true`` while this server is
+    holds its run lock (its process died or was interrupted; jobs already
+    submitted may still run on the cluster, see ``jobs``). A plain run from
+    the CLI or MCP is then not resumed by anything; a sweep may be resumed
+    by a Web server's reconciler when one starts. For a Web plain run it
+    means no Web process currently holds the run: its jobs were all
+    submitted at start, and a Web process whose poller runs may still
+    finalize it through its open watch (and takes the run over when it
+    starts). ``false`` when owned or finished, ``null`` when the run never
+    had an owner lock (created by an srunx version before run locks, or a
+    sweep cell, which its sweep owns). Lock files are kept per run in
+    ``<state_dir>/locks/``. ``in_process`` is ``true`` while this server is
     executing the run.
     """
     try:
