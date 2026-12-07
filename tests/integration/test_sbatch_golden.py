@@ -68,7 +68,13 @@ def _invoke(*args: str) -> Result:
     return CliRunner().invoke(app, list(args))
 
 
+# Rich styles the error box (bold / dim) when it thinks it writes to a
+# terminal, e.g. under GitHub Actions; NO_COLOR removes colours only.
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def _normalize(text: str, tmp_path: Path) -> str:
+    text = _ANSI.sub("", text)
     cfg = str(paths.user_config_path())
     text = text.replace(cfg, "<USER_CONFIG>")
     text = text.replace(str(tmp_path.resolve()), "<TMP>").replace(

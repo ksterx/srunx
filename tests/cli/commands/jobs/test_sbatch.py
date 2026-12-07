@@ -11,6 +11,7 @@ the CLI constructed, not on any real SLURM/SSH I/O.
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -819,4 +820,7 @@ def test_invalid_request_is_reported_before_a_malformed_env(runner, tmp_path):
         ],
     )
     assert result.exit_code == 2
-    assert "not allowed via --sbatch-arg" in result.output
+    # Rich styles the error box under GitHub Actions (NO_COLOR keeps bold).
+    assert "not allowed via --sbatch-arg" in re.sub(
+        r"\x1b\[[0-9;]*m", "", result.output
+    )
