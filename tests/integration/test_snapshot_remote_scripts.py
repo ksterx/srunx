@@ -1147,3 +1147,19 @@ def test_lease_lookup_and_write_run_the_trust_checks(env: Env) -> None:
     finally:
         repo.chmod(0o700)
     assert list(_leases_dir(probe).iterdir()) == []
+
+
+def test_lease_write_failing_part_way_reports_what_was_written(env: Env) -> None:
+    store, probe, res = env.prepare_committed()
+    found = store.locate(remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha))
+    a = _external_lease(res.path, env.sha, 1)
+    b = _external_lease(res.path, env.sha, 2)
+    (_leases_dir(probe) / f"{b.lease_id}.json").mkdir()  # write_lease refuses it
+    with pytest.raises(SnapshotRemoteError) as ei:
+        store.write_leases(located=found, sha=env.sha, leases=[a, b])
+    msg = str(ei.value)
+    first = _leases_dir(probe) / f"{a.lease_id}.json"
+    assert f"lease written: {first}" in msg
+    assert "rerunning is safe" in msg
+    assert Lease.from_json(first.read_text()) == a
+    assert not (Path(probe.repo_dir) / ".lock").exists()

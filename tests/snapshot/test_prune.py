@@ -850,3 +850,34 @@ class TestExternalLeases:
         assert verdicts[0].reason == verdicts[1].reason
         assert verdicts[0].message == verdicts[1].message
         assert [x.reason for x in verdicts[0].leases] == ["job-finished"]
+
+    def test_raw_task_id_is_leased_as_its_array_and_never_stays_unknown(
+        self,
+    ) -> None:
+        # $SLURM_JOB_ID inside task 123_4 is the raw id 130. The lease-time
+        # lookup (real parser) normalises it to 123, which prune's sacct rows
+        # ("123_4") match; a lease on 130 would stay unknown forever.
+        from srunx.snapshot.job_states import parse_lease_lookup
+
+        nonce = "ab" * 8
+        out = (
+            f"__SRUNX_{nonce}_LUSER__\nalice\nRC 0\n"
+            f"__SRUNX_{nonce}_LQUEUE__\n\nRC 1\n"
+            f"__SRUNX_{nonce}_LACCT__\n123_4|clusterA|COMPLETED|alice\nRC 0\n"
+        )
+        found = parse_lease_lookup(out, nonce)
+        assert found.status == "found" and found.base_id == 123
+        assert found.cluster is not None
+        lease = Lease.new_external(
+            repo_id=REPO,
+            sha=SHA,
+            snapshot_path=f"{REPO_DIR}/trees/{SHA}",
+            profile="p",
+            job_id=found.base_id,
+            cluster=found.cluster,
+        ).model_copy(update={"lease_id": lid(1)})
+        sacct = [f"123_4|COMPLETED|{NOW - 5 * DAY}|clusterA"]
+        v = self._verdict(lease, [], sacct)
+        assert [x.reason for x in v.leases] == ["job-finished"]
+        v = self._verdict(lease, ["123|130|RUNNING|/w|run.sh"], [])
+        assert [x.reason for x in v.leases] == ["job-active"]

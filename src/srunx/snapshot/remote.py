@@ -580,6 +580,9 @@ def build_locate_script(*, root_expr: str, target: SnapshotTarget) -> str:
     )
 
 
+# A failure after this point may leave some leases written.
+_LEASE_WRITTEN = "printf 'lease written: %s\\n' \"$REPO/leases/$LEASE_ID.json\" >&2\n"
+
 _LEASE_BODY = r"""acquire
 if [ -L "$GITDIR" ] || [ ! -d "$GITDIR" ] || [ ! -O "$GITDIR" ]; then
   echo "$GITDIR is not a real directory owned by you (symlink or foreign owner)" >&2
@@ -617,7 +620,11 @@ def build_lease_script(
     for lease in leases:
         if lease.sha != sha or lease.state != "bound" or lease.job_id is None:
             raise ValueError(f"lease {lease.lease_id} is not a bound lease of {sha}")
-        writes += _lease_vars(lease.to_json(), lease.lease_id) + "write_lease\n"
+        writes += (
+            _lease_vars(lease.to_json(), lease.lease_id)
+            + "write_lease\n"
+            + _LEASE_WRITTEN
+        )
     return (
         _lock_preamble(
             client_host=client_host,
@@ -771,13 +778,15 @@ class RemoteSnapshotStore:
                 "<unknown>",
             )
             owner = "\n".join(ln for ln in lines if not ln.startswith("LOCK="))
-            raise SnapshotLockTimeoutError(
+            lock_error = SnapshotLockTimeoutError(
                 f"could not acquire the snapshot lock {lock} within "
                 f"{self._lock_wait}s during {what}.\n"
                 f"Lock owner:\n{owner or 'unknown'}\n"
                 "If that owner is no longer running, remove the lock by hand "
                 f"(only after confirming): rm -rf {shlex.quote(lock)}"
             )
+            lock_error.exit_code = code
+            raise lock_error
         template = (
             _EXIT_MESSAGES.get(RemoteExit(code)) if code in _KNOWN_EXITS else None
         )
@@ -791,7 +800,9 @@ class RemoteSnapshotStore:
         error: type[SnapshotError] = SnapshotRemoteError
         if code in _KNOWN_EXITS:
             error = _EXIT_ERRORS.get(RemoteExit(code), SnapshotRemoteError)
-        raise error(msg)
+        exc = error(msg)
+        exc.exit_code = code
+        raise exc
 
     @staticmethod
     def _need(values: dict[str, str], *keys: str, what: str) -> None:
@@ -960,7 +971,24 @@ class RemoteSnapshotStore:
             lock_wait=self._lock_wait,
             **self.owner(),
         )
-        out = self._run(script, timeout=LEASE_TIMEOUT, what="snapshot lease")
+        try:
+            out = self._run(script, timeout=LEASE_TIMEOUT, what="snapshot lease")
+        except SnapshotError as exc:
+            if isinstance(exc, SnapshotRemoteTimeoutError):
+                done = "some leases may already have been written"
+            elif exc.exit_code == RemoteExit.LEASE_WRITE or (
+                exc.exit_code is not None and exc.exit_code not in _KNOWN_EXITS
+            ):
+                done = (
+                    "some leases may already have been written (each one "
+                    "written is reported above as 'lease written')"
+                )
+            else:  # failed before the first write: nothing was written
+                raise
+            raise SnapshotRemoteError(
+                f"{exc}\n{done}; they are valid leases for verified jobs, and "
+                "rerunning is safe (it only adds duplicate leases)"
+            ) from exc
         self._need(out, "PATH", what="snapshot lease")
         return tuple(self.lease_path(located.repo_dir, x.lease_id) for x in leases)
 

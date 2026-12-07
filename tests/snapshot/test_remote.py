@@ -763,3 +763,75 @@ class TestStoreLease:
             make_store(shell).write_leases(
                 located=located(), sha=SHA, leases=[bound_lease()]
             )
+
+
+class TestLeasePartialWrite:
+    def test_script_reports_each_lease_on_stderr_after_writing_it(self) -> None:
+        a, b = bound_lease(1), bound_lease(2)
+        script = build_lease_script(
+            repo_dir=REPO_DIR,
+            git="/usr/bin/git",
+            sha=SHA,
+            leases=[a, b],
+            client_host=HOST,
+            client_pid=PID,
+            token=TOKEN,
+        )
+        body = script[script.index("\nacquire\n") :]
+        first = body.index("write_lease\n")
+        report = body.index("lease written: ")
+        assert first < report < body.index(f"LEASE_ID={b.lease_id}")
+        assert body.count("lease written: ") == 2
+
+    def test_write_failure_lists_what_was_written_and_says_rerun_is_safe(
+        self,
+    ) -> None:
+        stderr = (
+            f"lease written: {REPO_DIR}/leases/{'1' * 32}.json\n"
+            "refusing to overwrite lease target"
+        )
+        shell = FakeShell(done(rc=31, stderr=stderr))
+        with pytest.raises(SnapshotRemoteError) as ei:
+            make_store(shell).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease(1), bound_lease(2)]
+            )
+        msg = str(ei.value)
+        assert f"{REPO_DIR}/leases/{'1' * 32}.json" in msg
+        assert "rerunning is safe" in msg and "duplicate" in msg
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            subprocess.TimeoutExpired(cmd="ssh", timeout=1),
+            done(rc=255, stderr="connection closed"),
+        ],
+    )
+    def test_timeout_or_lost_connection_may_have_written_some(
+        self, result: Any
+    ) -> None:
+        with pytest.raises(SnapshotRemoteError) as ei:
+            make_store(FakeShell(result)).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease()]
+            )
+        assert "may already have been written" in str(ei.value)
+        assert "rerunning is safe" in str(ei.value)
+
+    @pytest.mark.parametrize(
+        ("rc", "kind"),
+        [
+            (30, SnapshotLockTimeoutError),
+            (34, SnapshotNotFoundError),
+            (32, SnapshotRemoteError),
+            (33, SnapshotRemoteError),
+        ],
+    )
+    def test_failures_before_any_write_say_nothing_was_written(
+        self, rc: int, kind: type[Exception]
+    ) -> None:
+        stderr = "LOCK=/r/x/.lock\nowner" if rc == 30 else "detail"
+        with pytest.raises(kind) as ei:
+            make_store(FakeShell(done(rc=rc, stderr=stderr))).write_leases(
+                located=located(), sha=SHA, leases=[bound_lease()]
+            )
+        assert "may already have been written" not in str(ei.value)
+        assert "rerunning is safe" not in str(ei.value)

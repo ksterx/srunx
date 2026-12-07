@@ -16,9 +16,15 @@ from srunx.domain.job_ids import base_job_id, has_positive_base
 from srunx.snapshot.errors import (
     SnapshotNotFoundError,
     SnapshotRemoteError,
+    SnapshotSchedulerUnavailableError,
     SnapshotValidationError,
 )
-from srunx.snapshot.job_states import SlurmExecute, query_job_cluster
+from srunx.snapshot.job_states import (
+    LeaseJobLookup,
+    SlurmExecute,
+    lookup_lease_job,
+    query_job_cluster,
+)
 from srunx.snapshot.lease import Lease
 from srunx.snapshot.local_git import SnapshotPlan, resolve_snapshot_id
 from srunx.snapshot.remote import (
@@ -68,11 +74,14 @@ def resolve_lease_target(spec: str, *, start: Path) -> SnapshotTarget:
 
 
 def lease_job_ids(job_ids: Sequence[str]) -> list[int]:
-    """Integer base ids to lease, in order, without duplicates.
+    """Integer ids to look up, in order, without duplicates.
 
-    Lease files store the integer base id, as ``sbatch --snapshot`` binds an
-    array: a task id (``123_4``) leases its whole array ``123``, which prune
-    keeps while any task is pending, running or requeue-able.
+    A task id (``123_4``) is looked up as its array ``123``. A plain id is
+    looked up as given; the scheduler then reports its array base id, so a raw
+    task id (``$SLURM_JOB_ID`` inside a task) is leased as its array too.
+    Lease files store that base id, as ``sbatch --snapshot`` binds an array,
+    and prune keeps the snapshot while any task is pending, running or
+    requeue-able.
     """
     if not job_ids:
         raise SnapshotValidationError("at least one job id is required")
@@ -121,6 +130,42 @@ class LeasedSnapshot:
     sha: str
     leases: tuple[Lease, ...]
     lease_paths: tuple[str, ...]
+    notes: tuple[str, ...] = ()
+
+
+def _raise_unless_all_found(lookups: dict[int, LeaseJobLookup]) -> None:
+    """Missing jobs are the caller's to fix; an unanswered lookup is an outage."""
+    missing = [str(jid) for jid, r in lookups.items() if r.status == "not_found"]
+    down = {jid: r.detail for jid, r in lookups.items() if r.status == "unavailable"}
+    reasons = "; ".join(sorted(set(down.values())))
+    unchecked = (
+        f"job(s) {', '.join(str(j) for j in down)} could not be checked ({reasons})"
+    )
+    if missing:
+        also = f"; {unchecked}" if down else ""
+        raise SnapshotNotFoundError(
+            f"job(s) {', '.join(missing)} not found on this cluster (neither "
+            f"squeue nor sacct knows it){also}; no lease was written"
+        )
+    if down:
+        raise SnapshotSchedulerUnavailableError(
+            f"the scheduler could not confirm the jobs: {unchecked}; no lease "
+            "was written. Retry when squeue and sacct answer",
+            detail=reasons,
+        )
+
+
+def _lookup_notes(base: int, res: LeaseJobLookup) -> list[str]:
+    """Hints that catch a mistyped id; neither stops the lease."""
+    notes = []
+    if res.terminal_state is not None:
+        notes.append(
+            f"job {base} has already ended ({res.terminal_state}); its lease "
+            "keeps the snapshot only until prune's --older-than has passed"
+        )
+    if res.user and res.current_user and res.user != res.current_user:
+        notes.append(f"job {base} belongs to user {res.user}, not {res.current_user}")
+    return notes
 
 
 class LeaseHandle:
@@ -267,11 +312,15 @@ class SnapshotService:
         """Lease an existing snapshot to jobs submitted outside ``sbatch --snapshot``.
 
         Everything is validated before anything is written: the job ids, the
-        snapshot (it must exist and be complete), and every job (found on this
-        cluster by the bind-time cluster lookup, whose answer is recorded). If
-        any check fails no lease is written. The leases are then written in
-        one script under the repo lock, which re-checks the snapshot and
-        refreshes its last-requested time first.
+        snapshot (it must exist and be complete), and every job (one bounded
+        squeue-then-sacct lookup per job that records its cluster and array
+        base id). A job the scheduler does not know raises
+        ``SnapshotNotFoundError``; one it could not answer for raises
+        ``SnapshotSchedulerUnavailableError``. Either way no lease is written.
+        The leases are then written in one script under the repo lock, which
+        re-checks the snapshot and refreshes its last-requested time first.
+        ``notes`` carries hints (array normalisation, an ended job, another
+        user's job) that do not stop the lease.
         """
         self._check_root()
         base_ids = lease_job_ids(job_ids)
@@ -281,39 +330,45 @@ class SnapshotService:
                 "no lease was written"
             )
         located = self._store.locate(target)
-        clusters: dict[int, str] = {}
-        missing: list[int] = []
-        for jid in base_ids:
-            cluster = query_job_cluster(jid, self._slurm_execute)
-            if cluster is None:
-                missing.append(jid)
-            else:
-                clusters[jid] = cluster
-        if missing:
-            raise SnapshotNotFoundError(
-                f"job(s) {', '.join(str(j) for j in missing)} not found on this "
-                "cluster (neither squeue nor sacct reported its Slurm cluster); "
-                "no lease was written"
-            )
+        lookups = {jid: lookup_lease_job(jid, self._slurm_execute) for jid in base_ids}
+        _raise_unless_all_found(lookups)
+        notes = [
+            f"{raw.strip()} leases its whole array {base_job_id(raw.strip())}"
+            for raw in dict.fromkeys(job_ids)
+            if "_" in raw
+        ]
+        found: dict[int, LeaseJobLookup] = {}
+        for jid, res in lookups.items():
+            assert res.base_id is not None and res.cluster is not None
+            if res.base_id != jid:
+                notes.append(
+                    f"job {jid} is a task of array {res.base_id}; the lease is "
+                    f"for the whole array {res.base_id}"
+                )
+            found.setdefault(res.base_id, res)
+        for base, res in found.items():
+            notes.extend(_lookup_notes(base, res))
         leases = tuple(
             Lease.new_external(
                 repo_id=target.repo_id,
                 sha=target.sha,
                 snapshot_path=located.path,
                 profile=self._profile_name,
-                job_id=jid,
-                cluster=clusters[jid],
+                job_id=base,
+                cluster=res.cluster,
             )
-            for jid in base_ids
+            for base, res in found.items()
+            if res.cluster is not None
         )
         paths = self._store.write_leases(located=located, sha=target.sha, leases=leases)
-        logger.debug("Leased {} to job(s) {}", located.path, base_ids)
+        logger.debug("Leased {} to job(s) {}", located.path, list(found))
         return LeasedSnapshot(
             path=located.path,
             repo_id=target.repo_id,
             sha=target.sha,
             leases=leases,
             lease_paths=paths,
+            notes=tuple(notes),
         )
 
     @contextmanager

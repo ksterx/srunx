@@ -168,6 +168,160 @@ def query_job_cluster(job_id: int, execute: SlurmExecute | None) -> str | None:
     )
 
 
+# ``timeout`` exits 124 (137 when it had to KILL): the command did not answer.
+_TIMEOUT_RCS = frozenset({124, 137})
+_USER_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def build_lease_lookup_command(job_id: int, nonce: str) -> str:
+    """Lease-time lookup of one job: owner of the session, queue, accounting.
+
+    Like :func:`build_cluster_command` (one bounded attempt each), but it also
+    asks for the array base id, the state and the owner, so a raw array-task
+    id can be normalised and "not found" told apart from "could not ask".
+    """
+    if not _NONCE_RE.fullmatch(nonce):
+        raise ValueError(f"invalid nonce: {nonce!r}")
+    jid = int(job_id)
+    width = CLUSTER_FIELD_WIDTH
+    return "; ".join(
+        (
+            _section(nonce, "LUSER", "id -un"),
+            _section(
+                nonce,
+                "LQUEUE",
+                _bounded(
+                    f"squeue -h -j {jid} -O ArrayJobID:64,Cluster:{width},"
+                    "State:64,UserName:64"
+                ),
+            ),
+            _section(
+                nonce,
+                "LACCT",
+                _bounded(f"sacct -n -P -X -j {jid} -o JobID,Cluster,State,User"),
+            ),
+        )
+    )
+
+
+@dataclass(frozen=True)
+class LeaseJobLookup:
+    """What the scheduler said about one job a lease is requested for."""
+
+    status: Literal["found", "not_found", "unavailable"]
+    base_id: int | None = None  # array base id (the job id itself otherwise)
+    cluster: str | None = None
+    terminal_state: str | None = None  # set when every row has ended
+    user: str | None = None  # owner, when every row agrees
+    current_user: str | None = None  # the account that asked
+    detail: str = ""
+
+
+def _lookup_unavailable(detail: str) -> LeaseJobLookup:
+    return LeaseJobLookup("unavailable", detail=detail)
+
+
+def _single(values: set[str], pattern: re.Pattern[str]) -> str | None:
+    if len(values) != 1:
+        return None
+    (only,) = values
+    return only if pattern.fullmatch(only) else None
+
+
+def _lookup_from_rows(
+    rows: Sequence[tuple[int | None, str, str, str]], source: str, current: str | None
+) -> LeaseJobLookup:
+    """*rows* are ``(base id, cluster, state, user)``; one job, one cluster, or unavailable."""
+    bases = {r[0] for r in rows}
+    if None in bases or len(bases) != 1:
+        return _lookup_unavailable(f"{source} rows name more than one job")
+    (base,) = bases
+    cluster = _single({r[1] for r in rows}, CLUSTER_NAME_RE)
+    if cluster is None:
+        return _lookup_unavailable(f"{source} did not report a single cluster name")
+    states = [r[2] for r in rows]
+    terminal = None
+    if states and all(st in TERMINAL_STATES for st in states):
+        terminal = next((st for st in states if st != "COMPLETED"), "COMPLETED")
+    return LeaseJobLookup(
+        "found",
+        base_id=base,
+        cluster=cluster,
+        terminal_state=terminal,
+        user=_single({r[3] for r in rows}, _USER_RE),
+        current_user=current,
+        detail=f"found by {source}",
+    )
+
+
+def parse_lease_lookup(stdout: str, nonce: str) -> LeaseJobLookup:
+    """Judge :func:`build_lease_lookup_command` output.
+
+    ``not_found`` needs positive evidence: the queue did not list the job (an
+    error exit or no row, but not a timeout) and accounting answered with no
+    row. Anything else that does not identify exactly one job on exactly one
+    cluster is ``unavailable``.
+    """
+    sections = _split_sections(stdout, nonce)
+    user_body, user_rc = sections.get("LUSER", ([], None))
+    current = None
+    if user_rc == 0:
+        current = _single({ln.strip() for ln in user_body if ln.strip()}, _USER_RE)
+    if "LQUEUE" not in sections or "LACCT" not in sections:
+        return _lookup_unavailable("the scheduler output is incomplete")
+
+    q_body, q_rc = sections["LQUEUE"]
+    if q_rc == 0:
+        q_rows = [ln.split() for ln in q_body if ln.strip()]
+        if q_rows:
+            if any(len(r) != 4 or not _DIGITS_RE.fullmatch(r[0]) for r in q_rows):
+                return _lookup_unavailable("squeue output could not be parsed")
+            return _lookup_from_rows(
+                [(int(r[0]), r[1], r[2], r[3]) for r in q_rows], "squeue", current
+            )
+
+    a_body, a_rc = sections["LACCT"]
+    if a_rc is None:
+        return _lookup_unavailable("sacct gave no exit status")
+    if a_rc in _TIMEOUT_RCS:
+        return _lookup_unavailable("sacct timed out")
+    if a_rc != 0:
+        return _lookup_unavailable(f"sacct failed (exit {a_rc})")
+    a_rows = [ln.split("|") for ln in a_body if ln.strip()]
+    if not a_rows:
+        if q_rc is None or q_rc in _TIMEOUT_RCS:
+            return _lookup_unavailable(
+                "squeue did not answer and accounting has no record of the job"
+            )
+        return LeaseJobLookup(
+            "not_found",
+            current_user=current,
+            detail="neither squeue nor sacct knows the job",
+        )
+    if any(len(r) != _SACCT_FIELDS for r in a_rows):
+        return _lookup_unavailable("sacct output could not be parsed")
+    return _lookup_from_rows(
+        [(_base_id(r[0]), r[1], _sacct_state(r[2]), r[3]) for r in a_rows],
+        "sacct",
+        current,
+    )
+
+
+def lookup_lease_job(job_id: int, execute: SlurmExecute | None) -> LeaseJobLookup:
+    """Ask the scheduler about one job before leasing a snapshot to it. Never raises."""
+    if execute is None:
+        return _lookup_unavailable("no SLURM command runner is available")
+    nonce = secrets.token_hex(8)
+    try:
+        stdout, _stderr, code = execute(build_lease_lookup_command(job_id, nonce))
+    except Exception as exc:  # noqa: BLE001 - reported as unavailable
+        logger.debug("lease lookup for job {} failed: {}", job_id, exc)
+        return _lookup_unavailable(f"the scheduler query could not run: {exc}")
+    if code != 0:
+        return _lookup_unavailable(f"the scheduler query failed (exit {code})")
+    return parse_lease_lookup(stdout, nonce)
+
+
 @dataclass(frozen=True)
 class QueueRow:
     array_job_id: int  # %F

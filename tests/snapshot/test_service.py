@@ -446,7 +446,10 @@ def test_commit_failure_without_push_failure_is_unchanged() -> None:
 
 # ------------------------------------------------------- lease_jobs (#253)
 
-from srunx.snapshot.errors import SnapshotNotFoundError  # noqa: E402
+from srunx.snapshot.errors import (  # noqa: E402
+    SnapshotNotFoundError,
+    SnapshotSchedulerUnavailableError,
+)
 from srunx.snapshot.service import (  # noqa: E402
     lease_job_ids,
     resolve_lease_target,
@@ -455,17 +458,35 @@ from srunx.snapshot.service import (  # noqa: E402
 TARGET = SnapshotTarget(repo_id="proj-0123456789ab", sha=SHA)
 
 
-def _per_job_runner(known: dict[int, str]) -> SlurmExecute:
-    """Answers the cluster lookup for *known* job ids, nothing for the rest."""
+def _lease_runner(
+    answers: dict[int, str | tuple[str, int, str, int]],
+    *,
+    calls: list[int] | None = None,
+    me: str = "alice",
+) -> SlurmExecute:
+    """Answers the lease lookup per job id.
+
+    A str value is the squeue row (``"<base> <cluster> <state> <user>"``); a
+    tuple is ``(squeue body, squeue rc, sacct body, sacct rc)``. Unknown ids
+    get "squeue error, empty accounting" (not found).
+    """
 
     def run(cmd: str) -> tuple[str, str, int]:
-        n = re.search(r"__SRUNX_([0-9a-f]+)_CLUSTERQ__", cmd)
+        n = re.search(r"__SRUNX_([0-9a-f]+)_LQUEUE__", cmd)
         jid = re.search(r"squeue -h -j (\d+) ", cmd)
         assert n and jid
-        rows = known.get(int(jid.group(1)), "")
+        job = int(jid.group(1))
+        if calls is not None:
+            calls.append(job)
+        ans = answers.get(job, ("", 1, "", 0))
+        if isinstance(ans, str):
+            ans = (ans, 0, "", 0)
+        q, q_rc, a, a_rc = ans
+        tag = n.group(1)
         return (
-            f"__SRUNX_{n.group(1)}_CLUSTERQ__\n{rows}\nRC 0\n"
-            f"__SRUNX_{n.group(1)}_CLUSTERA__\n{rows}\nRC 0\n",
+            f"__SRUNX_{tag}_LUSER__\n{me}\nRC 0\n"
+            f"__SRUNX_{tag}_LQUEUE__\n{q}\nRC {q_rc}\n"
+            f"__SRUNX_{tag}_LACCT__\n{a}\nRC {a_rc}\n",
             "",
             0,
         )
@@ -512,7 +533,13 @@ class TestLeaseJobs:
     def test_writes_bound_external_leases_with_the_looked_up_cluster(self) -> None:
         store = FakeStore()
         service = make_service(
-            store, slurm_execute=_per_job_runner({123: "clusterA", 7: "clusterA"})
+            store,
+            slurm_execute=_lease_runner(
+                {
+                    123: "123 clusterA RUNNING alice",
+                    7: "7 clusterA PENDING alice",
+                }
+            ),
         )
         result = service.lease_jobs(TARGET, ["123_4", "7", "123"])
         assert store.calls == ["locate", "write_leases"]
@@ -530,25 +557,78 @@ class TestLeaseJobs:
 
     def test_one_unknown_job_writes_no_lease_at_all(self) -> None:
         store = FakeStore()
-        service = make_service(store, slurm_execute=_per_job_runner({1: "c"}))
+        service = make_service(
+            store, slurm_execute=_lease_runner({1: "1 c RUNNING alice"})
+        )
         with pytest.raises(SnapshotNotFoundError, match="job\\(s\\) 2, 3 not found"):
             service.lease_jobs(TARGET, ["1", "2", "3"])
         assert "write_leases" not in store.calls
 
-    def test_failed_lookup_counts_as_not_found(self) -> None:
+    def test_scheduler_that_cannot_answer_is_unavailable_not_not_found(
+        self,
+    ) -> None:
         def boom(cmd: str) -> tuple[str, str, int]:
             raise RuntimeError("ssh down")
 
+        for runner in (boom, _lease_runner({1: ("", 1, "", 1)})):
+            store = FakeStore()
+            with pytest.raises(SnapshotSchedulerUnavailableError) as ei:
+                make_service(store, slurm_execute=runner).lease_jobs(TARGET, ["1"])
+            assert not isinstance(ei.value, SnapshotNotFoundError)
+            assert "no lease was written" in str(ei.value)
+            assert ei.value.detail
+            assert "write_leases" not in store.calls
+
+    def test_not_found_wins_and_mentions_the_unanswered_ids(self) -> None:
         store = FakeStore()
-        with pytest.raises(SnapshotNotFoundError):
-            make_service(store, slurm_execute=boom).lease_jobs(TARGET, ["1"])
+        runner = _lease_runner({2: ("", 124, "", 124)})
+        with pytest.raises(SnapshotNotFoundError) as ei:
+            make_service(store, slurm_execute=runner).lease_jobs(TARGET, ["1", "2"])
+        assert "job(s) 1 not found" in str(ei.value)
+        assert "2" in str(ei.value) and "could not be checked" in str(ei.value)
         assert "write_leases" not in store.calls
+
+    def test_raw_array_task_id_is_leased_as_its_array(self) -> None:
+        # $SLURM_JOB_ID inside task 123_4 is the raw id 130.
+        store = FakeStore()
+        runner = _lease_runner(
+            {130: "123 clusterA RUNNING alice", 123: "123 clusterA RUNNING alice"}
+        )
+        result = make_service(store, slurm_execute=runner).lease_jobs(
+            TARGET, ["130", "123"]
+        )
+        assert [x.job_id for x in store.written] == [123]
+        assert any("130 is a task of array 123" in n for n in result.notes)
+
+    def test_task_id_looks_up_its_array_and_notes_it(self) -> None:
+        store = FakeStore()
+        calls: list[int] = []
+        runner = _lease_runner({123: "123 c RUNNING alice"}, calls=calls)
+        result = make_service(store, slurm_execute=runner).lease_jobs(TARGET, ["123_4"])
+        assert calls == [123]
+        assert any("123_4 leases its whole array 123" in n for n in result.notes)
+
+    def test_notes_for_ended_jobs_and_other_users(self) -> None:
+        store = FakeStore()
+        runner = _lease_runner(
+            {
+                5: ("", 1, "5|c|COMPLETED|alice", 0),
+                6: "6 c RUNNING bob",
+            }
+        )
+        result = make_service(store, slurm_execute=runner).lease_jobs(
+            TARGET, ["5", "6"]
+        )
+        assert [x.job_id for x in store.written] == [5, 6]
+        assert any("job 5 has already ended (COMPLETED)" in n for n in result.notes)
+        assert any("job 6 belongs to user bob" in n for n in result.notes)
+        assert not any("job 5 belongs" in n for n in result.notes)
 
     def test_missing_snapshot_stops_before_any_job_lookup(self) -> None:
         store = FakeStore()
         store.locate_error = SnapshotNotFoundError("snapshot missing")
-        calls: list[str] = []
-        service = make_service(store, slurm_execute=_sacct_runner("c\n", calls=calls))
+        calls: list[int] = []
+        service = make_service(store, slurm_execute=_lease_runner({}, calls=calls))
         with pytest.raises(SnapshotNotFoundError, match="snapshot missing"):
             service.lease_jobs(TARGET, ["1"])
         assert calls == [] and "write_leases" not in store.calls
@@ -556,7 +636,7 @@ class TestLeaseJobs:
     def test_bad_job_id_and_no_runner_fail_before_any_remote_call(self) -> None:
         store = FakeStore()
         with pytest.raises(SnapshotValidationError):
-            make_service(store, slurm_execute=_sacct_runner("c\n")).lease_jobs(
+            make_service(store, slurm_execute=_lease_runner({})).lease_jobs(
                 TARGET, ["x"]
             )
         with pytest.raises(SnapshotRemoteError, match="no SLURM command runner"):
@@ -567,7 +647,7 @@ class TestLeaseJobs:
         store = FakeStore()
         service = make_service(
             store,
-            slurm_execute=_sacct_runner("c\n"),
+            slurm_execute=_lease_runner({}),
             snapshot_root="/data/proj/snap",
             mounts=[MountConfig(name="m", local="/l", remote="/data/proj")],
         )
