@@ -394,3 +394,106 @@ class TestWaitForGpus:
 
         result = anyio.run(main)
         assert result["error_code"] == "usage_error"
+
+
+def _denied_adapter(profile: str = "prod"):
+    """A real SSH adapter whose remote shell denies ``sinfo`` (exit 126)."""
+    import threading
+
+    from srunx.slurm.clients.ssh import SlurmSSHClient
+
+    adapter = object.__new__(SlurmSSHClient)
+    adapter._profile_name = profile
+    adapter._io_lock = threading.RLock()
+    adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+    adapter._client = MagicMock()
+    adapter._client.slurm.execute_slurm_command.return_value = (
+        "",
+        "bash: line 1: /usr/bin/sinfo: Permission denied\n",
+        126,
+    )
+    return adapter
+
+
+class TestSinfoDenied:
+    """#256: every resource tool maps a denied sinfo to a clear ``unavailable``."""
+
+    @staticmethod
+    def _assert_denied(result, cluster: str) -> None:
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
+        assert (
+            f"'sinfo' is denied to your user on cluster '{cluster}'"
+            in (result["error"])
+        )
+        assert "squeue- and sacct-based commands still work" in result["error"]
+        assert "Permission denied" in result["detail"]
+
+    @staticmethod
+    def _ssh_rt():
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        rt.job_ops = _denied_adapter()
+        return rt
+
+    @staticmethod
+    def _local_rt():
+        rt = MagicMock()
+        rt.transport_type = "local"
+        return rt
+
+    _LOCAL_DENIAL = PermissionError(13, "Permission denied", "sinfo")
+
+    @pytest.mark.parametrize("partition", [None, "gpu"])
+    def test_get_resources_ssh(self, partition):
+        with patch(
+            "srunx.mcp.tools.resources.mcp_transport", _fake_transport(self._ssh_rt())
+        ):
+            result = get_resources(partition=partition, cluster="prod")
+        self._assert_denied(result, "prod")
+
+    def test_get_resources_local(self):
+        with (
+            patch(
+                "srunx.mcp.tools.resources.mcp_transport",
+                _fake_transport(self._local_rt()),
+            ),
+            patch("subprocess.run", side_effect=self._LOCAL_DENIAL),
+        ):
+            result = get_resources(cluster="local")
+        self._assert_denied(result, "local")
+
+    def test_sinfo_ssh(self):
+        from srunx.mcp.tools.resources import sinfo
+
+        with patch(
+            "srunx.mcp.tools.resources.mcp_transport", _fake_transport(self._ssh_rt())
+        ):
+            result = sinfo(cluster="prod")
+        self._assert_denied(result, "prod")
+
+    def test_sinfo_local(self):
+        from srunx.mcp.tools.resources import sinfo
+
+        with (
+            patch(
+                "srunx.mcp.tools.resources.mcp_transport",
+                _fake_transport(self._local_rt()),
+            ),
+            patch("subprocess.run", side_effect=self._LOCAL_DENIAL),
+        ):
+            result = sinfo(cluster="local")
+        self._assert_denied(result, "local")
+
+    def test_wait_for_gpus_ssh(self):
+        result = TestWaitForGpus._call(
+            self._ssh_rt(), cluster="prod", min_gpus=1, timeout_seconds=5
+        )
+        self._assert_denied(result, "prod")
+
+    def test_wait_for_gpus_local(self):
+        with patch("subprocess.run", side_effect=self._LOCAL_DENIAL):
+            result = TestWaitForGpus._call(
+                self._local_rt(), cluster="local", min_gpus=1, timeout_seconds=5
+            )
+        self._assert_denied(result, "local")
