@@ -51,9 +51,10 @@ def history(
         typer.Option(
             "--refresh/--no-refresh",
             help=(
-                "Ask each cluster (one sacct per cluster) for the current state "
-                "of jobs that are not finished, and store it. --no-refresh "
-                "only reads srunx's database (no scheduler contact)."
+                "Ask each cluster (one sacct per cluster, at most "
+                "30 s each) for the current state of jobs that are not "
+                "finished, and store it. Use --no-refresh to only read srunx's "
+                "database, with no scheduler contact (offline, fast)."
             ),
         ),
     ] = True,
@@ -75,7 +76,9 @@ def history(
     otherwise history from every cluster is shown.
 
     Jobs whose recorded status is not terminal are refreshed first: one
-    batched ``sacct`` per cluster, and the result is stored. When a
+    batched ``sacct`` per cluster (at most 30 s each), and the result is
+    stored unless the row changed meanwhile (then the stored value is
+    shown). ``--no-refresh`` skips all scheduler contact. When a
     cluster cannot be queried, or ``sacct`` does not report a job, the
     row shows ``UNKNOWN`` (the stored status is left as it was) and a
     warning goes to stderr. Submitted times are shown in local time with
@@ -118,8 +121,13 @@ def history(
             jobs = result.rows
             err = Console(stderr=True)
             for warning in result.warnings:
+                # soft_wrap: one line per warning, also when stderr is not a tty.
                 err.print(
-                    f"warning: {warning}", style="yellow", markup=False, highlight=False
+                    f"warning: {warning}",
+                    style="yellow",
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
                 )
         else:
             jobs = [{**job, "state_source": "history"} for job in jobs]

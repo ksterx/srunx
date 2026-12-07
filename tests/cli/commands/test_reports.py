@@ -459,6 +459,22 @@ class TestHistoryRefresh:
         assert result.stderr.count("warning:") == 1
         assert "connect timed out" in result.stderr
 
+    def test_long_warning_stays_on_one_line(self, runner: CliRunner) -> None:
+        self._record("49")
+        reason = "slurmdbd refused " + "x" * 300
+        with patch(self._QUERY, side_effect=RuntimeError(reason)):
+            result = runner.invoke(app, ["history"])
+        lines = [ln for ln in result.stderr.splitlines() if ln.startswith("warning:")]
+        assert len(lines) == 1
+        assert reason in lines[0]
+
+    def test_help_mentions_no_refresh(self, runner: CliRunner) -> None:
+        import re
+
+        result = runner.invoke(app, ["history", "--help"])
+        # Rich styles help output under GITHUB_ACTIONS even with NO_COLOR.
+        assert "--no-refresh" in re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+
     def test_json_carries_refreshed_values_and_source(self, runner: CliRunner) -> None:
         from datetime import UTC, datetime
 
