@@ -416,9 +416,9 @@ Errors are returned with `{"success": false, "error": "..."}`:
 - `max_parallel` is required in YAML and defaults to `4` when the MCP
   caller omits it.
 - On an SSH cluster, a `sweep` submits every cell
-  through a shared `SlurmSSHExecutorPool(size=min(max_parallel, 8))` so
+  through a shared `SlurmSSHExecutorPool` (at most 32 sessions) so
   concurrent cells reuse a small set of SSH sessions against the
-  cluster. The pool is closed when the tool call returns.
+  cluster; a job holds a session only for each remote operation. The pool is closed when the tool call returns.
 - MCP reads neither `$SRUNX_CLUSTER`, the project's `cluster`, nor
   `default_cluster`; the cluster is selected only by an explicit `cluster`.
 - Matrix values must be scalar (`str`, `int`, `float`, `bool`); nested

@@ -182,7 +182,7 @@ class SweepSubmissionService:
         # lets tests patch
         # ``srunx.web.routers.workflows.SlurmSSHExecutorPool`` and have
         # that replacement reach this constructor call.
-        # One pooled client per job each running cell monitors at once.
+        # One session per job each running cell executes at once.
         pool_size = executor_pool_size(
             len(workflow_data.get("jobs") or []),
             parallel_runs=sweep_spec.max_parallel,
