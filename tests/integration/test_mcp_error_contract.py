@@ -139,6 +139,8 @@ def test_non_cluster_failure_has_error_code(name: str, no_scheduler: None) -> No
         "get_job_status",
         "cancel_job",
         "submit_job",
+        "get_resources",
+        "wait_for_job",
     ],
 )
 def test_missing_scheduler_binary_is_unavailable(name: str, no_scheduler: None) -> None:

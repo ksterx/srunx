@@ -7,6 +7,7 @@ it at the tool's lookup site with a contextmanager yielding an ``rt`` whose
 adapter payload.
 """
 
+import subprocess
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -52,6 +53,40 @@ class TestGetResources:
         assert result["total_gpus"] == 8
         assert result["gpus_available"] == 5
         assert result["gpu_utilization"] == 0.375
+
+    @patch("srunx.observability.monitoring.resource_monitor.ResourceMonitor")
+    def test_local_query_is_strict(self, mock_monitor_cls):
+        mock_monitor_cls.return_value.get_partition_resources.return_value = MagicMock(
+            gpu_utilization=0.0
+        )
+        get_resources(cluster="local")
+        assert mock_monitor_cls.call_args.kwargs["strict"] is True
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            subprocess.CalledProcessError(1, ["squeue"], stderr="access denied"),
+            FileNotFoundError(2, "No such file or directory", "sinfo"),
+            RuntimeError("sinfo failed"),
+            subprocess.TimeoutExpired(["sinfo"], 5),
+        ],
+    )
+    @patch("srunx.observability.monitoring.resource_monitor.ResourceMonitor")
+    def test_local_failure_is_unavailable_not_zeros(self, mock_monitor_cls, failure):
+        mock_monitor_cls.return_value.get_partition_resources.side_effect = failure
+        result = get_resources(cluster="local")
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
+        assert result["detail"]
+
+    def test_ssh_failure_is_unavailable(self):
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        rt.job_ops.get_resources.side_effect = RuntimeError("Remote command failed")
+        with patch("srunx.mcp.tools.resources.mcp_transport", _fake_transport(rt)):
+            result = get_resources(cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
 
     def test_ssh_resources(self):
         rt = MagicMock()

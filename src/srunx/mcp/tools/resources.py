@@ -41,18 +41,32 @@ def get_resources(
             # (the local client aggregates via ResourceMonitor; the SSH
             # adapter exposes get_resources). So branch on the resolved
             # transport rather than calling a uniform method.
-            if rt.transport_type == "ssh":
-                from srunx.slurm.clients.ssh import SlurmSSHClient
+            try:
+                if rt.transport_type == "ssh":
+                    from srunx.slurm.clients.ssh import SlurmSSHClient
 
-                adapter = cast(SlurmSSHClient, rt.job_ops)
-                return ok(
-                    partition=partition, resources=adapter.get_resources(partition)
+                    adapter = cast(SlurmSSHClient, rt.job_ops)
+                    return ok(
+                        partition=partition,
+                        resources=adapter.get_resources(partition),
+                    )
+
+                from srunx.observability.monitoring.resource_monitor import (
+                    ResourceMonitor,
                 )
 
-            from srunx.observability.monitoring.resource_monitor import ResourceMonitor
-
-            monitor = ResourceMonitor(min_gpus=0, partition=partition)
-            snapshot = monitor.get_partition_resources()
+                # strict: a denied squeue / failing sinfo must raise, not
+                # read as "no GPUs in use" / "no GPUs at all".
+                monitor = ResourceMonitor(min_gpus=0, partition=partition, strict=True)
+                snapshot = monitor.get_partition_resources()
+            except (
+                RuntimeError,
+                OSError,
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                detail = str(getattr(exc, "stderr", "") or exc).strip()
+                return unavailable("resources cannot be queried", detail)
             return ok(
                 partition=snapshot.partition,
                 total_gpus=snapshot.total_gpus,
