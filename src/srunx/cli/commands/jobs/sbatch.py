@@ -697,10 +697,4 @@ def _print_dry_run(plan: SbatchPlan, *, config: Any) -> None:
             extra_sbatch_args=plan.extra_sbatch_args,
         )
     else:
-        _print_in_place_sync_preview(
-            console=console,
-            script=plan.script_path,
-            cluster=plan.cluster_name,
-            sync_flag=plan.sync,
-            config=config,
-        )
+        _print_in_place_sync_preview(console=console, plan=plan)

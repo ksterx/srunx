@@ -20,6 +20,7 @@ from srunx.domain import Job, ShellJob
 if TYPE_CHECKING:
     from srunx.common.config import SyncDefaults
     from srunx.runtime.sbatch.resolve import ScriptMerge
+    from srunx.runtime.submission_plan import SubmissionPlan
     from srunx.snapshot import SnapshotPlan
 
 
@@ -129,8 +130,11 @@ class SbatchPlan:
     """Everything decided before submission; building it has no side effects.
 
     ``extra_sbatch_args`` is the final token list in order, passthrough last.
-    ``cwd`` and ``sync_config`` are carried so :func:`submit_sbatch` takes the
-    same decisions the plan was made with.
+    ``route`` and ``sync_required`` are decided here, once: :func:`submit_sbatch`,
+    the MCP tool and the CLI preview all read them instead of recomputing.
+    ``submission`` is the SSH temp-upload / in-place decision (remote script
+    path, submit cwd, notes); it is ``None`` for the local and snapshot routes.
+    ``cwd`` and ``sync_config`` are carried alongside.
     """
 
     cluster_name: str
@@ -153,6 +157,9 @@ class SbatchPlan:
     warnings: tuple[str, ...]
     in_place_mount: MountRef | None
     is_array: bool
+    route: Literal["local", "temp_upload", "in_place", "snapshot"]
+    sync_required: bool
+    submission: SubmissionPlan | None
     project_root: Path | None
     cwd: Path
     sync_config: SyncDefaults
@@ -213,5 +220,7 @@ class SbatchPlan:
                 }
             ),
             "is_array": self.is_array,
+            "route": self.route,
+            "sync_required": self.sync_required,
             "project_root": str(self.project_root) if self.project_root else None,
         }

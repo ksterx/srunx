@@ -17,7 +17,7 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from srunx.common.config import (
     SrunxConfig,
@@ -60,6 +60,11 @@ from srunx.runtime.sbatch.snapshot import (
     reject_clusters_in_script,
     require_ssh_transport,
     validate_snapshot_options,
+)
+from srunx.runtime.submission_plan import (
+    SubmissionMode,
+    SubmissionPlan,
+    plan_sbatch_submission,
 )
 
 logger = get_logger(__name__)
@@ -363,24 +368,40 @@ def _plan(
         "--array" in own_directives
     )
 
-    in_place_mount: MountRef | None = None
-    if (
-        script is not None
-        and snapshot_plan is None
-        and request.template is None
-        and profile is not None
-        and profile.mounts
-    ):
-        from srunx.runtime.submission_plan import resolve_mount_for_path
+    # The submission route and whether a sync precedes it: decided once here.
+    submission: SubmissionPlan | None = None
+    route: Literal["local", "temp_upload", "in_place", "snapshot"]
+    if transport == "local":
+        route = "local"
+    elif snapshot_plan is not None:
+        route = "snapshot"
+    else:
+        # ``--template`` produced a generated artifact: even a script under a
+        # mount would run the wrong bytes "in place".
+        submission = plan_sbatch_submission(
+            script_path=script,
+            profile=profile,
+            cwd=cwd,
+            sync_enabled=(config.sync.auto if request.sync is None else request.sync),
+            is_rendered_artifact=request.template is not None,
+        )
+        route = (
+            "in_place"
+            if submission.mode == SubmissionMode.IN_PLACE
+            else ("temp_upload")
+        )
 
-        mount = resolve_mount_for_path(script, profile)
-        if mount is not None:
-            in_place_mount = MountRef(
-                name=mount.name,
-                local=mount.local,
-                remote=mount.remote,
-                sync_enabled=mount.sync,
-            )
+    in_place_mount: MountRef | None = None
+    sync_required = False
+    if submission is not None and submission.mount is not None:
+        mount = submission.mount
+        in_place_mount = MountRef(
+            name=mount.name,
+            local=mount.local,
+            remote=mount.remote,
+            sync_enabled=mount.sync,
+        )
+        sync_required = submission.sync_required and mount.sync
 
     resolved: list[ResolvedValue] = []
     if isinstance(job, Job):
@@ -420,6 +441,9 @@ def _plan(
         warnings=tuple(merge.warnings),
         in_place_mount=in_place_mount,
         is_array=is_array,
+        route=route,
+        sync_required=sync_required,
+        submission=submission,
         project_root=Path(config.project_root) if config.project_root else None,
         cwd=cwd,
         sync_config=config.sync,

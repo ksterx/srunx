@@ -5,13 +5,10 @@ in :mod:`srunx.runtime.sbatch`.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-
 import typer
 from rich.console import Console
 
-from srunx.runtime.sbatch.request import SbatchEvent
+from srunx.runtime.sbatch.request import SbatchEvent, SbatchPlan
 
 
 def _print_event(event: SbatchEvent) -> None:
@@ -22,47 +19,31 @@ def _print_event(event: SbatchEvent) -> None:
         Console().print(f"⇅  Synced mount [cyan]{event.mount}[/cyan]")
 
 
-def _print_in_place_sync_preview(
-    *,
-    console: Console,
-    script: Path | None,
-    cluster: str,
-    sync_flag: bool | None,
-    config: Any,
-) -> None:
+def _print_in_place_sync_preview(*, console: Console, plan: SbatchPlan) -> None:
     """Show the rsync ``-n -i`` preview for an SSH in-place dry-run.
 
-    Quietly no-ops in every "this isn't an in-place candidate" case
-    (local transport, no positional script, no resolvable profile, no
-    profile mounts, script not under any mount). Failures from the
-    rsync subprocess itself are caught and surfaced as a single
-    coloured line — the preview is best-effort and must never abort
-    the larger ``--dry-run`` flow.
+    Reads the route and the sync decision from *plan*; quietly no-ops unless
+    the plan runs a script in place. Failures from the rsync subprocess itself
+    are caught and surfaced as a single coloured line: the preview is
+    best-effort and must never abort the larger ``--dry-run`` flow.
     """
-    if script is None:
-        return
-    resolved_profile_name = cluster
-
-    from srunx.runtime.submission_plan import resolve_mount_for_path
-    from srunx.ssh.core.config import ConfigManager
-
-    profile = ConfigManager().get_profile(resolved_profile_name)
-    if profile is None or not profile.mounts:
-        return
-
-    mount = resolve_mount_for_path(script, profile)
-    if mount is None:
+    mount = plan.in_place_mount
+    if plan.route != "in_place" or mount is None:
         return
     console.print(f"  Mount: {mount.name}  {mount.local} → {mount.remote}")
-    if not mount.sync:
+    if not mount.sync_enabled:
         console.print("  Sync: disabled for this mount (sync = false)")
         return
 
-    sync_enabled = config.sync.auto if sync_flag is None else sync_flag
-    if not sync_enabled:
+    if not plan.sync_required:
         console.print(f"  Sync: skipped (--no-sync) for mount '{mount.name}'")
         return
 
+    from srunx.ssh.core.config import ConfigManager
+
+    profile = ConfigManager().get_profile(plan.cluster_name)
+    if profile is None:
+        return
     console.print(f"  Sync preview for mount [cyan]{mount.name}[/cyan]:")
     try:
         from srunx.sync.mount_helpers import sync_mount_by_name

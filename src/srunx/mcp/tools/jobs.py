@@ -246,7 +246,7 @@ def _require_sync_approval(
     transferred.
     """
     mount = plan.in_place_mount
-    if mount is None or not _sync_needed(plan):
+    if mount is None or not plan.sync_required:
         return
     profile_name = rt.profile_name or plan.cluster_name
     if approval.is_approved(profile_name, mount.remote) or approve_new_target:
@@ -308,18 +308,9 @@ def _plan_request(
 def _held_mount(plan: SbatchPlan, rt: Any) -> dict[str, Any] | None:
     """``mount_busy`` when the in-place mount is held by a background run."""
     mount = plan.in_place_mount
-    if plan.transport != "ssh" or plan.snapshot_plan is not None or mount is None:
+    if plan.route != "in_place" or mount is None:
         return None
     return mount_busy(rt.profile_name or plan.cluster_name, mount.name)
-
-
-def _sync_needed(plan: SbatchPlan) -> bool:
-    """Whether submitting *plan* would rsync a mount first."""
-    mount = plan.in_place_mount
-    if plan.transport != "ssh" or plan.snapshot_plan is not None or mount is None:
-        return False
-    effective = plan.sync_config.auto if plan.sync is None else plan.sync
-    return bool(effective and mount.sync_enabled)
 
 
 def _dry_run_response(plan: SbatchPlan, rt: Any) -> dict[str, Any]:
@@ -329,7 +320,7 @@ def _dry_run_response(plan: SbatchPlan, rt: Any) -> dict[str, Any]:
         dry_run=True,
         cluster=data["cluster"],
         mode=data["mode"],
-        route=_planned_route(plan),
+        route=plan.route,
         job=data["job"],
         sbatch_args=data["sbatch_args"],
         resolved=data["resolved"],
@@ -338,11 +329,11 @@ def _dry_run_response(plan: SbatchPlan, rt: Any) -> dict[str, Any]:
         script=render_plan_script(plan),
         directives=data["directives"],
         snapshot=data["snapshot"],
-        would_sync=_sync_needed(plan),
+        would_sync=plan.sync_required,
         warnings=data["warnings"],
     )
     mount = plan.in_place_mount
-    if mount is not None and _sync_needed(plan):
+    if mount is not None and plan.sync_required:
         profile_name = rt.profile_name or plan.cluster_name
         response["sync_target"] = {
             "cluster": profile_name,
@@ -351,14 +342,6 @@ def _dry_run_response(plan: SbatchPlan, rt: Any) -> dict[str, Any]:
             "approved": approval.is_approved(profile_name, mount.remote),
         }
     return response
-
-
-def _planned_route(plan: SbatchPlan) -> str:
-    if plan.transport == "local":
-        return "local"
-    if plan.snapshot_plan is not None:
-        return "snapshot"
-    return "in_place" if plan.in_place_mount is not None else "temp_upload"
 
 
 def _attach_notification(

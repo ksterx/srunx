@@ -365,7 +365,14 @@ class TestSubmitRoutes:
             cwd_rel=None,
             warnings=(),
         )
-        plan = replace(plan, snapshot_plan=snapshot_plan, mode="snapshot")
+        plan = replace(
+            plan,
+            snapshot_plan=snapshot_plan,
+            mode="snapshot",
+            route="snapshot",
+            submission=None,
+            sync_required=False,
+        )
 
         bound: list[str] = []
 
@@ -515,6 +522,9 @@ class TestSubmitErrors:
                 cwd_rel=None,
                 warnings=(),
             ),
+            route="snapshot",
+            submission=None,
+            sync_required=False,
         )
 
         class FailingService:

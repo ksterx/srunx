@@ -28,7 +28,6 @@ from srunx.observability.storage.cli_helpers import record_job_metadata
 from srunx.runtime.sbatch.errors import SbatchSubmissionError
 from srunx.runtime.sbatch.request import SbatchEvent, SbatchPlan, SubmitResult
 from srunx.runtime.sbatch.snapshot import submit_via_snapshot
-from srunx.runtime.submission_plan import SubmissionMode, plan_sbatch_submission
 from srunx.sync.approval import SyncNotApprovedError
 from srunx.sync.lock import SyncLockTimeoutError
 from srunx.sync.service import SyncAbortedError, mount_sync_session
@@ -99,7 +98,7 @@ def _submit(
     extra = list(plan.extra_sbatch_args) or None
     job = plan.job
 
-    if rt.transport_type == "local":
+    if plan.route == "local":
         client = _slurm_local.Slurm(callbacks=list(callbacks))
         submitted = client.submit(
             job,
@@ -111,7 +110,8 @@ def _submit(
 
     profile_name = rt.profile_name
 
-    if plan.snapshot_plan is not None:
+    if plan.route == "snapshot":
+        assert plan.snapshot_plan is not None
         assert (
             profile_name is not None
         )  # snapshot mode is SSH-only (checked at plan time)
@@ -126,27 +126,17 @@ def _submit(
         )
         return _result(submitted, "snapshot")
 
-    # --- SSH transport ---
-    effective_sync = plan.sync_config.auto if plan.sync is None else plan.sync
-    # ``--template`` produced a generated artifact: even a script under a
-    # mount would run the wrong bytes "in place".
-    is_rendered_artifact = plan.template is not None
-
+    # --- SSH transport: the plan already decided the route ---
+    submission = plan.submission
+    assert submission is not None  # every non-local, non-snapshot plan has one
     from srunx.ssh.core.config import ConfigManager
 
     profile = ConfigManager().get_profile(profile_name) if profile_name else None
-    submission = plan_sbatch_submission(
-        script_path=plan.script_path,
-        profile=profile,
-        cwd=plan.cwd,
-        sync_enabled=effective_sync,
-        is_rendered_artifact=is_rendered_artifact,
-    )
     warnings = tuple(submission.warnings)
     for w in warnings:
         logger.warning("{}", w)
 
-    if submission.mode == SubmissionMode.TEMP_UPLOAD:
+    if plan.route == "temp_upload":
         submitted = rt.job_ops.submit(
             job,
             submission_context=rt.submission_context,
@@ -177,7 +167,7 @@ def _submit(
                 profile=profile,
                 mount=submission.mount,
                 config=plan.sync_config,
-                sync_required=submission.sync_required,
+                sync_required=plan.sync_required,
                 force_sync=plan.force_sync,
                 verbose=verbose,
                 assume_yes=assume_yes,

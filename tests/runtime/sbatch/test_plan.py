@@ -446,6 +446,62 @@ class TestPlanSbatchSsh:
         )
         assert _plan(tmp_path, SbatchRequest(wrap="x"), "gold").in_place_mount is None
 
+    def test_route_and_sync_required_are_decided_in_the_plan(
+        self, tmp_path: Path, ssh_profile: ServerProfile
+    ) -> None:
+        inside = _script(tmp_path / "proj", name="in.sh")
+        outside = _script(tmp_path, name="outside.sh")
+
+        plan = _plan(tmp_path, SbatchRequest(script=inside), "gold")
+        assert (plan.route, plan.sync_required) == ("in_place", True)
+        assert plan.submission is not None
+        assert plan.submission.remote_script_path == "/r/proj/in.sh"
+
+        no_sync = _plan(tmp_path, SbatchRequest(script=inside, sync=False), "gold")
+        assert (no_sync.route, no_sync.sync_required) == ("in_place", False)
+
+        assert _plan(tmp_path, SbatchRequest(script=outside), "gold").route == (
+            "temp_upload"
+        )
+        assert _plan(tmp_path, SbatchRequest(wrap="x"), "gold").sync_required is False
+        templated = _plan(
+            tmp_path, SbatchRequest(script=inside, template="base"), "gold"
+        )
+        assert (templated.route, templated.sync_required) == ("temp_upload", False)
+
+        local = _plan(tmp_path, SbatchRequest(wrap="x"), "local")
+        assert (local.route, local.sync_required, local.submission) == (
+            "local",
+            False,
+            None,
+        )
+
+    def test_mount_with_sync_disabled_never_requires_a_sync(
+        self,
+        tmp_path: Path,
+        ssh_profile: ServerProfile,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from srunx.ssh.core.config import ConfigManager
+
+        quiet = ServerProfile(
+            hostname="h",
+            username="u",
+            key_filename=ssh_profile.key_filename,
+            mounts=(
+                MountConfig(
+                    name="ml",
+                    local=str(tmp_path / "proj"),
+                    remote="/r/proj",
+                    sync=False,
+                ),
+            ),
+        )
+        monkeypatch.setattr(ConfigManager, "get_profile", lambda self, name: quiet)
+        inside = _script(tmp_path / "proj", name="in.sh")
+        plan = _plan(tmp_path, SbatchRequest(script=inside, sync=True), "gold")
+        assert (plan.route, plan.sync_required) == ("in_place", False)
+
     def test_snapshot_requires_an_ssh_cluster(self, tmp_path: Path) -> None:
         script = _script(tmp_path)
         with pytest.raises(SbatchUsageError, match="requires an SSH cluster"):
