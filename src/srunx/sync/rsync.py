@@ -358,7 +358,12 @@ class RsyncClient:
                 max_delete=max_delete,
                 excludes=self._merge_excludes(exclude_patterns),
                 exclude_from=exclude_from,
-                protect_ignored=delete and gitignore and local.is_dir(),
+                # A root that is itself ignored is pushed unfiltered, and
+                # check-ignore would call every deletion candidate ignored.
+                protect_ignored=delete
+                and gitignore
+                and local.is_dir()
+                and not gitignore_mod.root_is_ignored(local),
             )
         result.gitignored = ignored
         return result

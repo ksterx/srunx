@@ -1754,6 +1754,23 @@ class TestMirrorProtectsRemoteOnlyGitignoredPaths:
         assert local_rsync.push(repo, str(dst) + "/", delete=True).success
         assert not (dst / "outputs").exists()
 
+    def test_root_ignored_mount_mirrors_unfiltered(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        """The mount root is ignored by its parent repo: the push sends it
+        unfiltered, so a mirror deletes stale files rather than protecting
+        every candidate (check-ignore reports them all as ignored)."""
+        repo = make_repo(tmp_path / "r", ["data/a.bin"], "data/\n")
+        dst = tmp_path / "dst"
+        dst.mkdir()
+        (dst / "stale.bin").write_text("stale")
+        result = local_rsync.push(
+            repo / "data", str(dst) + "/", delete=True, gitignore=True
+        )
+        assert result.success, result.stderr
+        assert not (dst / "stale.bin").exists()
+        assert (dst / "a.bin").exists()
+
 
 class TestPullDeleteProtectsLocalGitignoredPaths:
     def _setup(self, tmp_path, make_repo):
