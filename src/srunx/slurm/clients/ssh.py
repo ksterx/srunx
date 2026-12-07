@@ -26,6 +26,7 @@ connection lock + lifecycle.
 
 from __future__ import annotations
 
+import contextlib
 import shlex
 import threading
 from collections.abc import Sequence
@@ -35,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 from srunx.callbacks import Callback
 from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import normalize_job_id
 
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
 # are referenced in default-value position on ``_record_job_submission``,
@@ -81,6 +83,7 @@ from srunx.ssh.core.ssh_config import KeyFilename
 if TYPE_CHECKING:
     from srunx.domain import BaseJob, JobStatus, RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
+    from srunx.runtime.workflow.control import RunControl
     from srunx.slurm.protocols import JobSnapshot, LogChunk
 
 # Re-exports so ``from srunx.slurm.clients.ssh import X`` keeps working
@@ -394,15 +397,17 @@ class SlurmSSHClient:
     def list_jobs(self, user: str | None = None) -> list[dict[str, Any]]:
         return _list_jobs_impl(self, user)
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
-        return _queue_by_ids_impl(self, job_ids)
+    def queue_by_ids(
+        self, job_ids: list[str], *, strict: bool = False
+    ) -> dict[str, JobSnapshot]:
+        return _queue_by_ids_impl(self, job_ids, strict=strict)
 
-    def get_job(self, job_id: int) -> dict[str, Any]:
+    def get_job(self, job_id: str) -> dict[str, Any]:
         return _get_job(self, job_id)
 
     # ── Legacy aliases retained for pre-Protocol callers ──
 
-    def cancel_job(self, job_id: int) -> None:
+    def cancel_job(self, job_id: str) -> None:
         """Cancel a SLURM job via scancel.
 
         Legacy alias retained for pre-Protocol callers
@@ -413,7 +418,7 @@ class SlurmSSHClient:
         alias will remain until the remaining web router call sites
         are migrated.
         """
-        _run_slurm_cmd(self, f"scancel {job_id}")
+        _run_slurm_cmd(self, f"scancel {shlex.quote(normalize_job_id(job_id))}")
 
     def submit_job(
         self,
@@ -448,7 +453,7 @@ class SlurmSSHClient:
             raise RuntimeError("sbatch submission failed")
         return {
             "name": result.name or job_name or "job",
-            "job_id": int(result.job_id) if result.job_id else None,
+            "job_id": result.job_id or None,
             "status": "PENDING",
             "depends_on": [],
             "command": [],
@@ -519,7 +524,7 @@ class SlurmSSHClient:
             raise SbatchIndeterminateError(
                 "remote sbatch submission failed: no job id returned"
             )
-        job_id = int(result.job_id)
+        job_id = result.job_id
 
         # Bind the result to a Job-shaped object so DB recording +
         # callbacks have a real object to pass around. When the caller
@@ -573,7 +578,7 @@ class SlurmSSHClient:
 
     def get_job_output(
         self,
-        job_id: int,
+        job_id: str,
         job_name: str | None = None,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
@@ -606,7 +611,7 @@ class SlurmSSHClient:
                 last_n=last_n,
             )
 
-    def get_job_status(self, job_id: int) -> str:
+    def get_job_status(self, job_id: str) -> str:
         """Get job status string.
 
         Legacy alias retained for callers that want just the raw SLURM
@@ -786,7 +791,7 @@ class SlurmSSHClient:
         if result is None or not result.job_id:
             raise SubmissionError(f"sbatch rejected submission for job '{job.name}'")
 
-        job.job_id = int(result.job_id)
+        job.job_id = result.job_id
         job.status = JobStatus.PENDING
 
         # Record submission with SSH transport metadata. The client
@@ -809,7 +814,7 @@ class SlurmSSHClient:
 
         return job
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: str) -> None:
         """Cancel *job_id* on the remote cluster.
 
         Raises :class:`~srunx.common.exceptions.JobNotFoundError` when ``scancel``
@@ -829,7 +834,7 @@ class SlurmSSHClient:
         )
 
         try:
-            _run_slurm_cmd(self, f"scancel {int(job_id)}")
+            _run_slurm_cmd(self, f"scancel {shlex.quote(normalize_job_id(job_id))}")
         except paramiko.AuthenticationException as exc:
             raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
         except TimeoutError as exc:
@@ -848,7 +853,7 @@ class SlurmSSHClient:
                 ) from exc
             raise RemoteCommandError(str(exc)) from exc
 
-    def status(self, job_id: int) -> BaseJob:
+    def status(self, job_id: str) -> BaseJob:
         """Return a snapshot :class:`BaseJob` for *job_id*.
 
         Uses :meth:`queue_by_ids` (already Protocol-compliant) so both
@@ -870,8 +875,9 @@ class SlurmSSHClient:
         from srunx.common.exceptions import JobNotFoundError
         from srunx.domain import BaseJob, JobStatus
 
-        info_map = self.queue_by_ids([int(job_id)])
-        info = info_map.get(int(job_id))
+        job_id = normalize_job_id(job_id)
+        info_map = self.queue_by_ids([job_id])
+        info = info_map.get(job_id)
         if info is None:
             raise JobNotFoundError(f"Job {job_id} not found on remote cluster")
 
@@ -880,9 +886,11 @@ class SlurmSSHClient:
         except ValueError:
             status_enum = JobStatus.UNKNOWN
 
+        # Only pass the name when SLURM told us: the BaseJob default stands in
+        # otherwise (never a made-up ``job_<id>``).
         job = BaseJob(
-            name=f"job_{job_id}",
-            job_id=int(job_id),
+            **({"name": info.name} if info.name else {}),
+            job_id=job_id,
             nodelist=info.nodelist,
         )
         job.status = status_enum
@@ -918,10 +926,7 @@ class SlurmSSHClient:
                 status_enum = JobStatus(status_str)
             except ValueError:
                 status_enum = JobStatus.UNKNOWN
-            try:
-                job_id_val = int(entry["job_id"]) if entry.get("job_id") else None
-            except (TypeError, ValueError):
-                continue
+            job_id_val = str(entry["job_id"]) if entry.get("job_id") else None
             job = BaseJob(
                 name=str(entry.get("name", "job")),
                 job_id=job_id_val,
@@ -941,7 +946,7 @@ class SlurmSSHClient:
 
     def tail_log_incremental(
         self,
-        job_id: int,
+        job_id: str,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
@@ -969,7 +974,7 @@ class SlurmSSHClient:
 
         try:
             stdout, stderr, new_stdout_offset, new_stderr_offset = self.get_job_output(
-                int(job_id),
+                normalize_job_id(job_id),
                 stdout_offset=stdout_offset,
                 stderr_offset=stderr_offset,
                 last_n=last_n,
@@ -997,6 +1002,7 @@ class SlurmSSHClient:
         workflow_name: str | None = None,
         workflow_run_id: int | None = None,
         submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
     ) -> RunnableJobType:
         """Submit *job* over SSH and block until it reaches a terminal status.
 
@@ -1033,6 +1039,13 @@ class SlurmSSHClient:
         :func:`srunx.cli.workflow.mounts._hold_workflow_mounts`; Web /
         MCP paths leave it ``False`` and keep the safe temp-upload
         behaviour. Closes Codex blocker #3 on PR #141.
+
+        With a ``control`` the render, ``sbatch``, DB record and
+        ``control.record_submitted`` run under ``control.submission()``
+        (nothing is submitted once the run is cancelled), and the monitor
+        loop raises :class:`~srunx.runtime.workflow.control.WorkflowCancelled`
+        within one poll interval of a cancel. ``None`` keeps the behaviour
+        above unchanged.
         """
         allow_in_place = (
             submission_context.allow_in_place
@@ -1073,156 +1086,165 @@ class SlurmSSHClient:
         else:
             template_path = None  # ShellJob uses its own script path
 
-        with self._io_lock:
-            self._ensure_connected()
+        submission_scope = (
+            control.submission() if control is not None else contextlib.nullcontext()
+        )
+        with submission_scope:
+            with self._io_lock:
+                self._ensure_connected()
 
-            # --- 1. Render script locally + decide IN_PLACE vs TEMP_UPLOAD ---
-            #
-            # Phase 2 (#135): when the source ShellJob lives under a
-            # configured mount AND its rendered bytes equal the source
-            # bytes (no Jinja substitution happened), we can skip the
-            # temp-upload and run the user-managed file in place via
-            # ``submit_remote_sbatch_file``. This preserves the user's
-            # ``#SBATCH`` directives and avoids the ``-o`` injection
-            # that ``submit_sbatch_job`` does not, but the legacy
-            # tempfile path performs.
-            import tempfile as _tempfile
+                # --- 1. Render script locally + decide IN_PLACE vs TEMP_UPLOAD ---
+                #
+                # Phase 2 (#135): when the source ShellJob lives under a
+                # configured mount AND its rendered bytes equal the source
+                # bytes (no Jinja substitution happened), we can skip the
+                # temp-upload and run the user-managed file in place via
+                # ``submit_remote_sbatch_file``. This preserves the user's
+                # ``#SBATCH`` directives and avoids the ``-o`` injection
+                # that ``submit_sbatch_job`` does not, but the legacy
+                # tempfile path performs.
+                import tempfile as _tempfile
 
-            from srunx.runtime.submission_plan import (
-                render_matches_source,
-                resolve_mount_for_path,
-                translate_local_to_remote,
-            )
+                from srunx.runtime.submission_plan import (
+                    render_matches_source,
+                    resolve_mount_for_path,
+                    translate_local_to_remote,
+                )
 
-            in_place_remote_path: str | None = None
-            in_place_submit_cwd: str | None = None
+                in_place_remote_path: str | None = None
+                in_place_submit_cwd: str | None = None
 
-            with _tempfile.TemporaryDirectory() as tmpdir:
-                if isinstance(job, Job):
-                    assert template_path is not None  # narrow for mypy
-                    script_path = render_job_script(
-                        template_path,
-                        job,
-                        output_dir=tmpdir,
-                    )
-                elif isinstance(job, ShellJob):
-                    script_path = render_shell_job_script(job.script_path, job, tmpdir)
-                    # IN_PLACE eligibility check — only attempted when
-                    # the caller passed ``allow_in_place=True``,
-                    # confirming they're holding the per-(profile,
-                    # mount) sync lock for the lifetime of this call.
-                    # Without that lock a concurrent rsync could swap
-                    # the bytes between our render check and the
-                    # cluster's sbatch read. Codex blocker #3 on
-                    # PR #141.
-                    if allow_in_place and self._mounts:
-                        source_path: Path | None
-                        try:
-                            source_path = Path(job.script_path)
-                        except (OSError, ValueError):
-                            source_path = None
-                        if source_path is not None and source_path.exists():
-                            # Build a duck-typed "profile" carrying just
-                            # the mounts; ``resolve_mount_for_path`` only
-                            # reads ``.mounts``.
-                            mount = resolve_mount_for_path(
-                                source_path,
-                                _MountsOnly(self._mounts),  # type: ignore[arg-type]
-                            )
-                            if mount is not None and render_matches_source(
-                                Path(script_path), source_path
-                            ):
-                                # Defence-in-depth (#143): when the
-                                # caller declared a locked mount-set,
-                                # refuse IN_PLACE for any mount outside
-                                # it. Sweep mount aggregation should
-                                # already cover every cell; if it
-                                # didn't, a silent race against rsync
-                                # is the worst outcome — fail loud.
-                                # Empty ``locked_mount_names`` keeps
-                                # every pre-#143 caller working
-                                # unchanged.
-                                locked = (
-                                    submission_context.locked_mount_names
-                                    if submission_context is not None
-                                    else ()
+                with _tempfile.TemporaryDirectory() as tmpdir:
+                    if isinstance(job, Job):
+                        assert template_path is not None  # narrow for mypy
+                        script_path = render_job_script(
+                            template_path,
+                            job,
+                            output_dir=tmpdir,
+                        )
+                    elif isinstance(job, ShellJob):
+                        script_path = render_shell_job_script(
+                            job.script_path, job, tmpdir
+                        )
+                        # IN_PLACE eligibility check — only attempted when
+                        # the caller passed ``allow_in_place=True``,
+                        # confirming they're holding the per-(profile,
+                        # mount) sync lock for the lifetime of this call.
+                        # Without that lock a concurrent rsync could swap
+                        # the bytes between our render check and the
+                        # cluster's sbatch read. Codex blocker #3 on
+                        # PR #141.
+                        if allow_in_place and self._mounts:
+                            source_path: Path | None
+                            try:
+                                source_path = Path(job.script_path)
+                            except (OSError, ValueError):
+                                source_path = None
+                            if source_path is not None and source_path.exists():
+                                # Build a duck-typed "profile" carrying just
+                                # the mounts; ``resolve_mount_for_path`` only
+                                # reads ``.mounts``.
+                                mount = resolve_mount_for_path(
+                                    source_path,
+                                    _MountsOnly(self._mounts),  # type: ignore[arg-type]
                                 )
-                                if locked and mount.name not in locked:
-                                    raise RuntimeError(
-                                        f"IN_PLACE rejected: ShellJob "
-                                        f"'{job.name}' resolves to mount "
-                                        f"'{mount.name}' which is not in the "
-                                        f"locked mount set {sorted(locked)!r}. "
-                                        "This indicates a sweep cell escaped "
-                                        "the per-cell mount aggregation; "
-                                        "please file an srunx bug."
+                                if mount is not None and render_matches_source(
+                                    Path(script_path), source_path
+                                ):
+                                    # Defence-in-depth (#143): when the
+                                    # caller declared a locked mount-set,
+                                    # refuse IN_PLACE for any mount outside
+                                    # it. Sweep mount aggregation should
+                                    # already cover every cell; if it
+                                    # didn't, a silent race against rsync
+                                    # is the worst outcome — fail loud.
+                                    # Empty ``locked_mount_names`` keeps
+                                    # every pre-#143 caller working
+                                    # unchanged.
+                                    locked = (
+                                        submission_context.locked_mount_names
+                                        if submission_context is not None
+                                        else ()
                                     )
-                                in_place_remote_path = translate_local_to_remote(
-                                    source_path, mount
-                                )
-                                # Prefer the script's own directory on
-                                # the remote so relative ``#SBATCH
-                                # --output=`` paths resolve where the
-                                # user expects.
-                                in_place_submit_cwd = translate_local_to_remote(
-                                    source_path.parent, mount
-                                )
+                                    if locked and mount.name not in locked:
+                                        raise RuntimeError(
+                                            f"IN_PLACE rejected: ShellJob "
+                                            f"'{job.name}' resolves to mount "
+                                            f"'{mount.name}' which is not in the "
+                                            f"locked mount set {sorted(locked)!r}. "
+                                            "This indicates a sweep cell escaped "
+                                            "the per-cell mount aggregation; "
+                                            "please file an srunx bug."
+                                        )
+                                    in_place_remote_path = translate_local_to_remote(
+                                        source_path, mount
+                                    )
+                                    # Prefer the script's own directory on
+                                    # the remote so relative ``#SBATCH
+                                    # --output=`` paths resolve where the
+                                    # user expects.
+                                    in_place_submit_cwd = translate_local_to_remote(
+                                        source_path.parent, mount
+                                    )
 
-                with open(script_path, encoding="utf-8") as f:
-                    script_content = f.read()
+                    with open(script_path, encoding="utf-8") as f:
+                        script_content = f.read()
 
-            # --- 2. Submit via SSH ---
-            # Job-level env rides on ``job.environment`` (ISP — no env params
-            # on the JobOperations.submit protocol); the SSH adapter realizes
-            # it as the remote export prefix + ``--export=ALL``.
-            job_env_vars = job.environment.env_vars
-            script_args = list(getattr(job, "script_args", None) or ())
-            if in_place_remote_path is not None:
-                result = self._client.slurm.submit_remote_sbatch_file(
-                    in_place_remote_path,
-                    submit_cwd=in_place_submit_cwd,
-                    job_name=job.name,
-                    job_env_vars=job_env_vars,
-                    script_args=script_args,
+                # --- 2. Submit via SSH ---
+                # Job-level env rides on ``job.environment`` (ISP — no env params
+                # on the JobOperations.submit protocol); the SSH adapter realizes
+                # it as the remote export prefix + ``--export=ALL``.
+                job_env_vars = job.environment.env_vars
+                script_args = list(getattr(job, "script_args", None) or ())
+                if in_place_remote_path is not None:
+                    result = self._client.slurm.submit_remote_sbatch_file(
+                        in_place_remote_path,
+                        submit_cwd=in_place_submit_cwd,
+                        job_name=job.name,
+                        job_env_vars=job_env_vars,
+                        script_args=script_args,
+                    )
+                else:
+                    result = self._client.slurm.submit_sbatch_job(
+                        script_content,
+                        job_name=job.name,
+                        job_env_vars=job_env_vars,
+                        script_args=script_args,
+                    )
+                if result is None or not result.job_id:
+                    raise RuntimeError(f"Failed to submit job '{job.name}' via SSH")
+                job_id = result.job_id
+                job.job_id = job_id
+                job.status = JobStatus.PENDING
+                if control is not None:
+                    # Recorded first, so a cancel can never miss this job.
+                    control.record_submitted(job_id)
+
+            logger.debug(f"Submitted job '{job.name}' via SSH with ID {job_id}")
+
+            # --- 3. Record submission in state DB (best-effort) ---
+            # When the client knows which SSH profile it represents, record
+            # the true (ssh, profile, scheduler_key) triple so the poller
+            # looks the job up under the right transport. When no profile
+            # is bound (direct hostname constructor, legacy sweep tests),
+            # fall back to the pre-V5 local triple to preserve mock-based
+            # test expectations.
+            if self._profile_name is not None:
+                self._record_job_submission(
+                    job,
+                    workflow_name=workflow_name,
+                    workflow_run_id=workflow_run_id,
+                    transport_type="ssh",
+                    profile_name=self._profile_name,
+                    scheduler_key=f"ssh:{self._profile_name}",
+                    submission_source=self.submission_source,
                 )
             else:
-                result = self._client.slurm.submit_sbatch_job(
-                    script_content,
-                    job_name=job.name,
-                    job_env_vars=job_env_vars,
-                    script_args=script_args,
+                self._record_job_submission(
+                    job,
+                    workflow_name=workflow_name,
+                    workflow_run_id=workflow_run_id,
                 )
-            if result is None or not result.job_id:
-                raise RuntimeError(f"Failed to submit job '{job.name}' via SSH")
-            job_id = int(result.job_id)
-            job.job_id = job_id
-            job.status = JobStatus.PENDING
-
-        logger.debug(f"Submitted job '{job.name}' via SSH with ID {job_id}")
-
-        # --- 3. Record submission in state DB (best-effort) ---
-        # When the client knows which SSH profile it represents, record
-        # the true (ssh, profile, scheduler_key) triple so the poller
-        # looks the job up under the right transport. When no profile
-        # is bound (direct hostname constructor, legacy sweep tests),
-        # fall back to the pre-V5 local triple to preserve mock-based
-        # test expectations.
-        if self._profile_name is not None:
-            self._record_job_submission(
-                job,
-                workflow_name=workflow_name,
-                workflow_run_id=workflow_run_id,
-                transport_type="ssh",
-                profile_name=self._profile_name,
-                scheduler_key=f"ssh:{self._profile_name}",
-                submission_source=self.submission_source,
-            )
-        else:
-            self._record_job_submission(
-                job,
-                workflow_name=workflow_name,
-                workflow_run_id=workflow_run_id,
-            )
 
         # --- 4. Fire on_job_submitted callbacks ---
         for callback in self.callbacks:
@@ -1236,7 +1258,11 @@ class SlurmSSHClient:
                 )
 
         # --- 5. Monitor to terminal ---
-        terminal_status = self._monitor_until_terminal(job_id)
+        terminal_status = (
+            self._monitor_until_terminal(job_id)
+            if control is None
+            else self._monitor_until_terminal(job_id, control=control)
+        )
         # NOT_FOUND means all three of sacct/squeue/scontrol lost track of
         # the job (typically because MinJobAge expired before we polled on
         # a pyxis cluster where sacct is unreachable). The job almost
@@ -1288,10 +1314,11 @@ class SlurmSSHClient:
 
     def _monitor_until_terminal(
         self,
-        job_id: int,
+        job_id: str,
         poll_interval: int = 10,
         *,
         timeout: float | None = -1.0,
+        control: RunControl | None = None,
     ) -> str:
         """Poll remote job status until it reaches a terminal SLURM state.
 
@@ -1307,6 +1334,10 @@ class SlurmSSHClient:
         case we fall back to ``SRUNX_SSH_MONITOR_TIMEOUT`` (seconds,
         ``""`` or unset means no timeout) so ops can bound hung jobs
         cluster-wide without a code change.
+
+        With a ``control``, a cancel wakes the poll sleep at once and raises
+        :class:`~srunx.runtime.workflow.control.WorkflowCancelled`, so the
+        run releases its locks instead of waiting for the job.
         """
         import time as _time
 
@@ -1334,7 +1365,14 @@ class SlurmSSHClient:
                     f"job {job_id} to reach a terminal state (last status: "
                     f"{status!r})"
                 )
-            _time.sleep(poll_interval)
+            if control is None:
+                _time.sleep(poll_interval)
+            elif control.wait(poll_interval):
+                from srunx.runtime.workflow.control import WorkflowCancelled
+
+                raise WorkflowCancelled(
+                    f"stopped monitoring job {job_id}: the run was cancelled"
+                )
 
     # ── DB recording helpers (delegated to _ssh_recording) ──
 
@@ -1368,7 +1406,7 @@ class SlurmSSHClient:
             metadata=metadata,
         )
 
-    def _record_completion_safe(self, job_id: int, status: JobStatus) -> None:
+    def _record_completion_safe(self, job_id: str, status: JobStatus) -> None:
         _record_completion_safe_impl(job_id, status, scheduler_key=self.scheduler_key)
 
     # ── Resource Operations (delegated to _ssh_resources) ───

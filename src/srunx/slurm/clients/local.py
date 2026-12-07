@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 import re
@@ -23,6 +24,11 @@ from srunx.domain import (
     RunnableJobType,
     ShellJob,
 )
+from srunx.domain.job_ids import (
+    array_task,
+    normalize_job_id,
+    try_parse_job_id,
+)
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
 from srunx.slurm.parsing import GPU_TRES_RE
@@ -30,6 +36,7 @@ from srunx.utils import get_job_status, job_status_msg
 
 if TYPE_CHECKING:
     from srunx.runtime.rendering import SubmissionRenderContext
+    from srunx.runtime.workflow.control import RunControl
     from srunx.slurm.protocols import JobSnapshot, LogChunk
 
 logger = get_logger(__name__)
@@ -241,7 +248,7 @@ class LocalClient:
             )
 
         # --parsable outputs "job_id" or "job_id;cluster_name"
-        job_id = int(result.stdout.strip().split(";")[0])
+        job_id = normalize_job_id(result.stdout.strip().split(";")[0])
         job.job_id = job_id
         job.status = JobStatus.PENDING
 
@@ -276,7 +283,7 @@ class LocalClient:
         return job
 
     @staticmethod
-    def retrieve(job_id: int) -> BaseJob:
+    def retrieve(job_id: int | str) -> BaseJob:
         """Retrieve job information from SLURM.
 
         Args:
@@ -287,7 +294,7 @@ class LocalClient:
         """
         return get_job_status(job_id)
 
-    def status(self, job_id: int) -> BaseJob:
+    def status(self, job_id: str) -> BaseJob:
         """Return a :class:`BaseJob` snapshot of ``job_id``'s state.
 
         Thin alias for :meth:`retrieve` that satisfies
@@ -308,14 +315,43 @@ class LocalClient:
         """
         from srunx.common.exceptions import JobNotFoundError
 
+        job_id = normalize_job_id(job_id)
+        failure: Exception | None = None
         try:
-            return self.retrieve(job_id)
-        except ValueError as exc:  # get_job_status raises ValueError on miss
-            raise JobNotFoundError(f"Job {job_id} not found") from exc
+            job = self.retrieve(job_id)
+            # ``get_job_status`` reads only the first ``sacct`` row. For an
+            # array parent that row is a task (``123_1``), so the parent id
+            # is answered by the same aggregation the SSH client uses.
+            if job.job_id == job_id or array_task(job_id) is not None:
+                return job
+        except (ValueError, subprocess.CalledProcessError, FileNotFoundError) as exc:
+            failure = exc
+
+        snap = self.queue_by_ids([job_id]).get(job_id)
+        if snap is not None:
+            return self._snapshot_to_job(job_id, snap)
+        if failure is None:
+            return job
+        if isinstance(failure, ValueError):
+            raise JobNotFoundError(f"Job {job_id} not found") from failure
+        raise failure
+
+    @staticmethod
+    def _snapshot_to_job(job_id: str, snap: JobSnapshot) -> BaseJob:
+        """Build a static :class:`BaseJob` from a queue snapshot."""
+        try:
+            status = JobStatus(snap.status)
+        except ValueError:
+            status = JobStatus.UNKNOWN
+        job = BaseJob(name=f"job_{job_id}", job_id=job_id, nodelist=snap.nodelist)
+        job.status = status
+        # Park the lazy-refresh clock so ``.status`` never re-queries.
+        job._last_refresh = time.time() + 10**9
+        return job
 
     def tail_log_incremental(
         self,
-        job_id: int,
+        job_id: str,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
@@ -356,7 +392,7 @@ class LocalClient:
 
     @staticmethod
     def _find_log_paths(
-        job_id: int, job_name: str | None = None
+        job_id: int | str, job_name: str | None = None
     ) -> tuple[str | None, str | None]:
         """Locate (stdout_path, stderr_path) for *job_id*.
 
@@ -430,7 +466,7 @@ class LocalClient:
 
         Local SLURM has no concept of "mount-resident path" — the
         whole point of in-place execution is that the script lives on
-        a synced remote mount. The CLI's ``_submit_via_transport``
+        a synced remote mount. ``srunx.runtime.sbatch.submit.submit_sbatch``
         only routes to this method on the SSH transport (the planner
         always returns ``TEMP_UPLOAD`` for local), so calling this
         here is a programmer error worth raising loudly.
@@ -440,25 +476,35 @@ class LocalClient:
             "mount concept. Use submit() with a Job/ShellJob instead."
         )
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: str) -> None:
         """Cancel a SLURM job.
 
         Args:
             job_id: SLURM job ID to cancel.
 
         Raises:
-            subprocess.CalledProcessError: If job cancellation fails.
+            JobNotFoundError: ``scancel`` does not know the job id.
+            subprocess.CalledProcessError: If job cancellation fails otherwise
+                (``stderr`` carries scancel's reason).
         """
         logger.info(f"Cancelling job {job_id}")
 
         try:
             subprocess.run(
-                ["scancel", str(job_id)],
+                ["scancel", normalize_job_id(job_id)],
                 check=True,
+                capture_output=True,
+                text=True,
             )
             logger.info(f"Successfully cancelled job {job_id}")
         except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to cancel job {job_id}: {e}")
+            from srunx.common.exceptions import JobNotFoundError
+            from srunx.slurm.parsing import is_invalid_job_id_error
+
+            reason = (e.stderr or "").strip()
+            logger.error(f"Failed to cancel job {job_id}: {e} {reason}")
+            if is_invalid_job_id_error(e.stderr):
+                raise JobNotFoundError(f"Job {job_id} not found") from e
             raise
 
     def queue(self, user: str | None = None, me: bool = False) -> list[BaseJob]:
@@ -498,9 +544,9 @@ class LocalClient:
             if len(parts) < 12:
                 continue
 
-            try:
-                job_id = int(parts[0].strip())
-            except ValueError:
+            # Unmodelled ids (e.g. heterogeneous ``123+0``) are skipped.
+            job_id = try_parse_job_id(parts[0].strip())
+            if job_id is None:
                 continue
 
             partition = parts[1].strip() or None
@@ -560,71 +606,92 @@ class LocalClient:
 
         return jobs
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
-        """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for active jobs.
+    def queue_by_ids(
+        self, job_ids: list[str], *, strict: bool = False
+    ) -> dict[str, JobSnapshot]:
+        """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
         Active jobs are read from ``squeue``. Jobs that have already left
         the queue are looked up via ``sacct``. Jobs found in neither source
         are omitted from the returned dict.
 
+        A task id (``123_4``) is answered only by its own row; a range row
+        (``123_[1-5]``) never stands in for it. An array's parent id is
+        answered by aggregating its task / range rows (see
+        :mod:`srunx.slurm.array_state`).
+
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
+            strict: Raise :class:`~srunx.common.exceptions.SchedulerUnavailableError`
+                when neither ``squeue`` nor ``sacct`` could be run, instead of
+                reporting "no rows". Off by default (pollers rely on that).
 
         Returns:
-            Dict keyed by job_id. Missing jobs are absent from the dict.
+            Dict keyed by the requested ids. Missing jobs are absent.
         """
-        from srunx.slurm.protocols import (
-            JobSnapshot,
-            parse_slurm_datetime,
-            parse_slurm_duration,
+        from srunx.common.exceptions import SchedulerUnavailableError
+        from srunx.observability.storage.cli_helpers import recorded_array_ids
+        from srunx.slurm.array_state import resolve_queue_by_ids
+        from srunx.slurm.parsing import (
+            SACCT_STATUS_FORMAT,
+            SQUEUE_STATUS_FORMAT,
+            is_invalid_job_id_error,
+            sacct_status_snapshot,
+            squeue_status_snapshot,
         )
 
         if not job_ids:
             return {}
 
-        results: dict[int, JobSnapshot] = {}
-        id_arg = ",".join(str(i) for i in job_ids)
+        ids = [normalize_job_id(j) for j in job_ids]
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
         squeue_cmd = [
             "squeue",
             "--jobs",
-            id_arg,
+            ",".join(ids),
             "--format",
-            "%i|%T|%S|%M|%N",
+            SQUEUE_STATUS_FORMAT,
             "--noheader",
         ]
+        squeue_failure: str | None = None
+        squeue_res: subprocess.CompletedProcess[str] | None
         try:
             squeue_res = subprocess.run(
                 squeue_cmd, capture_output=True, text=True, check=False
             )
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             squeue_res = None
+            squeue_failure = f"squeue not found: {exc}"
+        if squeue_res is not None and squeue_res.returncode != 0:
+            if not is_invalid_job_id_error(squeue_res.stderr):
+                squeue_failure = (
+                    f"squeue exit {squeue_res.returncode}: "
+                    f"{(squeue_res.stderr or '').strip()}"
+                )
 
+        squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
             for line in squeue_res.stdout.strip().splitlines():
                 parts = line.split("|")
                 if len(parts) < 5:
                     continue
-                try:
-                    jid = int(parts[0].strip())
-                except ValueError:
+                jid = try_parse_job_id(parts[0].strip())
+                if jid is None:
                     continue
-                results[jid] = JobSnapshot(
-                    status=parts[1].strip(),
-                    started_at=parse_slurm_datetime(parts[2]),
-                    duration_secs=parse_slurm_duration(parts[3]),
-                    nodelist=(parts[4].strip() or None),
-                )
+                squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
 
-        # --- sacct fallback: terminal jobs ---
-        missing = [j for j in job_ids if j not in results]
-        if missing:
+        accounting_down: list[str] = []
+
+        def fetch_accounting(
+            missing: list[str],
+        ) -> list[tuple[str, JobSnapshot]] | None:
+            # sacct fallback: terminal jobs. ``None`` = accounting unavailable.
             sacct_cmd = [
                 "sacct",
                 "--jobs",
-                ",".join(str(i) for i in missing),
-                "--format=JobID,State,Start,End,Elapsed,NodeList",
+                ",".join(missing),
+                f"--format={SACCT_STATUS_FORMAT}",
                 "--noheader",
                 "--parsable2",
             ]
@@ -633,40 +700,53 @@ class LocalClient:
                     sacct_cmd, capture_output=True, text=True, check=False
                 )
             except FileNotFoundError:
-                sacct_res = None
+                accounting_down.append("sacct not found")
+                return None
+            if sacct_res.returncode != 0:
+                accounting_down.append(
+                    f"sacct exit {sacct_res.returncode}: "
+                    f"{(sacct_res.stderr or '').strip()}"
+                )
+                return None
 
-            if sacct_res and sacct_res.returncode == 0:
-                for line in sacct_res.stdout.strip().splitlines():
-                    parts = line.split("|")
-                    if len(parts) < 6:
-                        continue
-                    # Skip sub-steps like "12345.batch"
-                    raw_id = parts[0].strip()
-                    if "." in raw_id:
-                        continue
-                    try:
-                        jid = int(raw_id)
-                    except ValueError:
-                        continue
-                    if jid in results:
-                        continue
-                    raw_state = parts[1].strip()
-                    status = raw_state.split()[0] if raw_state else "UNKNOWN"
-                    results[jid] = JobSnapshot(
-                        status=status,
-                        started_at=parse_slurm_datetime(parts[2]),
-                        completed_at=parse_slurm_datetime(parts[3]),
-                        duration_secs=parse_slurm_duration(parts[4]),
-                        nodelist=(parts[5].strip() or None),
-                    )
+            rows: list[tuple[str, JobSnapshot]] = []
+            for line in sacct_res.stdout.strip().splitlines():
+                parts = line.split("|")
+                if len(parts) < 6:
+                    continue
+                # Skip sub-steps like "12345.batch"
+                raw_id = parts[0].strip()
+                if "." in raw_id:
+                    continue
+                jid = try_parse_job_id(raw_id)
+                if jid is None:
+                    continue
+                rows.append((jid, sacct_status_snapshot(jid, parts)))
+            return rows
 
-        return results
+        recorded = recorded_array_ids(
+            [j for j in ids if array_task(j) is None], scheduler_key="local"
+        )
+        result = resolve_queue_by_ids(
+            ids,
+            squeue_rows,
+            fetch_accounting=fetch_accounting,
+            recorded_arrays=recorded,
+        )
+        # Neither source could be asked: "no rows" would be a guess.
+        if strict and squeue_failure is not None and accounting_down:
+            detail = f"{squeue_failure}; {accounting_down[0]}"
+            raise SchedulerUnavailableError(
+                "the scheduler could not be queried", detail=detail
+            )
+        return result
 
     def monitor(
         self,
-        job_obj_or_id: JobType | int,
+        job_obj_or_id: JobType | int | str,
         poll_interval: int = 5,
         sink: JobLifecycleSink | None = None,
+        control: RunControl | None = None,
     ) -> JobType:
         """Wait for a job to complete.
 
@@ -675,6 +755,9 @@ class LocalClient:
             poll_interval: Polling interval in seconds.
             sink: Optional per-call sink for a one-off listener in
                 addition to the instance sink.
+            control: Optional run control; a cancel wakes the poll sleep at
+                once and raises
+                :class:`~srunx.runtime.workflow.control.WorkflowCancelled`.
 
         Returns:
             Completed job object.
@@ -682,7 +765,7 @@ class LocalClient:
         Raises:
             RuntimeError: If job fails.
         """
-        if isinstance(job_obj_or_id, int):
+        if isinstance(job_obj_or_id, int | str):
             job = self.retrieve(job_obj_or_id)
         else:
             job = job_obj_or_id
@@ -712,7 +795,14 @@ class LocalClient:
                 case JobStatus.CANCELLED | JobStatus.TIMEOUT:
                     self._emit_terminal(job, sink)
                     raise RuntimeError(self._build_error_msg(job))
-            time.sleep(poll_interval)
+            if control is None:
+                time.sleep(poll_interval)
+            elif control.wait(poll_interval):
+                from srunx.runtime.workflow.control import WorkflowCancelled
+
+                raise WorkflowCancelled(
+                    f"stopped monitoring job {job.job_id}: the run was cancelled"
+                )
 
     def _emit_terminal(self, job: BaseJob, extra_sink: JobLifecycleSink | None) -> None:
         """Fire on_terminal on the instance sink (+ optional per-call sink)."""
@@ -745,6 +835,7 @@ class LocalClient:
         workflow_run_id: int | None = None,
         *,
         submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
     ) -> RunnableJobType:
         """Submit a job and wait for completion.
 
@@ -754,19 +845,34 @@ class LocalClient:
         does not need mount-path translation, so the job is rendered
         verbatim from its own ``work_dir`` / ``log_dir`` fields. SSH-backed
         executors consume the context to rewrite local paths before render.
+
+        With a ``control`` the submission (``sbatch`` + DB record +
+        ``control.record_submitted``) runs under ``control.submission()``
+        and monitoring stops with ``WorkflowCancelled`` on a cancel.
         """
         del submission_context  # unused — local path has no mount translation
-        submitted_job = self.submit(
-            job,
-            template_path=template_path,
-            sink=sink,
-            verbose=verbose,
-            workflow_name=workflow_name,
-            workflow_run_id=workflow_run_id,
+        submission_scope = (
+            control.submission() if control is not None else contextlib.nullcontext()
         )
-        monitored_job = self.monitor(
-            submitted_job, poll_interval=poll_interval, sink=sink
-        )
+        with submission_scope:
+            submitted_job = self.submit(
+                job,
+                template_path=template_path,
+                sink=sink,
+                verbose=verbose,
+                workflow_name=workflow_name,
+                workflow_run_id=workflow_run_id,
+            )
+            if control is not None and submitted_job.job_id is not None:
+                control.record_submitted(str(submitted_job.job_id))
+        if control is None:
+            monitored_job = self.monitor(
+                submitted_job, poll_interval=poll_interval, sink=sink
+            )
+        else:
+            monitored_job = self.monitor(
+                submitted_job, poll_interval=poll_interval, sink=sink, control=control
+            )
 
         # Ensure the return type matches the expected type
         if isinstance(monitored_job, Job | ShellJob):
@@ -974,7 +1080,7 @@ class LocalClient:
                             console.print(line, end="")
                         else:
                             # Check if job is still running
-                            job = self.retrieve(int(job_id))
+                            job = self.retrieve(normalize_job_id(job_id))
                             if job.status.value in [
                                 "COMPLETED",
                                 "FAILED",
@@ -1010,7 +1116,7 @@ class LocalClient:
         except Exception as e:
             console.print(f"[red]❌ Error reading log file: {e}[/red]")
 
-    def _get_job_gpu_count(self, job_id: int) -> int | None:
+    def _get_job_gpu_count(self, job_id: str) -> int | None:
         """
         Get GPU count for a job by parsing scontrol output.
 

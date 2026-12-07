@@ -7,7 +7,7 @@ import { LogStream } from "./LogStream.tsx";
 const MAX_LOG_LINES = 10000;
 
 type JobLogsTabProps = {
-  jobId: number;
+  jobId: string;
   isRunning: boolean;
 };
 

@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 if TYPE_CHECKING:
     from srunx.domain import BaseJob, RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
+    from srunx.runtime.workflow.control import RunControl
 
 
 class JobSnapshot(BaseModel):
@@ -26,11 +27,17 @@ class JobSnapshot(BaseModel):
     for jobs that have already left the queue.
     """
 
-    status: str
+    status: str  # may be ``"UNKNOWN"`` (non-terminal) when state cannot be read
+    name: str | None = None
+    exit_code: str | None = None  # ``"<code>:<signal>"`` from sacct
+    reason: str | None = None  # squeue ``%r`` (pending / failure reason)
     started_at: datetime | None = None
     completed_at: datetime | None = None
     duration_secs: int | None = None
     nodelist: str | None = None
+    # True for an aggregate range row such as ``123_[1-5]``; such a row never
+    # decides the terminal state of a single task id.
+    is_array_range: bool = False
 
 
 class LogChunk(BaseModel):
@@ -137,11 +144,11 @@ class JobOperations(Protocol):
         """
         ...
 
-    def cancel(self, job_id: int) -> None:
+    def cancel(self, job_id: str) -> None:
         """Cancel *job_id*. Raises :class:`JobNotFoundError` if unknown."""
         ...
 
-    def status(self, job_id: int) -> BaseJob:
+    def status(self, job_id: str) -> BaseJob:
         """Return a snapshot of *job_id*'s current status.
 
         Raises :class:`JobNotFoundError` if unknown. The returned ``BaseJob``
@@ -162,7 +169,7 @@ class JobOperations(Protocol):
 
     def tail_log_incremental(
         self,
-        job_id: int,
+        job_id: str,
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
@@ -193,13 +200,18 @@ class Client(Protocol):
     notification poller wraps invocations in ``anyio.to_thread.run_sync``).
     """
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         """Return a mapping of ``job_id`` to :class:`JobSnapshot`.
 
         Active jobs are looked up via ``squeue``; jobs that are no longer
         in the queue fall back to ``sacct``. Jobs that cannot be found in
         either source are omitted from the returned dict. An empty
         ``job_ids`` list yields an empty dict.
+
+        The built-in clients also accept ``strict=True`` (not part of this
+        protocol, so stub clients stay valid): it raises
+        :class:`~srunx.common.exceptions.SchedulerUnavailableError` when the
+        scheduler could not be asked at all, instead of omitting every job.
         """
         ...
 
@@ -275,6 +287,7 @@ class WorkflowJobExecutor(Protocol):
         workflow_name: str | None = None,
         workflow_run_id: int | None = None,
         submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
     ) -> RunnableJobType:
         """Submit *job* to SLURM and block until it reaches a terminal status.
 
@@ -284,6 +297,13 @@ class WorkflowJobExecutor(Protocol):
         script. Local executors (e.g. :class:`srunx.slurm.local.LocalClient`)
         accept the kwarg for protocol conformance but ignore it — local
         submission does not perform mount translation.
+
+        ``control`` (optional) makes the run cancellable: ``sbatch``, the DB
+        record and ``control.record_submitted`` happen inside
+        ``control.submission()``, and monitoring raises
+        :class:`~srunx.runtime.workflow.control.WorkflowCancelled` within one
+        poll interval of a cancel. Callers pass it only when they have one,
+        so executors without the parameter keep working.
         """
         ...
 

@@ -266,3 +266,415 @@ class TestExtraSbatchArgs:
             client.submit(job, extra_sbatch_args=["--export=NONE"])
 
         assert mock_logger.warning.called
+
+
+def _completed(stdout: str, returncode: int = 0, stderr: str = "") -> MagicMock:
+    res = MagicMock()
+    res.stdout = stdout
+    res.stderr = stderr
+    res.returncode = returncode
+    return res
+
+
+class TestArrayJobIds:
+    """Array task ids stay strings on the local client (REQ-F1, F3)."""
+
+    SQUEUE = (
+        "123_4|gpu|arr|alice|RUNNING|0:10|1:00:00|1|4|n1|n1|gpu:1\n"
+        "123_[5-7%2]|gpu|arr|alice|PENDING|0:00|1:00:00|1|4|(Priority)||gpu:1\n"
+        "124+0|gpu|het|alice|RUNNING|0:10|1:00:00|1|4|n2|n2|gpu:1\n"
+        "125|gpu|plain|alice|RUNNING|0:10|1:00:00|1|4|n3|n3|gpu:1\n"
+    )
+
+    def test_queue_keeps_task_and_range_ids_and_skips_hetjob(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed(self.SQUEUE),
+        ):
+            jobs = LocalClient().queue()
+
+        assert [j.job_id for j in jobs] == ["123_4", "123_[5-7%2]", "125"]
+
+    def test_queue_by_ids_keyed_by_task_id(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            calls.append(cmd)
+            if cmd[0] == "squeue":
+                return _completed("123_4|RUNNING|2026-01-01T00:00:00|0:10|n1\n")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["123_4"])
+
+        assert list(result) == ["123_4"]
+        assert result["123_4"].status == "RUNNING"
+        assert calls[0][calls[0].index("--jobs") + 1] == "123_4"
+
+    def test_strict_missing_scheduler_binaries_raise_unavailable(self) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            assert LocalClient().queue_by_ids(["5"]) == {}  # default: no rows
+            with pytest.raises(SchedulerUnavailableError):
+                LocalClient().queue_by_ids(["5"], strict=True)
+
+    def test_strict_failing_squeue_and_sacct_raise_with_detail(self) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            return _completed("", returncode=1, stderr="Unable to contact slurm ctld")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            with pytest.raises(SchedulerUnavailableError) as raised:
+                LocalClient().queue_by_ids(["5"], strict=True)
+        assert "Unable to contact" in raised.value.detail
+
+    def test_strict_invalid_job_id_is_just_no_rows(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed(
+                    "", returncode=1, stderr="slurm_load_jobs error: Invalid job id"
+                )
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            assert LocalClient().queue_by_ids(["5"], strict=True) == {}
+
+    def test_strict_failing_squeue_is_fine_when_accounting_answers(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("", returncode=1, stderr="boom")
+            return _completed("5|COMPLETED|N/A|N/A|0:10|n1\n")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["5"], strict=True)
+        assert result["5"].status == "COMPLETED"
+
+    def test_range_row_never_answers_for_task_id(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("123_[4-6]|PENDING|N/A|0:00|\n")
+            return _completed("123_[4-6]|COMPLETED|N/A|N/A|0:00|\n")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            assert LocalClient().queue_by_ids(["123_4"]) == {}
+
+    def test_range_row_requested_by_own_id_is_flagged(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("123_[4-6]|PENDING|N/A|0:00|\n")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["123_[4-6]"])
+        assert result["123_[4-6]"].is_array_range is True
+
+    def test_sacct_task_row_kept_and_hetjob_row_skipped(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("")
+            return _completed(
+                "123_4|COMPLETED|N/A|N/A|0:10|n1\n"
+                "123_4.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+                "124+0|COMPLETED|N/A|N/A|0:10|n1\n"
+            )
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["123_4", "124"])
+        assert list(result) == ["123_4"]
+        assert result["123_4"].status == "COMPLETED"
+
+    def test_queue_by_ids_rejects_malformed_id(self) -> None:
+        with pytest.raises(ValueError):
+            LocalClient().queue_by_ids(["12a"])
+
+    def test_cancel_passes_array_task_id_to_scancel(self) -> None:
+        with patch("srunx.slurm.clients.local.subprocess.run") as run:
+            LocalClient().cancel("123_4")
+        run.assert_called_once_with(
+            ["scancel", "123_4"], check=True, capture_output=True, text=True
+        )
+
+    def test_cancel_unknown_job_raises_job_not_found(self) -> None:
+        import subprocess
+
+        from srunx.common.exceptions import JobNotFoundError
+
+        exc = subprocess.CalledProcessError(
+            1, ["scancel", "99999"], stderr="scancel: error: Invalid job id specified\n"
+        )
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
+            pytest.raises(JobNotFoundError),
+        ):
+            LocalClient().cancel("99999")
+
+    def test_cancel_other_refusal_keeps_called_process_error(self) -> None:
+        import subprocess
+
+        exc = subprocess.CalledProcessError(
+            1, ["scancel", "5"], stderr="scancel: error: Access/permission denied\n"
+        )
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            LocalClient().cancel("5")
+
+    def test_submit_parses_parsable_output_as_string(self) -> None:
+        job = Job(
+            name="t",
+            command=["echo"],
+            environment=JobEnvironment(conda="env"),
+        )
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            patch("srunx.slurm.clients.local.render_job_script", return_value="/tmp/s"),
+        ):
+            run.return_value = _completed("123;cluster\n")
+            result = LocalClient().submit(job)
+        assert result.job_id == "123"
+
+
+class TestArrayParentState:
+    """``queue_by_ids(["123"])`` for an array aggregates its task rows (REQ-F5)."""
+
+    @staticmethod
+    def _patch(
+        squeue: str = "",
+        sacct: str | None = "",
+        recorded: set[str] | None = None,
+    ):
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed(squeue)
+            if sacct is None:
+                return _completed("", returncode=1)
+            return _completed(sacct)
+
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        stack.enter_context(
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake)
+        )
+        stack.enter_context(
+            patch(
+                "srunx.observability.storage.cli_helpers.recorded_array_ids",
+                side_effect=lambda ids, *, scheduler_key: (
+                    set(ids) & (recorded or set())
+                ),
+            )
+        )
+        return stack
+
+    def test_running_child_is_non_terminal(self) -> None:
+        with self._patch(
+            squeue="123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
+            "123_[2-3]|PENDING|N/A|0:00|\n"
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"
+
+    def test_range_row_only_is_non_terminal(self) -> None:
+        with self._patch(squeue="123_[1-5]|PENDING|N/A|0:00|\n"):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "PENDING"
+
+    def test_all_completed_is_completed(self) -> None:
+        with self._patch(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            "123_1.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+            "123_2|COMPLETED|N/A|N/A|0:10|n1\n"
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "COMPLETED"
+
+    def test_mixed_failure_is_failed(self) -> None:
+        with self._patch(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n123_2|FAILED|N/A|N/A|0:10|n1\n"
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "FAILED"
+
+    def test_accounting_unavailable_is_unknown_not_terminal(self) -> None:
+        with self._patch(sacct=None, recorded={"123"}):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_not_found_is_not_terminal_for_array_parent(self) -> None:
+        with self._patch(recorded={"123"}):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_non_array_id_not_found_is_still_omitted(self) -> None:
+        with self._patch():
+            assert LocalClient().queue_by_ids(["123"]) == {}
+
+    def test_non_array_id_keeps_exact_result(self) -> None:
+        with self._patch(squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"
+
+
+class TestLocalStatusArrayParent:
+    """``status("123")`` for an array uses the same aggregation as SSH."""
+
+    @staticmethod
+    def _run(
+        squeue: str = "",
+        sacct_job: str = "",
+        sacct_jobs: str = "",
+        *,
+        sacct_ok: bool = True,
+    ):
+        import subprocess
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed(squeue)
+            if "-j" in cmd:  # utils.get_job_status (check=True)
+                if not sacct_ok:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return _completed(sacct_job)
+            if not sacct_ok:  # queue_by_ids (check=False)
+                return _completed("", returncode=1)
+            return _completed(sacct_jobs)
+
+        return fake
+
+    def _status(self, fake, recorded: set[str] | None = None):
+        with (
+            patch("subprocess.run", side_effect=fake),
+            patch(
+                "srunx.observability.storage.cli_helpers.recorded_array_ids",
+                side_effect=lambda ids, *, scheduler_key: (
+                    set(ids) & (recorded or set())
+                ),
+            ),
+        ):
+            return LocalClient().status("123")
+
+    def test_mixed_failure_array_parent_is_failed(self) -> None:
+        job = self._status(
+            self._run(
+                sacct_job="123_1|arr|COMPLETED\n123_2|arr|FAILED\n",
+                sacct_jobs="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+                "123_2|FAILED|N/A|N/A|0:10|n1\n",
+            )
+        )
+        assert job.job_id == "123"
+        assert job._status.value == "FAILED"
+
+    def test_running_child_array_parent_is_running(self) -> None:
+        job = self._status(
+            self._run(
+                squeue="123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n",
+                sacct_job="123_1|arr|RUNNING\n123_2|arr|COMPLETED\n",
+            )
+        )
+        assert job._status.value == "RUNNING"
+
+    def test_accounting_unavailable_recorded_array_is_unknown(self) -> None:
+        job = self._status(self._run(sacct_ok=False), recorded={"123"})
+        assert job._status.value == "UNKNOWN"
+
+    def test_plain_job_keeps_its_sacct_row(self) -> None:
+        job = self._status(self._run(sacct_job="123|train|COMPLETED\n"))
+        assert job.name == "train"
+        assert job._status.value == "COMPLETED"
+
+
+class TestRunControlInExecutor:
+    """``LocalClient.run(..., control=...)`` submits under the control."""
+
+    @staticmethod
+    def _control():
+        from srunx.runtime.workflow.control import RunControl
+
+        return RunControl(kind="workflow", run_id=999_999, db_poll_seconds=3600)
+
+    @staticmethod
+    def _job() -> Job:
+        return Job(name="j", command=["echo", "hi"], log_dir="", work_dir="")
+
+    def test_submitted_id_recorded_under_the_control(self, client) -> None:
+        import threading
+
+        from srunx.domain import JobStatus
+
+        control = self._control()
+        held: list[bool] = []
+
+        def fake_run(*_a, **_k):
+            result: list[bool] = []
+            t = threading.Thread(
+                target=lambda: result.append(
+                    control._submission_lock.acquire(blocking=False)  # noqa: SLF001
+                )
+            )
+            t.start()
+            t.join()
+            if result[0]:
+                control._submission_lock.release()  # noqa: SLF001
+            held.append(not result[0])
+            return _fake_run_result("321")
+
+        def refresh(self, retries: int = 3):
+            self.status = JobStatus.COMPLETED
+            return self
+
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake_run),
+            patch("srunx.domain.jobs.BaseJob.refresh", refresh),
+        ):
+            job = client.run(self._job(), control=control)
+
+        assert job.job_id == "321"
+        assert held == [True]
+        assert control.submitted_ids == ("321",)
+
+    def test_cancelled_before_submit_submits_nothing(self, client) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        control = self._control()
+        control.request_cancel()
+        with patch("srunx.slurm.clients.local.subprocess.run") as run:
+            with pytest.raises(WorkflowCancelled):
+                client.run(self._job(), control=control)
+        run.assert_not_called()
+
+    def test_monitor_stops_within_one_poll_of_a_cancel(self, client) -> None:
+        import threading
+
+        from srunx.domain import JobStatus
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        control = self._control()
+        polled = threading.Event()
+
+        def refresh(self, retries: int = 3):
+            self.status = JobStatus.RUNNING
+            polled.set()
+            return self
+
+        outcome: list[BaseException | None] = []
+
+        def worker() -> None:
+            try:
+                client.run(self._job(), control=control, poll_interval=60)
+                outcome.append(None)
+            except BaseException as exc:  # noqa: BLE001
+                outcome.append(exc)
+
+        with (
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_fake_run_result("7"),
+            ),
+            patch("srunx.domain.jobs.BaseJob.refresh", refresh),
+        ):
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            assert polled.wait(5)
+            control.request_cancel()
+            t.join(5)
+        assert not t.is_alive()
+        assert len(outcome) == 1 and isinstance(outcome[0], WorkflowCancelled)

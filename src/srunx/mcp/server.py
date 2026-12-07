@@ -10,12 +10,34 @@ purely for side-effect, then exposes :func:`main` for the
 from __future__ import annotations
 
 from srunx.mcp.app import mcp
-from srunx.mcp.tools import config, jobs, resources, sync, workflows
+from srunx.mcp.tools import (
+    config,
+    history,
+    jobs,
+    notifications,
+    resources,
+    snapshots,
+    sync,
+    templates,
+    workflow_runs,
+    workflows,
+)
 
 # Tool registration runs at import time via @mcp.tool() decorators in each
 # module; binding the modules to a tuple keeps the imports "used" without
 # needing an unused-import suppression on the import line.
-_REGISTERED_TOOL_MODULES = (config, jobs, resources, sync, workflows)
+_REGISTERED_TOOL_MODULES = (
+    config,
+    history,
+    jobs,
+    notifications,
+    resources,
+    snapshots,
+    sync,
+    templates,
+    workflow_runs,
+    workflows,
+)
 
 
 def main() -> None:

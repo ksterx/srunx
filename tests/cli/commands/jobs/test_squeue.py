@@ -26,7 +26,7 @@ def runner() -> CliRunner:
 
 def _make_job(
     *,
-    job_id: int,
+    job_id: str,
     name: str,
     user: str,
     partition: str,
@@ -58,7 +58,7 @@ def _make_job(
 def mock_jobs() -> list[BaseJob]:
     return [
         _make_job(
-            job_id=12345,
+            job_id="12345",
             name="gpu_job",
             user="alice",
             partition="gpu",
@@ -69,7 +69,7 @@ def mock_jobs() -> list[BaseJob]:
             nodelist="dgx-node[1-2]",
         ),
         _make_job(
-            job_id=12346,
+            job_id="12346",
             name="cpu_job",
             user="bob",
             partition="defq",
@@ -80,7 +80,7 @@ def mock_jobs() -> list[BaseJob]:
             nodelist="(Priority)",
         ),
         _make_job(
-            job_id=12347,
+            job_id="12347",
             name="multi_gpu",
             user="ksterx",
             partition="gpu",
@@ -212,7 +212,7 @@ class TestSqueueJson:
         # Every field a srunx user should see for a job — surfaced in
         # the JSON too so scripts don't have to round-trip through the
         # table renderer.
-        assert first["job_id"] == 12345
+        assert first["job_id"] == "12345"
         assert first["user"] == "alice"
         assert first["name"] == "gpu_job"
         assert first["partition"] == "gpu"
@@ -316,7 +316,10 @@ class TestSqueueRegexFilters:
             )
 
         assert result.exit_code == 0
-        assert [job["job_id"] for job in json.loads(result.stdout)] == [12345, 12346]
+        assert [job["job_id"] for job in json.loads(result.stdout)] == [
+            "12345",
+            "12346",
+        ]
 
     def test_invalid_regex_has_usage_exit_code(self, runner: CliRunner) -> None:
         result = runner.invoke(app, ["squeue", "--cluster", "local", "--include", "["])
@@ -337,7 +340,7 @@ class TestSqueueJobIdFilter:
         assert result.exit_code == 0
         data = json.loads(result.stdout)
         assert len(data) == 1
-        assert data[0]["job_id"] == 12346
+        assert data[0]["job_id"] == "12346"
 
 
 class TestSqueueIterate:
@@ -412,3 +415,39 @@ class TestSqueueIterate:
         assert result.exit_code == 0, result.stdout + (result.stderr or "")
         # Initial frame + two live ticks before interrupt = 3 fetches.
         assert client.queue.call_count == 3
+
+
+class TestStringJobIds:
+    """``-j`` takes array task ids verbatim (REQ-F1, AC-F6)."""
+
+    def _jobs(self) -> list[BaseJob]:
+        return [
+            _make_job(
+                job_id=jid,
+                name=f"j{jid}",
+                user="alice",
+                partition="gpu",
+                status=JobStatus.RUNNING,
+                nodes=1,
+                cpus=4,
+                gpus=0,
+                nodelist="n1",
+            )
+            for jid in ("123_4", "1234", "123_[5-7]")
+        ]
+
+    def test_array_task_id_selects_only_that_task(self, runner: CliRunner) -> None:
+        with patch("srunx.slurm.local.Slurm") as mock_slurm:
+            client = MagicMock()
+            client.queue.return_value = self._jobs()
+            mock_slurm.return_value = client
+            result = runner.invoke(
+                app,
+                ["squeue", "--cluster", "local", "-j", "123_4", "--format", "json"],
+            )
+        assert result.exit_code == 0, result.stdout
+        assert [j["job_id"] for j in json.loads(result.stdout)] == ["123_4"]
+
+    def test_malformed_id_exits_2(self, runner: CliRunner) -> None:
+        result = runner.invoke(app, ["squeue", "--cluster", "local", "-j", "12a"])
+        assert result.exit_code == 2

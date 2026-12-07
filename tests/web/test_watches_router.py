@@ -70,7 +70,7 @@ def _seed_endpoint(
         conn.close()
 
 
-def _seed_job(db_path: Path, *, job_id: int = 123) -> None:
+def _seed_job(db_path: Path, *, job_id: str = "123") -> None:
     from srunx.observability.storage.repositories.jobs import JobRepository
 
     conn = open_connection(db_path)
@@ -273,7 +273,7 @@ def test_post_uses_adapter_scheduler_key(
             config={"webhook_url": "https://hooks.slack.com/services/X/Y/Z"},
         )
         JobRepository(conn).record_submission(
-            job_id=77,
+            job_id="77",
             name="job_ssh",
             status="PENDING",
             submission_source="web",
@@ -340,3 +340,57 @@ def test_close_unknown_watch_returns_404(
 
     r = client.post("/api/watches/9999/close")
     assert r.status_code == 404
+
+
+class TestStringJobIds:
+    def test_post_accepts_array_task_id(
+        self, client_and_db: tuple[TestClient, Path]
+    ) -> None:
+        client, db = client_and_db
+        endpoint_id = _seed_endpoint(db)
+        _seed_job(db, job_id="123_4")
+
+        r = client.post(
+            "/api/watches",
+            json={
+                "kind": "job",
+                "job_id": "123_4",
+                "endpoint_id": endpoint_id,
+                "preset": "terminal",
+            },
+        )
+        assert r.status_code == 201, r.text
+
+        from srunx.observability.storage.repositories.watches import WatchRepository
+
+        conn = open_connection(db)
+        try:
+            watch = WatchRepository(conn).get(r.json()["watch_id"])
+            assert watch is not None
+            assert watch.target_ref == "job:local:123_4"
+        finally:
+            conn.close()
+
+    def test_post_still_accepts_integer_json_job_id(
+        self, client_and_db: tuple[TestClient, Path]
+    ) -> None:
+        client, db = client_and_db
+        endpoint_id = _seed_endpoint(db)
+        _seed_job(db)
+        r = client.post(
+            "/api/watches",
+            json={"kind": "job", "job_id": 123, "endpoint_id": endpoint_id},
+        )
+        assert r.status_code == 201, r.text
+
+    @pytest.mark.parametrize("bad", ["12a", "0", "", "123+0"])
+    def test_post_rejects_malformed_job_id(
+        self, client_and_db: tuple[TestClient, Path], bad: str
+    ) -> None:
+        client, db = client_and_db
+        endpoint_id = _seed_endpoint(db)
+        r = client.post(
+            "/api/watches",
+            json={"kind": "job", "job_id": bad, "endpoint_id": endpoint_id},
+        )
+        assert r.status_code == 422

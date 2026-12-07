@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import contextlib
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from srunx.common.config import SyncDefaults
 from srunx.common.logging import get_logger
 from srunx.ssh.core.config import MountConfig, ServerProfile
+from srunx.sync.errors import SyncAbortedError
 from srunx.sync.lock import acquire_sync_lock
 from srunx.sync.mount_helpers import (
     build_rsync_client,
@@ -36,16 +37,15 @@ from srunx.sync.mount_helpers import (
 )
 from srunx.sync.owner_marker import OwnerMismatch, check_owner, write_owner_marker
 
+__all__ = [
+    "SyncAbortedError",
+    "SyncOutcome",
+    "ensure_mount_synced",
+    "is_dirty_git_worktree",
+    "mount_sync_session",
+]
+
 logger = get_logger(__name__)
-
-
-class SyncAbortedError(RuntimeError):
-    """Raised when sync is refused — the CLI should abort submission.
-
-    Subclassing :class:`RuntimeError` keeps it distinct from the
-    underlying ``subprocess.CalledProcessError`` / rsync failures, so
-    the CLI layer can pick an appropriate exit code and message.
-    """
 
 
 @dataclass(frozen=True)
@@ -110,6 +110,7 @@ def mount_sync_session(
     verbose: bool = False,
     verify_paths: list[str] | None = None,
     assume_yes: bool = False,
+    on_locked: Callable[[], Callable[[], None]] | None = None,
 ) -> Iterator[SyncOutcome]:
     """Acquire the per-mount lock, optionally rsync, hold lock until exit.
 
@@ -129,6 +130,9 @@ def mount_sync_session(
     per-machine ownership marker check (#137 part 4) so the user can
     intentionally take over a mount that another workstation
     previously synced.
+    ``on_locked`` is called right after the lock is taken, before any rsync;
+    the callable it returns is called just before the lock is released, on
+    every exit path (the MCP server registers the mount as busy with it).
     ``verbose=True`` forwards into the underlying rsync call so
     per-file progress streams to stderr (#137 part 3).
 
@@ -162,14 +166,10 @@ def mount_sync_session(
     sync_required = sync_required and mount.sync
     warnings: list[str] = []
     if sync_required:
-        from srunx.sync.approval import SyncNotApprovedError, ensure_approved
+        from srunx.sync.approval import ensure_approved
 
-        try:
-            ensure_approved(
-                profile_name, mount.local, mount.remote, assume_yes=assume_yes
-            )
-        except SyncNotApprovedError as exc:
-            raise SyncAbortedError(str(exc)) from exc
+        # Raises the structured SyncNotApprovedError (a SyncAbortedError).
+        ensure_approved(profile_name, mount.local, mount.remote, assume_yes=assume_yes)
         local_root = Path(mount.local).expanduser()
         if config.warn_dirty or config.require_clean:
             dirty, summary = is_dirty_git_worktree(local_root)
@@ -184,9 +184,14 @@ def mount_sync_session(
                     logger.warning(msg)
                     warnings.append(msg)
 
-    with acquire_sync_lock(
-        profile_name, mount.name, timeout=config.lock_timeout_seconds
+    with (
+        acquire_sync_lock(
+            profile_name, mount.name, timeout=config.lock_timeout_seconds
+        ),
+        contextlib.ExitStack() as held,
     ):
+        if on_locked is not None:
+            held.callback(on_locked())
         if sync_required:
             # Owner-marker check runs INSIDE the lock so two racing
             # workstations can't both pass the check and then both

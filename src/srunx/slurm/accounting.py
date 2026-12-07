@@ -19,6 +19,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from srunx.domain.job_ids import normalize_job_id
+
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
 
@@ -172,7 +174,7 @@ def parse_sacct_rows(stdout: str) -> list[SacctRow]:
 
 def build_sacct_filter_args(
     *,
-    job_ids: Sequence[int] | None = None,
+    job_ids: Sequence[str] | None = None,
     user: str | None = None,
     all_users: bool = False,
     start_time: str | None = None,
@@ -202,11 +204,11 @@ def build_sacct_filter_args(
         _validate_identifier(user, "user")
         args += ["--user", user]
     if job_ids:
-        # sacct accepts a comma-separated list on ``--jobs``. Cast
-        # through str(int) to keep the command shell-safe without
-        # having to invoke a shell at all (subprocess runs the argv
-        # directly).
-        args += ["--jobs", ",".join(str(int(j)) for j in job_ids)]
+        # sacct accepts a comma-separated list on ``--jobs``. Each id is
+        # validated (digits, optional ``_<task>`` / ``_[range]`` suffix) so
+        # array task ids pass through intact and the argument stays
+        # shell-safe on the SSH path.
+        args += ["--jobs", ",".join(normalize_job_id(j) for j in job_ids)]
     if start_time:
         args += ["--starttime", start_time]
     if end_time:
@@ -221,7 +223,7 @@ def build_sacct_filter_args(
 
 def fetch_sacct_rows_local(
     *,
-    job_ids: Sequence[int] | None = None,
+    job_ids: Sequence[str] | None = None,
     user: str | None = None,
     all_users: bool = False,
     start_time: str | None = None,
@@ -260,7 +262,7 @@ def fetch_sacct_rows_local(
 def fetch_sacct_rows_ssh(
     adapter: SlurmSSHClient,
     *,
-    job_ids: Sequence[int] | None = None,
+    job_ids: Sequence[str] | None = None,
     user: str | None = None,
     all_users: bool = False,
     start_time: str | None = None,

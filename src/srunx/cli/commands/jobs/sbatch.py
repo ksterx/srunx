@@ -3,7 +3,7 @@
 import os
 import shlex
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
@@ -12,52 +12,25 @@ from rich.markup import escape
 import srunx.slurm.local as _slurm_local  # noqa: E402,I001 — kept so ``patch("srunx.slurm.local.Slurm")`` intercepts all call sites
 from srunx.callbacks import Callback
 from srunx.cli._helpers.click_compat import is_commandline
-from srunx.cli._helpers.sbatch_helpers import (
-    _build_extra_sbatch_args,
-    _parse_container_args,
-    _parse_env_vars,
-    _print_in_place_sync_preview,
-    _resolve_job_name,
-    _submit_via_transport,
-)
-from srunx.cli._helpers.sbatch_passthrough import (
-    SBATCH_ARG_OPT,
-    SCRIPT_ARG_OPT,
-    own_option_specs,
-    validate_passthrough_args,
-)
-from srunx.cli._helpers.sbatch_resolve import (
-    has_clusters_option,
-    merge_script_defaults,
-    option_names,
-    parse_directives,
-    script_options,
-)
-from srunx.cli._helpers.snapshot_submit import (
-    build_snapshot_plan,
-    print_snapshot_dry_run,
-    reject_clusters_in_script,
-    require_ssh_transport,
-    validate_snapshot_options,
-)
+from srunx.cli._helpers.sbatch_helpers import _print_event, _print_in_place_sync_preview
+from srunx.cli._helpers.snapshot_submit import print_snapshot_dry_run
 from srunx.cli._helpers.transport import resolve_cluster_name, resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.config import (
     ConfigError,
     activate_config,
-    apply_unset,
     load_settings,
     use_project,
 )
 from srunx.common.logging import get_logger
-from srunx.common.sbatch_options import config_option_token
-from srunx.domain import (
-    Job,
-    JobEnvironment,
-    JobResource,
-    ShellJob,
-)
+from srunx.domain import Job, ShellJob
 from srunx.observability.notifications.legacy_slack import SlackCallback
+from srunx.runtime.sbatch.errors import SbatchError, SbatchUsageError
+from srunx.runtime.sbatch.options import SBATCH_ARG_OPT, SCRIPT_ARG_OPT
+from srunx.runtime.sbatch.plan import load_sbatch_config, parse_env_vars, plan_sbatch
+from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
+from srunx.runtime.sbatch.submit import submit_sbatch
+from srunx.sync.approval import SyncNotApprovedError
 
 logger = get_logger(__name__)
 
@@ -335,6 +308,23 @@ def sbatch(
             _sbatch_in_project(**locals())
     except ConfigError as exc:
         raise typer.BadParameter(str(exc), param_hint="--cluster / config") from exc
+    except SbatchError as exc:
+        _exit_with(exc)
+    except SyncNotApprovedError as exc:
+        # Same exit as the other "we refused to sync" reasons.
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _exit_with(exc: SbatchError) -> NoReturn:
+    """Report a service error the way the CLI always has.
+
+    Usage errors and the in-place sync / sbatch failures (exit 2) are Typer
+    parameter errors; other submit failures print ``Error: ...`` and exit 1.
+    """
+    if isinstance(exc, SbatchUsageError) or exc.exit_code == 2:
+        raise typer.BadParameter(str(exc), param_hint=exc.param_hint) from exc
+    typer.echo(f"Error: {exc}", err=True)
+    raise typer.Exit(code=exc.exit_code) from exc
 
 
 def _sbatch_in_project(
@@ -383,7 +373,7 @@ def _sbatch_in_project(
     settings = load_settings(reload=True)
     cluster_name, _transport = resolve_cluster_name(cluster=cluster)
     _, cluster_origin = settings.cluster_source(cluster)
-    config = apply_unset(settings.effective(cluster_name), unset or [])
+    config = load_sbatch_config(cluster_name, unset or [], settings=settings)
 
     with activate_config(config):
         _sbatch_with_config(
@@ -473,214 +463,66 @@ def _sbatch_with_config(
     sbatch_arg: list[str] | None,
     script_arg: list[str] | None,
 ) -> None:
-    cluster = cluster_name
-    # --snapshot / --snapshot-rev: reject conflicting options (exit 2), then
-    # validate the local repo before any remote call.
-    snapshot_mode = validate_snapshot_options(
-        snapshot=snapshot,
-        snapshot_rev=snapshot_rev,
-        script=script,
-        wrap=wrap,
-        template=template,
-        sync=sync,
-        force_sync=force_sync,
-        sbatch_args=sbatch_arg or [],
-    )
-    snapshot_plan = None
-    snapshot_profile_name: str | None = None
-    if snapshot_mode:
-        snapshot_profile_name = require_ssh_transport(cluster=cluster)
-        snapshot_plan = build_snapshot_plan(
-            script=script, rev=snapshot_rev, cwd=Path.cwd()
-        )
-        reject_clusters_in_script(snapshot_plan.script_text)
-
-    # Validate the final --sbatch-arg list (format R2.6 + reject list
-    # R2.5) once, here, before any I/O. Tokens may have arrived either
-    # hand-typed or normalized by SbatchCommand.parse_args's native-option
-    # rewrite (main.py registers ``sbatch`` with ``cls=SbatchCommand``).
-    passthrough = validate_passthrough_args(
-        sbatch_arg or [], own_option_specs(ctx.command.get_params(ctx))
-    )
-    # Slurm's --clusters/-M would send the job somewhere other than the
-    # cluster srunx records it under (design §6).
-    if has_clusters_option(passthrough):
-        raise typer.BadParameter(
-            "--clusters/-M is not supported: choose the target with --cluster.",
-            param_hint="--clusters",
-        )
-
-    script_text: str | None = None
-    directives: dict[str, str] = {}
-    if script is not None:
-        if snapshot_plan is not None:
-            script_text = snapshot_plan.script_text
-        else:
-            try:
-                script_text = script.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                script_text = None
-        directives = parse_directives(script_text or "")
-        from srunx.cli._helpers.sbatch_helpers import script_sbatch_tokens
-
-        raw_tokens = [
-            t for line in script_sbatch_tokens(script_text or "") for t in line
-        ]
-        if "--clusters" in directives or has_clusters_option(raw_tokens):
-            raise typer.BadParameter(
-                "The script's #SBATCH --clusters/-M is not supported: choose "
-                "the target with --cluster.",
-                param_hint="--clusters",
-            )
-
-    # Parse environment variables
-    env_vars = _parse_env_vars(env)
-
     def typed(param: str) -> bool:
         return is_commandline(ctx.get_parameter_source(param))
 
-    # Only values the user typed go into the models; everything else is
-    # filled from the activated config by the domain models.
-    resource_values = {
-        "nodes": nodes,
-        "gpus_per_node": gpus_per_node,
-        "ntasks_per_node": ntasks_per_node,
-        "cpus_per_task": cpus_per_task,
-        "memory_per_node": memory,
-        "time_limit": time,
-        "nodelist": nodelist,
-        "partition": partition,
-    }
-    param_names = {"memory_per_node": "memory", "time_limit": "time"}
-    resource_data = {
-        k: v
-        for k, v in resource_values.items()
-        if v is not None and typed(param_names.get(k, k))
-    }
-    # ``--gres`` decides GPUs itself: drop an inherited GPU default rather
-    # than requesting both (the GRES string is passed through untouched).
-    if gres is not None and "gpus_per_node" not in resource_data:
-        resource_data["gpus_per_node"] = 0
-    resources = JobResource.model_validate(resource_data)
+    def provided(param: str, value: Any) -> Any:
+        """The value only when the user typed it; defaults are never forwarded."""
+        return value if value is not None and typed(param) else None
 
-    # Create environment with explicit handling of defaults
-    env_config: dict[str, Any] = {}
-    # $SRUNX_CODE_DIR: the project's code location on the target, so a script
-    # can use the same paths from a mount or a snapshot (snapshot submission
-    # overrides it with the snapshot path). srunx's value wins over --env.
-    from srunx.cli._helpers.sbatch_resolve import CODE_DIR_ENV, code_dir_for
+    # Parse environment variables. A malformed ``--env`` is reported after the
+    # request's own validation (which always came first), so keep the error
+    # and raise it once planning has accepted the rest of the request.
+    env_error: ValueError | None = None
+    env_vars: dict[str, str] | None = None
+    try:
+        env_vars = parse_env_vars(env)
+    except ValueError as exc:
+        env_error = exc
 
-    code_dir = None if snapshot_plan is not None else code_dir_for(cluster_name, script)
-    if env_vars or code_dir:
-        env_config["env_vars"] = {
-            **config.environment.env_vars,
-            **env_vars,
-            **({CODE_DIR_ENV: code_dir} if code_dir else {}),
-        }
-    if conda is not None:
-        env_config["conda"] = conda
-    if venv is not None:
-        env_config["venv"] = venv
-
-    # Resolve container: --no-container suppresses config defaults
-    if no_container:
-        env_config["container"] = None
-    elif container is not None:
-        parsed = _parse_container_args(container)
-        if parsed is not None:
-            if container_runtime is not None:
-                # Explicit --container-runtime overrides
-                parsed = parsed.model_copy(update={"runtime": container_runtime})
-            elif parsed.runtime == "pyxis":
-                # No explicit runtime in --container or --container-runtime:
-                # apply config default runtime if available (REQ-9 resolution order)
-                default_container = config.environment.container
-                if (
-                    default_container is not None
-                    and default_container.runtime != "pyxis"
-                ):
-                    parsed = parsed.model_copy(
-                        update={"runtime": default_container.runtime}
-                    )
-        env_config["container"] = parsed
-    elif container_runtime is not None:
-        # No explicit --container, but --container-runtime was given.
-        # Override runtime on config-default container if one exists (must have image).
-        default_container = config.environment.container
-        if default_container is not None and default_container.image:
-            container_dict = default_container.model_dump()
-            container_dict["runtime"] = container_runtime
-            env_config["container"] = container_dict
-        # If no default container with image, --container-runtime alone is a no-op
-        # (runtime without image is not actionable)
-
-    environment = JobEnvironment.model_validate(env_config)
-
-    # Did the user actually type ``-J`` / ``--name``? The option defaults
-    # to "job"; only an explicit value may override a script's own
-    # ``#SBATCH --job-name``. Same ParameterSource pattern as the resource
-    # flags below.
-    name_explicit = is_commandline(ctx.get_parameter_source("name"))
-
-    # ``inject_job_name`` = should ``--job-name`` go on the sbatch command
-    # line? Default True; only a positional script that declares its own
-    # ``#SBATCH --job-name`` (and no explicit ``-J``) suppresses it, so the
-    # script's directive wins. ``--wrap`` always injects — it has no
-    # user-authored directive to protect, and suppressing would let a stray
-    # ``SBATCH_JOB_NAME`` in the environment rename the job out from under
-    # the name srunx records.
-    inject_job_name = True
-
-    job: Job | ShellJob
-    if script is not None:
-        # ShellJob's schema is intentionally thin: it records the script
-        # path + script_vars. Resource configuration (``resources`` /
-        # ``log_dir`` / ``work_dir``) still travels with the script itself
-        # rather than the model, so those CLI flags remain no-ops under
-        # positional script mode. ``environment`` IS forwarded: env_vars
-        # propagate via the submission environment (sbatch process env +
-        # --export=ALL locally / remote export prefix + --export=ALL over
-        # SSH), so --env is effective for positional scripts identically to
-        # --wrap.
-        #
-        # ``name`` is resolved the way SLURM will name the job (explicit
-        # -J > script's #SBATCH --job-name > script basename) so srunx's
-        # display / history match the scheduler without a post-submit
-        # query; ``inject_job_name`` rides along from the same resolution.
-        effective_name, inject_job_name = _resolve_job_name(
-            script,
-            name,
-            cli_name_explicit=name_explicit,
-            script_text=(snapshot_plan.script_text if snapshot_plan else None),
-        )
-        shell_data: dict[str, Any] = {
-            "name": effective_name,
-            "script_path": str(script),
-            "environment": environment,
-            "script_args": list(script_arg or ()),
-        }
-        job = ShellJob.model_validate(shell_data)
-    else:
-        # ``--wrap`` should match real ``sbatch --wrap``: SLURM wraps
-        # the supplied string into ``/bin/sh -c "<cmd>"`` so shell
-        # operators (``&&`` / ``|`` / ``>`` / ``;``) are evaluated on
-        # the compute node, not on the submitting host. Pass the wrap
-        # string as a three-token list ``["bash", "-c", "<cmd>"]``;
-        # ``render_job_script`` uses ``shlex.join`` so the rendered
-        # template emits ``srun bash -c '<cmd>'`` with the payload
-        # safely single-quoted. Closes #138.
-        assert wrap is not None  # type narrowing: enforced by mutex above
-        job_data: dict[str, Any] = {
-            "name": name,
-            "command": ["bash", "-c", wrap],
-            "resources": resources,
-            "environment": environment,
-        }
-        if log_dir is not None:
-            job_data["log_dir"] = log_dir
-        if work_dir is not None:
-            job_data["work_dir"] = work_dir
-        job = Job.model_validate(job_data)
+    request = SbatchRequest(
+        script=script,
+        wrap=wrap,
+        script_args=tuple(script_arg or ()),
+        # ``-J`` defaults to "job"; only an explicit value may override a
+        # script's own ``#SBATCH --job-name``.
+        name=name if typed("name") else None,
+        nodes=provided("nodes", nodes),
+        gpus_per_node=provided("gpus_per_node", gpus_per_node),
+        gres=gres,
+        ntasks_per_node=provided("ntasks_per_node", ntasks_per_node),
+        cpus_per_task=provided("cpus_per_task", cpus_per_task),
+        memory_per_node=provided("memory", memory),
+        time_limit=provided("time", time),
+        nodelist=provided("nodelist", nodelist),
+        partition=provided("partition", partition),
+        log_dir=provided("log_dir", log_dir),
+        work_dir=provided("work_dir", work_dir),
+        conda=conda,
+        venv=venv,
+        container=container,
+        container_runtime=container_runtime,
+        no_container=no_container,
+        env_vars=env_vars,
+        template=template,
+        sbatch_args=tuple(sbatch_arg or ()),
+        sync=sync,
+        force_sync=force_sync,
+        snapshot=snapshot,
+        snapshot_rev=snapshot_rev,
+    )
+    plan = plan_sbatch(
+        request,
+        config=config,
+        cluster_name=cluster_name,
+        cluster_origin=cluster_origin,
+        cwd=Path.cwd(),
+    )
+    if env_error is not None:
+        raise env_error
+    job = plan.job
+    for w in plan.warnings:
+        logger.warning(w)
 
     # Resolve the endpoint for the new watch+subscription pipeline.
     #
@@ -710,161 +552,8 @@ def _sbatch_with_config(
     else:
         callbacks = []
 
-    # Submit job through the resolved transport.
-    #
-    # Local path keeps the richer ``Slurm.submit`` signature (accepts
-    # callbacks + template_path + verbose) which the Protocol does not
-    # yet expose; SSH path uses the Protocol method, and the adapter
-    # owns its own DB recording + callbacks lifecycle.
-    # CLI resource flags need to reach ``sbatch`` in IN_PLACE
-    # mode — they get baked into the rendered Job.resources for the
-    # tmp-upload path, but ShellJob (positional script) on the
-    # in-place path has no such render step. Forward only flags the
-    # user actually typed on the command line (via Click's
-    # ParameterSource); never forward defaults nor config-injected
-    # values, so the on-disk ``#SBATCH`` directives stay authoritative
-    # for anything the user did not explicitly override.
-    log_dir_user = log_dir if typed("log_dir") else None
-
-    # * Positional script: forward what the user typed, then config
-    #   defaults the script itself does not set (design §6), then the
-    #   passthrough tokens last (so passthrough wins ties per R5).
-    # * --wrap: the rendered template already carries every resource
-    #   from ``job.resources`` (config defaults included); only the
-    #   passthrough tokens belong on the command line.
-    # Every sbatch option the user typed, in any spelling (own flags such as
-    # ``-p``, passthrough such as ``-x`` / ``--excl``): these always win over
-    # configured defaults.
-    typed_args = _build_extra_sbatch_args(
-        ctx,
-        values={
-            "nodes": nodes,
-            "gpus_per_node": gpus_per_node,
-            "ntasks_per_node": ntasks_per_node,
-            "cpus_per_task": cpus_per_task,
-            "memory": memory,
-            "time": time,
-            "nodelist": nodelist,
-            "partition": partition,
-            "work_dir": work_dir,
-        },
-        log_dir_user=log_dir_user,
-    )
-    if gres is not None:
-        typed_args.append(f"--gres={gres}")
-    explicit_options = set(option_names([*typed_args, *passthrough]))
-
-    if script is not None:
-        merge = merge_script_defaults(
-            config,
-            directives,
-            explicit_options=explicit_options,
-            script_opts=script_options(script_text or ""),
-        )
-        inherited = merge.args
-        if load_settings().cluster(cluster_name).transport == "ssh":
-            from srunx.cli._helpers.sbatch_resolve import translate_local_paths
-            from srunx.ssh.core.config import ConfigManager
-
-            profile = ConfigManager().get_profile(cluster_name)
-            if profile is not None and profile.mounts:
-                inherited = translate_local_paths(inherited, profile.mounts)
-        extra_sbatch_args = (
-            inherited + merge.sbatch_args + typed_args + list(passthrough)
-        )
-    else:
-        # The rendered template carries the resources; only the configured
-        # ``defaults.sbatch`` options (minus what the user typed or a custom
-        # template's own ``#SBATCH`` lines set) join the passthrough tokens.
-        merge = merge_script_defaults(
-            config,
-            {},
-            explicit_options=explicit_options,
-            # Render as submitted: configured options such as
-            # ``cpus-per-gpu`` change what the template itself emits.
-            script_opts=_template_options(
-                template,
-                job,
-                [
-                    *(config_option_token(k, v) for k, v in config.sbatch.items()),
-                    *passthrough,
-                ],
-            ),
-        )
-        extra_sbatch_args = merge.sbatch_args + list(passthrough)
-        if gres is not None:
-            extra_sbatch_args.insert(0, f"--gres={gres}")
-    for w in merge.warnings:
-        logger.warning(w)
-
     if dry_run:
-        console = Console()
-        console.print("🔍 Dry run mode - would submit job:")
-        console.print(
-            f"  Cluster: [cyan]{cluster_name}[/cyan]"
-            + (f"  [dim]({escape(cluster_origin)})[/dim]" if cluster_origin else "")
-        )
-        if config.project_root:
-            console.print(f"  Project: {config.project_root}")
-        if code_dir:
-            console.print(f"  SRUNX_CODE_DIR: {code_dir}")
-        console.print(f"  Name: {job.name}")
-        if isinstance(job, Job):
-            command_str = (
-                job.command
-                if isinstance(job.command, str)
-                else " ".join(job.command or [])
-            )
-            console.print(f"  Command: {command_str}")
-            for field_name, value in job.resources.model_dump().items():
-                source = config.sources.get(f"resources.{field_name}")
-                if typed(param_names.get(field_name, field_name)):
-                    source = "command line"
-                if value is None:
-                    continue
-                console.print(
-                    f"  {field_name}: {value}"
-                    + (f"  [dim]({escape(source)})[/dim]" if source else "")
-                )
-        elif isinstance(job, ShellJob):
-            console.print(f"  Script: {job.script_path}")
-            if job.script_args:
-                console.print(
-                    f"  Script arguments: {escape(shlex.join(job.script_args))}"
-                )
-            for option, value in directives.items():
-                console.print(f"  {option}={value}  [dim](#SBATCH)[/dim]")
-            for option, (value, source) in merge.forwarded.items():
-                shown = f"{option}={value}" if value else option
-                console.print(f"  {shown}  [dim]({escape(source)})[/dim]")
-        if isinstance(job, Job):
-            for token in merge.sbatch_args:
-                name = token.split("=", 1)[0]
-                value, source = merge.forwarded[name]
-                shown = f"{name}={value}" if value else name
-                console.print(f"  {shown}  [dim]({escape(source)})[/dim]")
-        for w in merge.warnings:
-            console.print(f"  [yellow]warning: {escape(w)}[/yellow]")
-        if extra_sbatch_args:
-            console.print(f"  sbatch arguments: {' '.join(extra_sbatch_args)}")
-        # #137 part 2: when the dry run targets an SSH in-place
-        # candidate (positional script under a mount), also show rsync's
-        # preview of what *would* transfer.
-        if snapshot_plan is not None:
-            print_snapshot_dry_run(
-                console,
-                snapshot_plan,
-                profile_name=snapshot_profile_name,
-                extra_sbatch_args=extra_sbatch_args,
-            )
-        else:
-            _print_in_place_sync_preview(
-                console=console,
-                script=script,
-                cluster=cluster_name,
-                sync_flag=sync,
-                config=config,
-            )
+        _print_dry_run(plan, config=config)
         return
 
     # The explicit flag (not the resolved name) so the banner reports
@@ -876,22 +565,15 @@ def _sbatch_with_config(
         submission_source="cli",
     ) as rt:
         client: Any | None
-        submitted_job = _submit_via_transport(
-            rt=rt,
-            job=job,
-            script_path=script,
-            profile_name=rt.profile_name,
-            sync_flag=sync,
-            template=template,
-            verbose=verbose,
+        result = submit_sbatch(
+            plan,
+            rt,
             callbacks=callbacks,
-            config=config,
-            extra_sbatch_args=extra_sbatch_args,
-            force_sync=force_sync,
-            inject_job_name=inject_job_name,
-            snapshot=snapshot_plan,
             assume_yes=yes,
+            verbose=verbose,
+            on_event=_print_event,
         )
+        submitted_job = result.job
         client = (
             _slurm_local.Slurm(callbacks=callbacks)
             if rt.transport_type == "local"
@@ -903,7 +585,7 @@ def _sbatch_with_config(
             from srunx.cli._helpers.notification_setup import attach_notification_watch
 
             attach_notification_watch(
-                job_id=int(submitted_job.job_id),
+                job_id=submitted_job.job_id,
                 endpoint_name=effective_endpoint,
                 preset=effective_preset,
                 scheduler_key=rt.scheduler_key,
@@ -951,33 +633,67 @@ def _sbatch_with_config(
                     )
 
 
-def _template_options(
-    template: str | None, job: Job | ShellJob, passthrough: list[str]
-) -> dict[str, str]:
-    """``#SBATCH`` options a user's custom ``--template`` sets itself.
-
-    They count as the script's own directives, so a configured
-    ``defaults.sbatch`` option never overrides them from the command line.
-    The template is rendered for this job first, so directives inside Jinja
-    conditionals or includes are seen exactly as submitted. Built-in
-    templates are srunx's own and carry only what srunx renders.
-    """
-    import tempfile
-
-    from srunx.runtime.rendering import render_job_script
-    from srunx.runtime.templates import BUILTIN_TEMPLATES, get_template_path
-
-    if template is None or template in BUILTIN_TEMPLATES or not isinstance(job, Job):
-        return {}
-    try:
-        path = Path(template) if Path(template).is_file() else None
-        if path is None:
-            path = Path(get_template_path(template))
-        with tempfile.TemporaryDirectory() as tmp:
-            rendered = render_job_script(
-                path, job, output_dir=tmp, extra_sbatch_args=passthrough
+def _print_dry_run(plan: SbatchPlan, *, config: Any) -> None:
+    """Render a plan the way ``--dry-run`` always has."""
+    job = plan.job
+    merge = plan.merge
+    console = Console()
+    console.print("🔍 Dry run mode - would submit job:")
+    console.print(
+        f"  Cluster: [cyan]{plan.cluster_name}[/cyan]"
+        + (
+            f"  [dim]({escape(plan.cluster_origin)})[/dim]"
+            if plan.cluster_origin
+            else ""
+        )
+    )
+    if config.project_root:
+        console.print(f"  Project: {config.project_root}")
+    if plan.code_dir:
+        console.print(f"  SRUNX_CODE_DIR: {plan.code_dir}")
+    console.print(f"  Name: {job.name}")
+    if isinstance(job, Job):
+        command_str = (
+            job.command if isinstance(job.command, str) else " ".join(job.command or [])
+        )
+        console.print(f"  Command: {command_str}")
+        for resolved in plan.resolved:
+            console.print(
+                f"  {resolved.key}: {resolved.value}"
+                + (
+                    f"  [dim]({escape(resolved.source)})[/dim]"
+                    if resolved.source
+                    else ""
+                )
             )
-            text = Path(rendered).read_text(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 — submission reports template errors itself
-        return {}
-    return script_options(text)
+    elif isinstance(job, ShellJob):
+        console.print(f"  Script: {job.script_path}")
+        if job.script_args:
+            console.print(f"  Script arguments: {escape(shlex.join(job.script_args))}")
+        for option, value in plan.directives.items():
+            console.print(f"  {option}={value}  [dim](#SBATCH)[/dim]")
+        for option, (value, source) in merge.forwarded.items():
+            shown = f"{option}={value}" if value else option
+            console.print(f"  {shown}  [dim]({escape(source)})[/dim]")
+    if isinstance(job, Job):
+        for token in merge.sbatch_args:
+            option = token.split("=", 1)[0]
+            value, source = merge.forwarded[option]
+            shown = f"{option}={value}" if value else option
+            console.print(f"  {shown}  [dim]({escape(source)})[/dim]")
+    for w in merge.warnings:
+        console.print(f"  [yellow]warning: {escape(w)}[/yellow]")
+    if plan.extra_sbatch_args:
+        console.print(f"  sbatch arguments: {' '.join(plan.extra_sbatch_args)}")
+    # #137 part 2: when the dry run targets an SSH in-place candidate
+    # (positional script under a mount), also show rsync's preview of what
+    # *would* transfer.
+    if plan.snapshot_plan is not None:
+        print_snapshot_dry_run(
+            console,
+            plan.snapshot_plan,
+            profile_name=plan.snapshot_profile_name,
+            extra_sbatch_args=plan.extra_sbatch_args,
+        )
+    else:
+        _print_in_place_sync_preview(console=console, plan=plan)

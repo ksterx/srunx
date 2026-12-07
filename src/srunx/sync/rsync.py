@@ -344,6 +344,7 @@ class RsyncClient:
         delete: bool = False,
         dry_run: bool = False,
         itemize: bool = False,
+        max_delete: int | None = None,
         exclude_patterns: Sequence[str] | None = None,
     ) -> RsyncResult:
         """Sync a remote directory/file to the local machine.
@@ -355,11 +356,25 @@ class RsyncClient:
             dry_run: Perform a trial run with no changes made.
             itemize: Add ``--itemize-changes`` so the result enumerates
                 every file rsync *would* (or did) touch.
+            max_delete: Blast-radius cap for a mirror, with the same caveats
+                as :meth:`push` (not an atomic refusal: count deletions in a
+                dry run first when "nothing changed" must be guaranteed).
+                Only meaningful with ``delete=True``; must be >= 1.
             exclude_patterns: Additional exclude patterns for this call only.
 
         Returns:
             RsyncResult with returncode, stdout, and stderr.
+
+        Raises:
+            ValueError: If ``max_delete`` is 0 or negative (see :meth:`push`).
         """
+        if max_delete is not None and max_delete < 1:
+            raise ValueError(
+                f"max_delete must be >= 1, got {max_delete}. To forbid "
+                "deletion entirely, pass delete=False — 0 cannot be forwarded "
+                "to rsync safely (2.6.x / openrsync read --max-delete=0 as "
+                "unlimited)."
+            )
         src = self._format_remote(remote_path)
         dst = str(local_path)
 
@@ -370,6 +385,7 @@ class RsyncClient:
             delete=delete,
             dry_run=dry_run,
             itemize=itemize,
+            max_delete=max_delete,
             excludes=excludes,
         )
         return self._run_rsync(cmd)

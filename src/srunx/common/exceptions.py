@@ -71,6 +71,18 @@ class RemoteCommandError(TransportError):
     """
 
 
+class SchedulerUnavailableError(RuntimeError):
+    """The scheduler could not be asked (binary missing, controller down).
+
+    Raised only by queries that opt in with ``strict=True``; it separates
+    "no job matched" from "could not look". ``detail`` is the raw reason.
+    """
+
+    def __init__(self, message: str, *, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail
+
+
 class JobNotFoundError(Exception):
     """Job ID does not exist on the target SLURM cluster.
 

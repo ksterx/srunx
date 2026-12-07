@@ -499,7 +499,7 @@ class TestNotificationWatchCallback:
         ) as mock_attach:
             cb.on_job_submitted(job)
             mock_attach.assert_called_once_with(
-                job_id=12345,
+                job_id="12345",
                 endpoint_name="my-slack",
                 preset="terminal",
                 endpoint_kind="slack_webhook",
@@ -540,7 +540,7 @@ class TestNotificationWatchCallback:
         ) as mock_attach:
             cb.on_job_submitted(job)
             mock_attach.assert_called_once_with(
-                job_id=7,
+                job_id="7",
                 endpoint_name="ops",
                 preset="all",
                 endpoint_kind="slack_webhook",

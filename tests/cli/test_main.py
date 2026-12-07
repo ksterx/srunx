@@ -3,10 +3,8 @@
 import re
 from unittest.mock import Mock, patch
 
-import pytest
 from typer.testing import CliRunner
 
-from srunx.cli._helpers.sbatch_helpers import _parse_env_vars
 from srunx.cli.main import app
 
 
@@ -14,32 +12,6 @@ def strip_ansi_codes(text: str) -> str:
     """Strip ANSI escape sequences from text."""
     ansi_escape = re.compile(r"\x1b\[[0-9;]*m")
     return ansi_escape.sub("", text)
-
-
-class TestHelperFunctions:
-    """Test helper functions."""
-
-    def test_parse_env_vars(self):
-        """Test parsing environment variables."""
-        # Test empty input
-        assert _parse_env_vars(None) == {}
-        assert _parse_env_vars([]) == {}
-
-        # Test single variable
-        result = _parse_env_vars(["KEY=value"])
-        assert result == {"KEY": "value"}
-
-        # Test multiple variables
-        result = _parse_env_vars(["KEY1=value1", "KEY2=value2"])
-        assert result == {"KEY1": "value1", "KEY2": "value2"}
-
-        # Test variable with equals in value
-        result = _parse_env_vars(["PATH=/bin:/usr/bin"])
-        assert result == {"PATH": "/bin:/usr/bin"}
-
-        # Test invalid format
-        with pytest.raises(ValueError, match="Invalid environment variable format"):
-            _parse_env_vars(["INVALID_FORMAT"])
 
 
 class TestTyperCLI:
@@ -321,7 +293,7 @@ class TestTyperCLI:
 
         assert result.exit_code == 0
         assert "Job 12345 cancelled successfully" in result.stdout
-        mock_slurm.cancel.assert_called_once_with(12345)
+        mock_slurm.cancel.assert_called_once_with("12345")
 
     @patch("srunx.slurm.local.Slurm")
     def test_squeue_command_empty(self, mock_slurm_class):
@@ -436,108 +408,6 @@ class TestTyperCLI:
         result = self.runner.invoke(app, ["scancel"])
         assert result.exit_code == 2  # Typer error exit code
         assert "Missing argument" in result.stderr
-
-
-class TestParseContainerArgs:
-    """Test _parse_container_args() function (T6.3)."""
-
-    def test_parse_simple_image(self):
-        """Test parsing a simple image path."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args("pytorch/pytorch:latest")
-        assert result is not None
-        assert result.image == "pytorch/pytorch:latest"
-        assert result.runtime == "pyxis"  # default
-
-    def test_parse_none_returns_none(self):
-        """Test parsing None returns None."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args(None)
-        assert result is None
-
-    def test_parse_empty_string_returns_none(self):
-        """Test parsing empty string returns None."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args("")
-        assert result is None
-
-    def test_parse_runtime_apptainer(self):
-        """Test parsing with runtime=apptainer."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args("image=test.sif,runtime=apptainer,nv=true")
-        assert result is not None
-        assert result.image == "test.sif"
-        assert result.runtime == "apptainer"
-        assert result.nv is True
-
-    def test_parse_bind_alias(self):
-        """Test parsing with bind= alias for mounts."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args(
-            "image=test.sif,bind=/data:/data;/scratch:/scratch,runtime=apptainer"
-        )
-        assert result is not None
-        assert result.mounts == ["/data:/data", "/scratch:/scratch"]
-
-    def test_parse_mounts_key(self):
-        """Test parsing with mounts= key."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args(
-            "image=test.sif,mounts=/data:/data;/scratch:/scratch"
-        )
-        assert result is not None
-        assert result.mounts == ["/data:/data", "/scratch:/scratch"]
-
-    def test_parse_apptainer_options(self):
-        """Test parsing all Apptainer-specific options."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args(
-            "image=test.sif,runtime=apptainer,nv=true,rocm=true,"
-            "cleanenv=true,fakeroot=true,writable_tmpfs=true,"
-            "overlay=/overlay.img"
-        )
-        assert result is not None
-        assert result.runtime == "apptainer"
-        assert result.nv is True
-        assert result.rocm is True
-        assert result.cleanenv is True
-        assert result.fakeroot is True
-        assert result.writable_tmpfs is True
-        assert result.overlay == "/overlay.img"
-
-    def test_parse_env_in_container_args(self):
-        """Test parsing env key=value pairs in container args."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args(
-            "image=test.sif,runtime=apptainer,env=KEY1=VAL1;KEY2=VAL2"
-        )
-        assert result is not None
-        assert result.env == {"KEY1": "VAL1", "KEY2": "VAL2"}
-
-    def test_parse_workdir(self):
-        """Test parsing workdir."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args("image=test.sif,workdir=/workspace")
-        assert result is not None
-        assert result.workdir == "/workspace"
-
-    def test_parse_bare_runtime_only(self):
-        """Test parsing a bare runtime=apptainer without image."""
-        from srunx.cli._helpers.sbatch_helpers import _parse_container_args
-
-        result = _parse_container_args("runtime=apptainer")
-        assert result is not None
-        assert result.runtime == "apptainer"
-        assert result.image is None
 
 
 class TestSbatchTemplateOption:

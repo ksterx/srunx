@@ -9,9 +9,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from srunx.cli._helpers.sbatch_resolve import merge_script_defaults, parse_directives
 from srunx.cli.main import app
 from srunx.common.config import SrunxConfig, clear_settings_cache
+from srunx.runtime.sbatch.resolve import merge_script_defaults, parse_directives
 from tests.conftest import append_user_config
 
 runner = CliRunner()
@@ -368,14 +368,14 @@ class TestReviewRegressions:
     [["--cl=other"], ["--clus", "x"], ["-vMother"], ["-M", "x"], ["-Mx"]],
 )
 def test_clusters_spellings_detected(tokens):
-    from srunx.cli._helpers.sbatch_resolve import has_clusters_option
+    from srunx.runtime.sbatch.resolve import has_clusters_option
 
     assert has_clusters_option(tokens)
 
 
 @pytest.mark.parametrize("tokens", [["-pM"], ["--clean"], ["-J", "M"]])
 def test_non_cluster_spellings_not_detected(tokens):
-    from srunx.cli._helpers.sbatch_resolve import has_clusters_option
+    from srunx.runtime.sbatch.resolve import has_clusters_option
 
     assert not has_clusters_option(tokens)
 
@@ -541,7 +541,7 @@ def test_bundled_partition_directive_wins(tmp_path, local_slurm):
 def test_translate_local_paths():
     from types import SimpleNamespace
 
-    from srunx.cli._helpers.sbatch_resolve import translate_local_paths
+    from srunx.runtime.sbatch.resolve import translate_local_paths
 
     mounts = [
         SimpleNamespace(local="/Users/me/p", remote="/remote/p"),
@@ -613,7 +613,7 @@ class TestCodeDir:
         assert env["A"] == "1"
 
     def test_ssh_uses_mount_owning_the_script(self, tmp_path):
-        from srunx.cli._helpers.sbatch_resolve import code_dir_for
+        from srunx.runtime.sbatch.resolve import code_dir_for
 
         append_user_config('[clusters.gpu]\ntransport = "ssh"\nhost = "gpu"')
         root = _project(

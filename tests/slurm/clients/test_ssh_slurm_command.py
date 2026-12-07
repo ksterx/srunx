@@ -129,3 +129,112 @@ def test_squeue_reachable_only_through_the_discovered_dir_is_found(
     assert rc == 0 and "found-squeue" in out
     _, _, rc = run_with(None)
     assert rc != 0  # without the prefix squeue is not on PATH
+
+
+class TestRunControlInExecutor:
+    """``run(..., control=...)``: submit under the control, stop on cancel."""
+
+    @staticmethod
+    def _client(status: object = "COMPLETED") -> tuple[SlurmSSHClient, MagicMock]:
+        client = object.__new__(SlurmSSHClient)
+        client._io_lock = threading.RLock()
+        client._ensure_connected = MagicMock()  # type: ignore[method-assign]
+        client._explicit_mounts = ()
+        client._profile_name = "pyxis"
+        client.submission_source = "mcp"
+        client.callbacks = []
+        client._record_job_submission = MagicMock()  # type: ignore[method-assign]
+        client._record_completion_safe = MagicMock()  # type: ignore[method-assign]
+        inner = MagicMock()
+        inner.slurm.submit_sbatch_job.return_value = MagicMock(job_id="55")
+        client._client = inner
+        if callable(status):
+            client.get_job_status = status  # type: ignore[method-assign]
+        else:
+            client.get_job_status = MagicMock(return_value=status)  # type: ignore[method-assign]
+        return client, inner.slurm.submit_sbatch_job
+
+    @staticmethod
+    def _job():
+        from srunx.domain import Job
+
+        return Job(name="j", command=["echo", "hi"], log_dir="", work_dir="")
+
+    @staticmethod
+    def _control():
+        from srunx.runtime.workflow.control import RunControl
+
+        # A run id with no row: the DB check never reports a cancel.
+        return RunControl(kind="workflow", run_id=999_999, db_poll_seconds=3600)
+
+    def test_submission_and_record_happen_under_the_control(self) -> None:
+        control = self._control()
+        client, submit = self._client()
+        held: list[bool] = []
+
+        def probe(*_a, **_k):
+            result: list[bool] = []
+            t = threading.Thread(
+                target=lambda: result.append(
+                    control._submission_lock.acquire(blocking=False)  # noqa: SLF001
+                )
+            )
+            t.start()
+            t.join()
+            if result[0]:
+                control._submission_lock.release()  # noqa: SLF001
+            held.append(not result[0])
+
+        submit.side_effect = lambda *a, **k: (probe(), MagicMock(job_id="55"))[1]
+        client._record_job_submission.side_effect = probe  # type: ignore[attr-defined]
+
+        job = client.run(self._job(), control=control)
+
+        assert job.job_id == "55"
+        assert held == [True, True]
+        assert control.submitted_ids == ("55",)
+
+    def test_cancelled_before_submit_submits_nothing(self) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        control = self._control()
+        control.request_cancel()
+        client, submit = self._client()
+        with pytest.raises(WorkflowCancelled):
+            client.run(self._job(), control=control)
+        submit.assert_not_called()
+
+    def test_monitor_stops_within_one_poll_of_a_cancel(self) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        control = self._control()
+        polled = threading.Event()
+
+        def status(_job_id: str) -> str:
+            polled.set()
+            return "RUNNING"
+
+        client, _ = self._client(status)
+        outcome: list[BaseException | None] = []
+
+        def worker() -> None:
+            try:
+                client.run(self._job(), control=control)
+                outcome.append(None)
+            except BaseException as exc:  # noqa: BLE001
+                outcome.append(exc)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        assert polled.wait(5)
+        control.request_cancel()
+        t.join(5)  # far below the 10 s poll interval
+        assert not t.is_alive()
+        assert len(outcome) == 1 and isinstance(outcome[0], WorkflowCancelled)
+        client._record_completion_safe.assert_not_called()  # type: ignore[attr-defined]
+
+    def test_without_control_behaves_as_before(self) -> None:
+        client, submit = self._client()
+        job = client.run(self._job())
+        assert job.job_id == "55"
+        submit.assert_called_once()

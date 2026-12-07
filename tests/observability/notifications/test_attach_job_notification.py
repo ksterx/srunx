@@ -32,7 +32,7 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return init_db()
 
 
-def _seed(*, endpoint_name: str = "primary", disabled: bool = False) -> tuple[int, int]:
+def _seed(*, endpoint_name: str = "primary", disabled: bool = False) -> tuple[int, str]:
     """Seed an endpoint + a job. Returns (endpoint_id, job_id)."""
     from srunx.observability.storage.connection import open_connection
     from srunx.observability.storage.repositories.endpoints import EndpointRepository
@@ -48,7 +48,7 @@ def _seed(*, endpoint_name: str = "primary", disabled: bool = False) -> tuple[in
         if disabled:
             EndpointRepository(conn).disable(endpoint_id)
 
-        job_id = 12345
+        job_id = "12345"
         JobRepository(conn).record_submission(
             job_id=job_id,
             name=f"job_{job_id}",
@@ -104,7 +104,8 @@ def test_happy_path_creates_watch_subscription_and_baseline(
         assert subs[0].preset == "terminal"
 
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert latest is not None
         assert latest.to_status == "PENDING"
@@ -120,10 +121,16 @@ def test_dedup_returns_existing_watch_subscription(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         first = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,
+            endpoint_id=endpoint_id,
+            preset="terminal",
         )
         second = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,
+            endpoint_id=endpoint_id,
+            preset="terminal",
         )
     finally:
         conn.close()
@@ -154,10 +161,16 @@ def test_dedup_scoped_by_preset(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         terminal = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,
+            endpoint_id=endpoint_id,
+            preset="terminal",
         )
         all_preset = attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="all"
+            conn=conn,
+            job_id=job_id,
+            endpoint_id=endpoint_id,
+            preset="all",
         )
     finally:
         conn.close()
@@ -177,7 +190,10 @@ def test_missing_endpoint_raises(isolated_db: Path) -> None:
     try:
         with pytest.raises(EndpointNotFoundError):
             attach_job_notification(
-                conn=conn, job_id=1, endpoint_id=999, preset="terminal"
+                conn=conn,
+                job_id="1",
+                endpoint_id=999,
+                preset="terminal",
             )
     finally:
         conn.close()
@@ -264,7 +280,10 @@ def test_preserves_existing_transition(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         attach_job_notification(
-            conn=conn, job_id=job_id, endpoint_id=endpoint_id, preset="terminal"
+            conn=conn,
+            job_id=job_id,
+            endpoint_id=endpoint_id,
+            preset="terminal",
         )
     finally:
         conn.close()
@@ -272,7 +291,8 @@ def test_preserves_existing_transition(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert latest is not None
         assert latest.to_status == "RUNNING"
@@ -295,7 +315,7 @@ def test_scheduler_key_ssh_writes_three_segment_target_ref(
     conn = open_connection()
     try:
         JobRepository(conn).record_submission(
-            job_id=55,
+            job_id="55",
             name="job_ssh",
             status="PENDING",
             submission_source="cli",
@@ -310,7 +330,7 @@ def test_scheduler_key_ssh_writes_three_segment_target_ref(
     try:
         result = attach_job_notification(
             conn=conn,
-            job_id=55,
+            job_id="55",
             endpoint_id=endpoint_id,
             preset="terminal",
             scheduler_key="ssh:staging",
@@ -325,3 +345,51 @@ def test_scheduler_key_ssh_writes_three_segment_target_ref(
         assert watch.target_ref == "job:ssh:staging:55"
     finally:
         conn.close()
+
+
+class TestStringJobIds:
+    def test_array_task_id_target_ref_and_baseline(self, isolated_db: Path) -> None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.observability.storage.repositories.watches import WatchRepository
+
+        endpoint_id, _ = _seed()
+        conn = open_connection()
+        try:
+            JobRepository(conn).record_submission(
+                job_id="123_4",
+                name="task",
+                status="PENDING",
+                submission_source="cli",
+            )
+            result = attach_job_notification(
+                conn=conn,
+                job_id="123_4",
+                endpoint_id=endpoint_id,
+                preset="terminal",
+            )
+            assert result.created is True
+            watches = WatchRepository(conn).list_open()
+            assert [w.target_ref for w in watches] == ["job:local:123_4"]
+            latest = JobStateTransitionRepository(conn).latest_for_job(
+                "123_4", scheduler_key="local"
+            )
+            assert latest is not None
+        finally:
+            conn.close()
+
+    def test_malformed_job_id_rejected(self, isolated_db: Path) -> None:
+        from srunx.observability.storage.connection import open_connection
+
+        endpoint_id, _ = _seed()
+        conn = open_connection()
+        try:
+            with pytest.raises(ValueError):
+                attach_job_notification(
+                    conn=conn, job_id="12a", endpoint_id=endpoint_id
+                )
+        finally:
+            conn.close()

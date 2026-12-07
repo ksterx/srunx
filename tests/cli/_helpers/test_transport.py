@@ -11,7 +11,7 @@ import pytest
 import typer
 
 from srunx.cli._helpers.transport import (
-    cluster_for_job,
+    job_target,
     peek_scheduler_key,
     resolve_cluster_name,
     resolve_transport,
@@ -53,10 +53,14 @@ class TestHappyPathPassThrough:
         assert resolve_cluster_name(cluster="dgx") == ("dgx", "ssh")
 
 
+def _cluster_for_job(job_id: str | int, cluster: str | None) -> str:
+    return job_target(str(job_id), cluster)[0]
+
+
 class TestClusterForJob:
     """Job-specific commands find the cluster from history (design §8)."""
 
-    def _record(self, job_id: int, scheduler_key: str) -> None:
+    def _record(self, job_id: int | str, scheduler_key: str) -> None:
         from srunx.observability.storage.connection import initialized_connection
 
         transport = "local" if scheduler_key == "local" else "ssh"
@@ -71,30 +75,45 @@ class TestClusterForJob:
             conn.commit()
 
     def test_explicit_cluster_wins(self):
-        assert cluster_for_job(1, "dgx") == "dgx"
+        assert _cluster_for_job(1, "dgx") == "dgx"
 
     def test_single_history_match(self):
         self._record(10, "ssh:dgx")
-        assert cluster_for_job(10, None) == "dgx"
+        assert _cluster_for_job(10, None) == "dgx"
 
     def test_local_history_maps_to_local_cluster(self):
         self._record(11, "local")
-        assert cluster_for_job(11, None) == "local"
+        assert _cluster_for_job(11, None) == "local"
 
     def test_unknown_job_needs_cluster(self):
         with pytest.raises(typer.BadParameter, match="not in srunx history"):
-            cluster_for_job(12, None)
+            _cluster_for_job(12, None)
 
     def test_ambiguous_job_needs_cluster(self):
         self._record(13, "ssh:dgx")
         self._record(13, "ssh:foo")
         with pytest.raises(typer.BadParameter, match="several clusters"):
-            cluster_for_job(13, None)
+            _cluster_for_job(13, None)
+
+
+class TestStringJobIds:
+    def test_history_lookup_distinguishes_array_task_from_mangled_int(self):
+        helper = TestClusterForJob()
+        helper._record("123_4", "ssh:dgx")
+        helper._record("1234", "ssh:foo")
+        assert _cluster_for_job("123_4", None) == "dgx"
+        assert _cluster_for_job("1234", None) == "foo"
+
+    def test_unknown_array_task_needs_cluster(self):
+        TestClusterForJob()._record("1234", "ssh:foo")
+        with pytest.raises(typer.BadParameter, match="not in srunx history"):
+            _cluster_for_job("123_4", None)
+
+    def test_explicit_cluster_wins_for_array_task(self):
+        assert _cluster_for_job("123_4", "dgx") == "dgx"
 
 
 def test_job_target_reports_history_source():
-    from srunx.cli._helpers.transport import job_target
-
     assert job_target(5, "dgx") == ("dgx", None)
     TestClusterForJob()._record(21, "ssh:dgx")
     assert job_target(21, None) == ("dgx", "history")

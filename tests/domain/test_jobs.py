@@ -316,7 +316,7 @@ class TestBaseJob:
             retry_delay=120,
         )
         assert job.name == "test_job"
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.depends_on == ["job1", "job2"]
         assert job.retry == 3
         assert job.retry_delay == 120
@@ -546,3 +546,23 @@ class TestStatusThrottle:
         with patch.object(BaseJob, "refresh") as mock_refresh:
             assert job.status == JobStatus.RUNNING
             mock_refresh.assert_not_called()
+
+
+class TestJobIdIsString:
+    """Job ids are strings end to end (REQ-F1)."""
+
+    def test_int_is_coerced_to_decimal_string(self):
+        assert Job(command=["echo"], job_id=123).job_id == "123"
+
+    def test_array_task_id_is_kept(self):
+        assert Job(command=["echo"], job_id="123_4").job_id == "123_4"
+
+    def test_base_job_keeps_array_task_id(self):
+        assert BaseJob(job_id="123_4").job_id == "123_4"
+
+    def test_none_stays_none(self):
+        assert Job(command=["echo"]).job_id is None
+
+    def test_malformed_id_rejected(self):
+        with pytest.raises(ValidationError):
+            BaseJob(job_id="12a")

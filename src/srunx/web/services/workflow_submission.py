@@ -33,6 +33,7 @@ from fastapi import HTTPException, Request
 
 from srunx.common.logging import get_logger
 from srunx.domain import Job, ShellJob, Workflow
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.storage.connection import transaction
 from srunx.observability.storage.repositories.base import now_iso
 from srunx.observability.storage.repositories.job_state_transitions import (
@@ -273,7 +274,7 @@ async def submit_jobs_bfs(
                     n: str = current_name,
                     d: str | None = dependency,
                     cj: Any = current_job,
-                ) -> int:
+                ) -> str:
                     # Pass the real job as ``callbacks_job`` so the adapter
                     # forwards its ``environment.env_vars`` to the remote
                     # ``sbatch`` (env is no longer baked into the script body).
@@ -286,7 +287,7 @@ async def submit_jobs_bfs(
                     )
                     if submitted_obj is None or submitted_obj.job_id is None:
                         raise RuntimeError("remote sbatch returned no job_id")
-                    return int(submitted_obj.job_id)
+                    return normalize_job_id(submitted_obj.job_id)
 
                 slurm_id = await anyio.to_thread.run_sync(_in_place_submit)
             else:
@@ -298,7 +299,7 @@ async def submit_jobs_bfs(
                         s, job_name=n, dependency=d, job_env_vars=e
                     )
                 )
-                slurm_id = int(result["job_id"])
+                slurm_id = normalize_job_id(result["job_id"])
             submitted[current_name] = str(slurm_id)
         except Exception as exc:
             # R3: record a membership row with ``job_id=None`` so the
@@ -343,7 +344,7 @@ async def submit_jobs_bfs(
             wf_profile_name = None
 
         def _persist(
-            jid: int = slurm_id,
+            jid: str = slurm_id,
             jname: str = current_name,
             job_obj: Job | ShellJob = current_job,
             deps: list[str] = depends_on,
@@ -659,7 +660,7 @@ class WorkflowSubmissionService:
 
                     # R2: cancel any jobs that were already accepted by
                     # sbatch before the failure.
-                    def _load_orphan_ids() -> list[int]:
+                    def _load_orphan_ids() -> list[str]:
                         memberships = WorkflowRunJobRepository(conn).list_by_run(run_id)
                         return [m.job_id for m in memberships if m.job_id is not None]
 
@@ -667,7 +668,7 @@ class WorkflowSubmissionService:
                     for jid in orphan_ids:
                         try:
                             await anyio.to_thread.run_sync(
-                                lambda x=jid: adapter.cancel_job(int(x))  # type: ignore[misc]
+                                lambda x=jid: adapter.cancel_job(x)  # type: ignore[misc]
                             )
                         except Exception:
                             logger.warning(

@@ -177,7 +177,7 @@ class TestJobsRouter:
         assert data["stderr"] == ""
         assert data["stdout_offset"] == 24
         mock_adapter.get_job_output.assert_called_once_with(
-            10001, stdout_offset=14, stderr_offset=14
+            "10001", stdout_offset=14, stderr_offset=14
         )
 
     def test_get_logs_not_found(
@@ -193,7 +193,7 @@ class TestJobsRouter:
             json={"name": "new-job", "script_content": "#!/bin/bash\necho hello"},
         )
         assert resp.status_code == 201
-        assert resp.json()["job_id"] == 10002
+        assert resp.json()["job_id"] == "10002"
 
     def test_slurm_error_returns_502(
         self, client: TestClient, mock_adapter: MagicMock
@@ -306,7 +306,7 @@ class TestJobsRouterScriptPath:
 
         assert resp.status_code == 201, resp.text
         body = resp.json()
-        assert body["job_id"] == 99001
+        assert body["job_id"] == "99001"
         assert body["name"] == "in-place-job"
 
         # Local→remote translation: ``project/run.sh`` under
@@ -1156,7 +1156,7 @@ class TestWorkflowsRouter:
         assert resp.status_code == 502
 
         # R2: the already-submitted job must have been cancelled.
-        mock_adapter.cancel_job.assert_any_call(30001)
+        mock_adapter.cancel_job.assert_any_call("30001")
 
         # The run was marked failed with a useful error.
         conn = open_connection()
@@ -1173,7 +1173,7 @@ class TestWorkflowsRouter:
             assert run.id is not None
             memberships = WorkflowRunJobRepository(conn).list_by_run(run.id)
             by_name = {m.job_name: m for m in memberships}
-            assert by_name["a"].job_id == 30001
+            assert by_name["a"].job_id == "30001"
             assert by_name["b"].job_id is None
         finally:
             conn.close()
@@ -1232,22 +1232,22 @@ class TestWorkflowsRouter:
             WorkflowRunRepository(conn).update_status(run_id, "running")
             job_repo = JobRepository(conn)
             job_repo.record_submission(
-                job_id=10001,
+                job_id="10001",
                 name="step1",
                 status="RUNNING",
                 submission_source="workflow",
                 workflow_run_id=run_id,
             )
             job_repo.record_submission(
-                job_id=10002,
+                job_id="10002",
                 name="step2",
                 status="RUNNING",
                 submission_source="workflow",
                 workflow_run_id=run_id,
             )
             wrj_repo = WorkflowRunJobRepository(conn)
-            wrj_repo.create(run_id, "step1", job_id=10001)
-            wrj_repo.create(run_id, "step2", job_id=10002)
+            wrj_repo.create(run_id, "step1", job_id="10001")
+            wrj_repo.create(run_id, "step2", job_id="10002")
         finally:
             conn.close()
 
@@ -1268,6 +1268,44 @@ class TestWorkflowsRouter:
             conn.close()
         assert updated is not None
         assert updated.status == "cancelled"
+
+    def test_cancel_run_skips_job_on_another_cluster(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """The adapter is the selected cluster; a job recorded on another
+        one is reported, not scancelled there."""
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.observability.storage.repositories.workflow_runs import (
+            WorkflowRunRepository,
+        )
+
+        conn = open_connection()
+        try:
+            run_id = WorkflowRunRepository(conn).create(
+                workflow_name="cancel-other",
+                yaml_path=None,
+                args=None,
+                triggered_by="cli",
+            )
+            WorkflowRunRepository(conn).update_status(run_id, "running")
+            JobRepository(conn).record_submission(
+                job_id="48213",
+                name="step1",
+                status="RUNNING",
+                submission_source="workflow",
+                transport_type="ssh",
+                profile_name="other",
+                scheduler_key="ssh:other",
+                workflow_run_id=run_id,
+            )
+        finally:
+            conn.close()
+
+        resp = client.post(f"/api/workflows/runs/{run_id}/cancel")
+        assert resp.status_code == 200, resp.text
+        mock_adapter.cancel_job.assert_not_called()
+        assert any("ssh:other" in w for w in resp.json()["warnings"])
 
     def test_cancel_run_not_found(self, client: TestClient) -> None:
         resp = client.post("/api/workflows/runs/nonexistent/cancel")
@@ -2384,3 +2422,44 @@ class TestWorkflowsRouterInPlace:
         assert "boom" in detail
         # Critical: must NOT be classified as a sync failure.
         assert "Mount sync failed" not in detail
+
+
+class TestStringJobIds:
+    """Array task ids (``123_4``) route end to end as strings (REQ-F1)."""
+
+    def test_get_job_passes_array_task_id(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        resp = client.get("/api/jobs/123_4")
+        assert resp.status_code == 200
+        mock_adapter.get_job.assert_called_once_with("123_4")
+
+    def test_cancel_job_passes_array_task_id(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        resp = client.delete("/api/jobs/123_4")
+        assert resp.status_code == 204
+        mock_adapter.cancel_job.assert_called_once_with("123_4")
+
+    def test_logs_pass_array_task_id(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        resp = client.get("/api/jobs/123_4/logs")
+        assert resp.status_code == 200
+        mock_adapter.get_job_output.assert_called_once_with(
+            "123_4", stdout_offset=0, stderr_offset=0
+        )
+
+    @pytest.mark.parametrize("bad", ["12a", "1__2", "123+0"])
+    def test_malformed_id_is_400(self, client: TestClient, bad: str) -> None:
+        assert client.get(f"/api/jobs/{bad}").status_code == 400
+        assert client.delete(f"/api/jobs/{bad}").status_code == 400
+        assert client.get(f"/api/jobs/{bad}/logs").status_code == 400
+
+    def test_submit_response_carries_string_job_id(self, client: TestClient) -> None:
+        resp = client.post(
+            "/api/jobs",
+            json={"name": "new-job", "script_content": "#!/bin/bash\necho hello"},
+        )
+        assert resp.status_code == 201
+        assert resp.json()["job_id"] == "10002"

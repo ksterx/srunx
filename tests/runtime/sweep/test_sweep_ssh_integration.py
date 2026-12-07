@@ -129,9 +129,10 @@ class _FakeExecutor:
         workflow_name: str | None = None,
         workflow_run_id: int | None = None,
         submission_context: object = None,
+        control: object = None,
     ) -> RunnableJobType:
         self.calls.append(job.name)
-        job.job_id = 999
+        job.job_id = "999"
         job._status = self.final_status
         return job
 
@@ -240,7 +241,7 @@ class TestOrchestratorExecutorFactoryWiring:
 
             class _Stub:
                 def run(
-                    self_inner, *, workflow_run_id: int | None = None
+                    self_inner, *, workflow_run_id: int | None = None, **_kw: Any
                 ) -> dict[str, Any]:
                     assert workflow_run_id is not None
                     _drive_workflow_run(workflow_run_id, "completed")
@@ -294,7 +295,9 @@ class TestSweepWithFakePool:
             factory = kwargs.get("executor_factory")
 
             class _Stub:
-                def run(self_inner, *, workflow_run_id: int) -> dict[str, Any]:
+                def run(
+                    self_inner, *, workflow_run_id: int, **_kw: Any
+                ) -> dict[str, Any]:
                     # Exercise the factory so its lease counter increments.
                     assert factory is not None
                     with factory() as executor:
@@ -347,7 +350,9 @@ class TestSweepWithFakePool:
             override = kwargs.get("args_override") or {}
 
             class _Stub:
-                def run(self_inner, *, workflow_run_id: int) -> dict[str, Any]:
+                def run(
+                    self_inner, *, workflow_run_id: int, **_kw: Any
+                ) -> dict[str, Any]:
                     assert factory is not None
                     with factory() as executor:
                         from srunx.domain import Job
@@ -575,17 +580,38 @@ class TestWebDispatchPoolLifecycle:
         anyio.run(_driver)
         assert close_events == ["closed"]
 
-    def test_dispatch_pool_size_capped_at_8(
+    @pytest.mark.parametrize(
+        ("jobs", "max_parallel", "expected"),
+        [
+            (1, 20, 20),  # one lease per running cell
+            (2, 1, 2),  # two independent jobs of one cell monitored at once
+            (8, 20, 32),  # capped
+        ],
+    )
+    def test_dispatch_pool_covers_jobs_monitored_at_once(
         self,
         isolated_db: Path,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        jobs: int,
+        max_parallel: int,
+        expected: int,
     ) -> None:
-        """``max_parallel=20`` → pool size clamped to 8."""
         from srunx.slurm.clients.ssh import SlurmSSHClientSpec
         from srunx.web.routers import workflows as wf_mod
 
-        yaml_path = _write_wf(tmp_path)
+        yaml_path = tmp_path / "wf.yaml"
+        yaml_path.write_text(
+            yaml.dump(
+                {
+                    "name": "ssh_sweep",
+                    "args": {"lr": 0.1},
+                    "jobs": [
+                        {"name": f"j{i}", "command": ["train.py"]} for i in range(jobs)
+                    ],
+                }
+            )
+        )
         spec = SlurmSSHClientSpec(
             profile_name=None,
             hostname="fake.example.com",
@@ -635,7 +661,9 @@ class TestWebDispatchPoolLifecycle:
         fake_request.app.state.background_tasks = None
 
         body = WorkflowRunRequest(
-            sweep=SweepSpecRequest(matrix={"lr": [0.01, 0.1]}, max_parallel=20)
+            sweep=SweepSpecRequest(
+                matrix={"lr": [0.01, 0.1]}, max_parallel=max_parallel
+            )
         )
 
         async def _call() -> dict[str, Any]:
@@ -648,7 +676,7 @@ class TestWebDispatchPoolLifecycle:
             )
 
         anyio.run(_call)
-        assert sizes == [8]
+        assert sizes == [expected]
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +707,9 @@ class TestBackwardCompat:
             captured_kwargs.append(kwargs)
 
             class _Stub:
-                def run(self_inner, *, workflow_run_id: int) -> dict[str, Any]:
+                def run(
+                    self_inner, *, workflow_run_id: int, **_kw: Any
+                ) -> dict[str, Any]:
                     _drive_workflow_run(workflow_run_id, "completed")
                     return {}
 
@@ -782,7 +812,7 @@ class TestSubmissionContextPassthrough:
 
             class _Stub:
                 def run(
-                    self_inner, *, workflow_run_id: int | None = None
+                    self_inner, *, workflow_run_id: int | None = None, **_kw: Any
                 ) -> dict[str, Any]:
                     assert workflow_run_id is not None
                     _drive_workflow_run(workflow_run_id, "completed")
@@ -821,7 +851,7 @@ class TestSubmissionContextPassthrough:
 
             class _Stub:
                 def run(
-                    self_inner, *, workflow_run_id: int | None = None
+                    self_inner, *, workflow_run_id: int | None = None, **_kw: Any
                 ) -> dict[str, Any]:
                     assert workflow_run_id is not None
                     _drive_workflow_run(workflow_run_id, "completed")

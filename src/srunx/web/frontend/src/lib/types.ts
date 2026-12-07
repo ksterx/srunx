@@ -28,7 +28,7 @@ export type JobEnvironment = {
 
 export type CommandJob = {
   name: string;
-  job_id?: number;
+  job_id?: string;
   status: JobStatus;
   depends_on?: string[];
   command: string[];
@@ -42,7 +42,7 @@ export type CommandJob = {
 
 export type ShellJob = {
   name: string;
-  job_id?: number;
+  job_id?: string;
   status: JobStatus;
   depends_on?: string[];
   script_path: string;

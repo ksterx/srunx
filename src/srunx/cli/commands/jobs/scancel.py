@@ -6,13 +6,16 @@ import typer
 from rich.console import Console
 
 import srunx.slurm.local as _slurm_local  # noqa: E402,I001 — kept so ``patch("srunx.slurm.local.Slurm")`` intercepts all call sites
+from srunx.cli._helpers.job_id_args import parse_job_id
 from srunx.cli._helpers.transport import job_target, resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.exceptions import JobNotFoundError, TransportError
 
 
 def scancel(
-    job_id: Annotated[int, typer.Argument(help="Job ID to cancel")],
+    job_id: Annotated[
+        str, typer.Argument(help="Job ID to cancel", callback=parse_job_id)
+    ],
     cluster: ClusterOpt = None,
     quiet: QuietOpt = False,
 ) -> None:

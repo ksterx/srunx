@@ -21,7 +21,10 @@ tools register and dispatch unchanged.
 
 from __future__ import annotations
 
+import functools
 import sys
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 
 def _installed_mcp_version() -> str | None:
@@ -98,7 +101,47 @@ mcp = _Server(
     "srunx",
     instructions=(
         "SLURM job management tools. Use these to submit jobs, monitor status, "
-        "manage workflows, check GPU resources, and sync files to remote clusters. "
-        "Most operations require either local SLURM access or a configured SSH profile."
+        "run workflows, check GPU resources, sync files and manage code snapshots "
+        "on local or SSH clusters. Every cluster-touching tool needs an explicit "
+        "`cluster` name (see list_clusters); no cluster is ever chosen for you. "
+        "Job ids are strings. run_workflow returns a run id immediately; follow "
+        "it with get_workflow_run and stop it with cancel_workflow_run."
     ),
 )
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def blocking_tool(*, server: Any = None, **tool_kwargs: Any) -> Callable[[_F], _F]:
+    """Register a synchronous tool so it does not block the event loop.
+
+    The MCP SDK calls a plain ``def`` tool on the event-loop thread, so a tool
+    that talks to a cluster, takes a lock or waits on the DB would freeze every
+    other request. This registers an ``async def`` wrapper that runs the body
+    through ``anyio.to_thread.run_sync`` (the worker thread gets a copy of the
+    current context). The wrapper keeps the tool's name, docstring and
+    signature, which FastMCP reads to build the tool schema.
+
+    Returns the *original* function so tests and other tools keep calling it
+    synchronously.
+
+    Args:
+        server: Registration target; defaults to the module singleton.
+        **tool_kwargs: Forwarded to ``server.tool(...)``.
+    """
+    target = mcp if server is None else server
+
+    def decorator(func: _F) -> _F:
+        import anyio.to_thread
+
+        @functools.wraps(func)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return await anyio.to_thread.run_sync(
+                functools.partial(func, *args, **kwargs)
+            )
+
+        target.tool(**tool_kwargs)(wrapper)
+        return func
+
+    return decorator

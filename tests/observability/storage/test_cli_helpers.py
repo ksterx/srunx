@@ -13,7 +13,9 @@ from srunx.domain import Job, JobEnvironment, JobResource
 from srunx.observability.storage.cli_helpers import (
     create_cli_workflow_run,
     list_recent_jobs,
+    record_job_metadata,
     record_submission_from_job,
+    recorded_array_ids,
 )
 
 
@@ -128,7 +130,7 @@ def _isolated_db(tmp_path, monkeypatch):
     srunx.common.config._config = None
 
 
-def _make_job(name: str, job_id: int, gpus: int = 0) -> Job:
+def _make_job(name: str, job_id: int | str, gpus: int = 0) -> Job:
     return Job(
         name=name,
         command=["echo", name],
@@ -158,3 +160,79 @@ class TestCreateCliWorkflowRun:
 
         monkeypatch.setattr(connection_mod, "init_db", boom)
         assert create_cli_workflow_run(workflow_name="pipeline") is None
+
+
+class TestTriggeredBy:
+    @staticmethod
+    def _triggered_by(run_id: int) -> str:
+        from srunx.observability.storage.connection import initialized_connection
+
+        with initialized_connection() as conn:
+            row = conn.execute(
+                "SELECT triggered_by FROM workflow_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return row[0]
+
+    def test_default_is_cli(self, _isolated_db):
+        run_id = create_cli_workflow_run(workflow_name="pipeline")
+        assert run_id is not None
+        assert self._triggered_by(run_id) == "cli"
+
+    def test_mcp_is_recorded(self, _isolated_db):
+        run_id = create_cli_workflow_run(workflow_name="pipeline", triggered_by="mcp")
+        assert run_id is not None
+        assert self._triggered_by(run_id) == "mcp"
+
+
+class TestStringJobIds:
+    """Array task ids (``123_4``) survive recording and queries (REQ-F1)."""
+
+    def test_list_recent_jobs_filters_by_array_task_id(self, _isolated_db):
+        record_submission_from_job(_make_job("task", "123_4"))
+        record_submission_from_job(_make_job("mangled", 1234))
+
+        jobs = list_recent_jobs(job_ids=["123_4"])
+        assert [j["job_id"] for j in jobs] == ["123_4"]
+        assert [j["job_name"] for j in jobs] == ["task"]
+
+    def test_record_completion_by_string_id(self, _isolated_db):
+        from srunx.domain import JobStatus
+        from srunx.observability.storage.cli_helpers import record_completion
+
+        record_submission_from_job(_make_job("task", "123_4"))
+        record_completion("123_4", JobStatus.COMPLETED)
+
+        jobs = list_recent_jobs(job_ids=["123_4"])
+        assert jobs[0]["status"] == "COMPLETED"
+
+
+class TestRecordedArrayIds:
+    def test_reads_metadata_array_flag(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import recorded_array_ids
+
+        record_submission_from_job(_make_job("arr", "123"), metadata={"array": True})
+        record_submission_from_job(_make_job("plain", "124"))
+
+        assert recorded_array_ids(["123", "124", "125"], scheduler_key="local") == {
+            "123"
+        }
+        assert recorded_array_ids(["123"], scheduler_key="ssh:dgx") == set()
+
+
+class TestRecordJobMetadata:
+    def test_array_flag_is_read_back(self) -> None:
+        job = Job(name="a", command=["x"], environment=JobEnvironment(conda="c"))
+        job.job_id = "123"
+        _record_ssh_job(job, profile="gold")
+        record_job_metadata("123", {"array": True}, scheduler_key="ssh:gold")
+        assert recorded_array_ids(["123"], scheduler_key="ssh:gold") == {"123"}
+        assert recorded_array_ids(["123"], scheduler_key="local") == set()
+
+    def test_failure_is_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(
+            "srunx.observability.storage.connection.initialized_connection", boom
+        )
+        record_job_metadata("1", {"array": True}, scheduler_key="local")  # no raise

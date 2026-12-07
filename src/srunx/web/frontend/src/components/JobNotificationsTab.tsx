@@ -14,7 +14,7 @@ import type {
 } from "../lib/types.ts";
 
 type JobNotificationsTabProps = {
-  jobId: number;
+  jobId: string;
 };
 
 type WatchRow = {

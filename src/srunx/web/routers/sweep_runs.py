@@ -7,18 +7,25 @@ list, detail, cell list, and cancel.
 from __future__ import annotations
 
 import sqlite3
+from functools import partial
 from typing import Any
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException
 
-from srunx.common.logging import get_logger
 from srunx.observability.storage.repositories.sweep_runs import SweepRunRepository
+from srunx.runtime.workflow.cancel import (
+    RunAlreadyTerminalError,
+    RunNotFoundError,
+)
+from srunx.runtime.workflow.cancel import (
+    cancel_sweep_run as cancel_sweep_run_service,
+)
+from srunx.slurm.clients.ssh import SlurmSSHClient
 
-from ..deps import get_db_conn
+from ..deps import get_adapter_or_none, get_db_conn
 
 router = APIRouter(prefix="/api/sweep_runs", tags=["sweep_runs"])
-logger = get_logger(__name__)
 
 
 def _serialize_sweep(row: Any) -> dict[str, Any]:
@@ -136,74 +143,51 @@ def _loads_json(raw: Any) -> Any:
 @router.post("/{sweep_run_id}/cancel", status_code=202)
 async def cancel_sweep_run(
     sweep_run_id: int,
+    adapter: SlurmSSHClient | None = Depends(get_adapter_or_none),
     conn: sqlite3.Connection = Depends(get_db_conn),
 ) -> dict[str, Any]:
-    """Stamp ``cancel_requested_at`` and ask the live orchestrator to drain.
+    """Cancel a sweep through the shared cancel service.
 
-    When the orchestrator isn't in-process (crash recovery), the DB-only
-    update is enough — the reconciler / aggregator observe it on their
-    next cycle and advance the sweep to cancelled.
+    Pending cells are drained and running cells stopped (their jobs
+    ``scancel``led), whether the sweep runs in this process or another one.
+    Only jobs recorded on the selected cluster are ``scancel``led there; any
+    other job (or every job, with no cluster selected) is reported in
+    ``warnings``.
     """
 
-    def _load_and_stamp() -> Any:
-        repo = SweepRunRepository(conn)
-        row = repo.get(sweep_run_id)
-        if row is None:
-            raise HTTPException(
-                status_code=404, detail=f"Sweep run {sweep_run_id} not found"
-            )
-        # ``request_cancel`` is guarded by ``cancel_requested_at IS NULL``
-        # so a second call is a no-op (returns False) but we still want
-        # to return the latest row to the caller.
-        repo.request_cancel(sweep_run_id)
-        return repo.get(sweep_run_id)
+    def _cancel_job(job_id: str) -> None:
+        if adapter is None:
+            raise RuntimeError("no cluster selected; job was not cancelled")
+        adapter.cancel_job(job_id)
 
-    refreshed = await anyio.to_thread.run_sync(_load_and_stamp)
-
-    # Best-effort drain. Errors here must not fail the HTTP response
-    # since the ``cancel_requested_at`` stamp already guarantees
-    # eventual convergence via the aggregator.
-    #
-    # Two code paths:
-    # 1. Live orchestrator in this process (typical CLI / same-process
-    #    Web run): delegate to ``request_cancel`` so the anyio task
-    #    group is cancelled in addition to the DB drain.
-    # 2. No live orchestrator (crash-recovery, separate-process cancel):
-    #    run the SQL drain directly. Without this, pending cells stay
-    #    ``pending`` and the sweep's ``status`` is never flipped to
-    #    ``draining``, which means :class:`SweepReconciler` cannot skip
-    #    them on the next startup and resumes cancelled work.
-    from srunx.runtime.sweep.orchestrator import (
-        drain_sweep_pending_cells,
-        get_active_orchestrator,
-    )
-
-    orch = get_active_orchestrator(sweep_run_id)
-    if orch is not None:
-        try:
-            await anyio.to_thread.run_sync(orch.request_cancel)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Sweep {}: request_cancel raised in active orchestrator",
+    try:
+        result = await anyio.to_thread.run_sync(
+            partial(
+                cancel_sweep_run_service,
                 sweep_run_id,
-                exc_info=True,
+                cancel_job=_cancel_job,
+                conn=conn,
+                scheduler_key=adapter.scheduler_key if adapter else None,
             )
-    else:
-        try:
-            await anyio.to_thread.run_sync(
-                lambda: drain_sweep_pending_cells(sweep_run_id)
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Sweep {}: drain_sweep_pending_cells raised",
-                sweep_run_id,
-                exc_info=True,
-            )
+        )
+    except RunNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Sweep run {sweep_run_id} not found"
+        ) from exc
+    except RunAlreadyTerminalError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Sweep run is already {exc.status}"
+        ) from exc
 
-    # Re-read after drain so the response reflects the draining status +
-    # updated counters.
     def _reload() -> Any:
         return SweepRunRepository(conn).get(sweep_run_id)
 
     final = await anyio.to_thread.run_sync(_reload)
-    return _serialize_sweep(final if final is not None else refreshed)
+    if final is None:
+        raise HTTPException(
+            status_code=404, detail=f"Sweep run {sweep_run_id} not found"
+        )
+    body = _serialize_sweep(final)
+    if result.warnings:
+        body["warnings"] = list(result.warnings)
+    return body

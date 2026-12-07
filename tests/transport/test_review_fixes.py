@@ -54,11 +54,11 @@ def _ssh_clusters(add_clusters):
 class _StubQueueClient:
     """Minimal ``Client`` stub."""
 
-    def __init__(self, responses: dict[int, JobSnapshot]) -> None:
+    def __init__(self, responses: dict[str, JobSnapshot]) -> None:
         self.responses = responses
-        self.calls: list[list[int]] = []
+        self.calls: list[list[str]] = []
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         self.calls.append(list(job_ids))
         return {jid: self.responses[jid] for jid in job_ids if jid in self.responses}
 
@@ -95,7 +95,7 @@ class TestPollerThreadsSchedulerKey:
         # Seed an SSH-recorded job + baseline PENDING transition under
         # scheduler_key='ssh:dgx'.
         JobRepository(conn).record_submission(
-            job_id=500,
+            job_id="500",
             name="ssh_job",
             status="PENDING",
             submission_source="web",
@@ -104,7 +104,7 @@ class TestPollerThreadsSchedulerKey:
             scheduler_key="ssh:dgx",
         )
         JobStateTransitionRepository(conn).insert(
-            job_id=500,
+            job_id="500",
             from_status=None,
             to_status="PENDING",
             source="webhook",
@@ -112,7 +112,7 @@ class TestPollerThreadsSchedulerKey:
         )
         WatchRepository(conn).create(kind="job", target_ref="job:ssh:dgx:500")
 
-        ssh = _StubQueueClient({500: JobSnapshot(status="RUNNING")})
+        ssh = _StubQueueClient({"500": JobSnapshot(status="RUNNING")})
         registry = _StubRegistry({"ssh:dgx": ssh})
 
         poller = ActiveWatchPoller(registry=registry, db_path=db_path)  # type: ignore[arg-type]
@@ -123,7 +123,8 @@ class TestPollerThreadsSchedulerKey:
         # latest_for_job('local', 500) lookup inside the poller would
         # return None and no transition would be written.
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            500, scheduler_key="ssh:dgx"
+            "500",
+            scheduler_key="ssh:dgx",
         )
         assert latest is not None, (
             "SSH transition lost — poller joined on scheduler_key='local'"
@@ -131,7 +132,7 @@ class TestPollerThreadsSchedulerKey:
         assert latest.to_status == "RUNNING"
 
         # And the jobs.status update targeted the SSH row.
-        job_row = JobRepository(conn).get(500, scheduler_key="ssh:dgx")
+        job_row = JobRepository(conn).get("500", scheduler_key="ssh:dgx")
         assert job_row is not None
         assert job_row.status == "RUNNING"
 
@@ -211,7 +212,7 @@ class TestMonitorJobsThreadsSchedulerKey:
 
             # Invoke the command function directly (bypasses Typer).
             monitor_cli.watch_jobs(
-                job_ids=[777],
+                job_ids=[777],  # type: ignore[list-item]
                 all_jobs=False,
                 schedule=None,
                 interval=60,
@@ -274,7 +275,7 @@ class TestWorkflowResponseResolvesSSHChildren:
 
         # Seed one SSH-backed child job + membership.
         row_id = JobRepository(conn).record_submission(
-            job_id=8001,
+            job_id="8001",
             name="ssh_child",
             status="RUNNING",
             submission_source="workflow",
@@ -397,14 +398,14 @@ class TestStatusSnapshotDoesNotRefresh:
         adapter.submission_source = "cli"
 
         # Stub queue_by_ids so status() gets a deterministic reply.
-        def _stub_queue(job_ids):
+        def _stub_queue(job_ids, **_kw):
             return {job_ids[0]: JobSnapshot(status="RUNNING")}
 
         adapter.queue_by_ids = _stub_queue  # type: ignore[method-assign]
 
         # Any lazy refresh would invoke subprocess.run inside BaseJob.refresh.
         with _patch("srunx.domain.jobs.subprocess.run") as sub_run:
-            job = adapter.status(12345)
+            job = adapter.status("12345")
             # Touch .status AFTER the static _REFRESH_INTERVAL has long
             # elapsed — a non-parked _last_refresh would fire sacct here.
             time.sleep(0.01)
@@ -664,7 +665,7 @@ class TestParseTargetRefHardening:
             _parse_target_ref,
         )
 
-        assert _parse_target_ref("job:local:42", "job") == ("local", 42)
+        assert _parse_target_ref("job:local:42", "job") == ("local", "42")
 
     def test_accepts_valid_ssh(self) -> None:
         from srunx.observability.monitoring.pollers.active_watch_poller import (
@@ -673,7 +674,7 @@ class TestParseTargetRefHardening:
 
         assert _parse_target_ref("job:ssh:my-cluster_01:42", "job") == (
             "ssh:my-cluster_01",
-            42,
+            "42",
         )
 
 

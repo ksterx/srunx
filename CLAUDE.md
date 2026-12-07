@@ -67,7 +67,7 @@ spelling, same meaning, everywhere:
 - **Native sbatch options srunx doesn't model itself pass straight
   through** — `--array`, `--qos`, `--dependency`, `--output`, `--error`,
   `--exclusive`, `--mail-type`, and the rest of the table in
-  `src/srunx/cli/_helpers/sbatch_passthrough.py` (`SBATCH_OPTIONS`) are
+  `src/srunx/common/sbatch_options.py` (`SBATCH_OPTIONS`) are
   recognized in all their real forms (`--array=1-10`, `--array 1-10`,
   `-a 1-10`, `-a1-10`) and forwarded to the actual `sbatch` invocation.
   Options with an *optional* argument (`--exclusive`, `--nice`, ...) only
@@ -99,15 +99,24 @@ spelling, same meaning, everywhere:
   output, and sbatch's `-W`/`--wait` (block until the job completes,
   scheduler-side) isn't exposed at all (different meaning from srunx's
   own `--wait`, which polls after submission).
-- **Known limitation**: array job IDs (e.g. `123_4`) are parsed with
-  `int()` in `srunx.slurm.clients._ssh_queries`, which silently drops the
-  `_4` suffix (`int("123_4")` is `1234`, Python's digit-separator
-  syntax) — `squeue`/`history` mis-track array jobs submitted via
-  `--array`. Not fixed by this passthrough; tracked separately.
+- **Job ids are strings.** Array task ids (`123_4`) stay intact end to end:
+  `JobSnapshot` / `BaseJob.job_id`, local and SSH clients, accounting
+  filters, the DB (`jobs.job_id` is `TEXT`, V7), repositories, pollers, Web,
+  CLI and MCP. The JSON `job_id` is a string in `--format json` output and
+  in the Web API (`"123"`, `"123_4"`), never a number. Parsing and
+  comparison live in `src/srunx/domain/job_ids.py` (`normalize_job_id`,
+  `base_job_id`, `array_task`); only `srunx/snapshot/` (lease files keep the
+  integer base id) and that module may call `int()` on a job id
+  (`tests/architecture/test_job_id_types.py`). A query for an array's parent
+  id (what `sbatch --array` prints) aggregates the task and range rows
+  (`123_[5-9]`) under it (`src/srunx/slurm/array_state.py`): non-terminal
+  while any is active, otherwise the most severe accounting state, `UNKNOWN`
+  (non-terminal) when accounting is unavailable. Range rows never decide a
+  single task's state; ids the parsers do not model (`123+0`) are skipped.
 
 ##### Script defaults (`#SBATCH` vs config)
 `srunx sbatch script.sh` parses the script's `#SBATCH` directives (the set in
-`DIRECTIVES` in `src/srunx/cli/_helpers/sbatch_resolve.py`) and forwards a
+`DIRECTIVES` in `src/srunx/runtime/sbatch/resolve.py`) and forwards a
 configured default only for options the script does not set and the user did
 not type. Built-in defaults are never forwarded (Slurm has its own). A warning
 is printed when the script contradicts a *cluster-specific* default
@@ -220,7 +229,7 @@ All job-management commands above accept `--cluster <name>` / `--quiet`
 A one-line banner on stderr always names the cluster and why it was chosen —
 e.g. `● Connected to user@host (cluster: <name> · via --cluster)` for SSH, or
 `● Local SLURM (cluster: <name> · via default_cluster)`. `--quiet` suppresses
-it. MCP never resolves implicitly: every tool takes an explicit `cluster`.
+it. MCP never resolves implicitly (see "MCP server" below): every cluster-touching tool takes an explicit `cluster`.
 
 `--profile` / `--local` / `$SRUNX_SSH_PROFILE` / `srunx ssh ...` are gone.
 History is keyed by (cluster, job_id); the DB scheduler key is `local` or
@@ -234,6 +243,7 @@ History is keyed by (cluster, job_id); the DB scheduler key is `local` or
 - `uv run srunx watch resources --min-gpus 4` - Block until N GPUs are free
 - `uv run srunx watch resources --min-gpus 2 --continuous` - Stream GPU availability changes
 - `uv run srunx watch resources --min-gpus 4 --partition gpu` - Scoped to one partition
+- `uv run srunx watch resources --cluster <name> --min-gpus 4` - Works over SSH clusters too (reads partitions through the cluster's transport)
 - `uv run srunx watch cluster --schedule 1h --notify $WEBHOOK` - Periodic cluster reports
 
 #### Clusters
@@ -364,6 +374,103 @@ that deliberately overrides a script's own `#SBATCH --export=NONE`. With neither
 job env vars nor a secret file, `--export=ALL` is not added and the script's own
 export policy wins.
 
+#### MCP server (`srunx-mcp`)
+Source: `src/srunx/mcp/` (`app.py` singleton + `blocking_tool`, `transport.py`,
+`helpers.py`, `tools/*.py`, registered by `server.py`). It gives an agent the
+same job, sync, snapshot and workflow operations as the CLI.
+
+- **Explicit cluster, never ambient.** Every cluster-touching tool requires a
+  non-empty `cluster`; an omitted or empty value fails even when
+  `$SRUNX_CLUSTER`, the project's `cluster` and `default_cluster` are set.
+  Project mounts come from an explicit `project` root, never from the
+  server's cwd. `validate_workflow` / `get_workflow` / `get_config` take an
+  optional `cluster` that only selects configuration (no scheduler contact);
+  `validate_workflow` / `get_workflow` / `list_workflows` also take `project`.
+- **Responses** are `{"success": true, ...}` or `{"success": false, "error",
+  "error_code", ...}`. Codes (`error_from_exception` in `mcp/helpers.py`):
+  `usage_error`, `submit_failed`, `needs_approval`, `lock_timeout`,
+  `mount_busy` (+ `held_by`), `sync_failed`, `log_not_found`,
+  `log_unreadable`, `not_found`, `already_terminal`, `target_mismatch`,
+  `unavailable` (scheduler / sacct could not answer: never an empty success),
+  `plan_token_mismatch`, `snapshot_failed`, `internal_error`. Job ids are
+  strings.
+- **Tools.** Jobs: `submit_job` (sbatch parity incl. `script_path`, `sbatch_args`,
+  `snapshot`, `dry_run`; plans through `runtime/sbatch`), `list_jobs`,
+  `get_job_status`, `cancel_job`, `get_job_logs`, `wait_for_job`, `job_history`
+  (srunx SQLite), `sacct` (cluster accounting). Cluster: `sinfo`,
+  `get_resources`, `wait_for_gpus`, `list_clusters`, `show_cluster`
+  (`env_var_names` only), `test_cluster`, `config_paths`, `get_config`.
+  Sync: `sync_files` (`direction`, `exclude`), `inspect_mount`. Snapshots:
+  `snapshot_create`, `snapshot_list`, `plan_snapshot_prune`, `prune_snapshots`.
+  Workflows: `create_workflow`, `get_workflow`, `validate_workflow`,
+  `list_workflows`, `run_workflow`, `get_workflow_run`, `list_workflow_runs`,
+  `cancel_workflow_run`. Templates: `list_templates`, `show_template`.
+  Notifications: `list_endpoints` (names only), `attach_notification`.
+- **Not exposed over MCP:** endpoint creation, cluster add / update / remove,
+  config set / unset / delete, secrets. No tool output contains secrets file
+  values, webhook URLs or key file contents
+  (`tests/integration/test_mcp_secret_exposure.py`). `get_config` still
+  reports configured `env_vars` values, as `srunx config show` does.
+- **Never blocks the event loop.** Cluster-touching tools are `async def`
+  (`wait_for_job`, `wait_for_gpus`, `run_workflow`) or registered with
+  `@blocking_tool()`, which runs the body in an anyio worker thread (with a
+  copy of the context).
+- **Snapshot prune is plan then apply.** `plan_snapshot_prune(cluster,
+  older_than)` is read-only and returns `removals`, `kept`, `scheduler_ok`
+  and a `plan_token` (digest of the removals, their fingerprints, the policy
+  and the cluster). `prune_snapshots(cluster, plan_token, older_than)`
+  re-plans, returns `plan_token_mismatch` (zero deletions) unless the token
+  still matches, and returns `unavailable` when the scheduler cannot be
+  queried. It never prompts and has no `include_unbound`; the rules in the
+  "Prune" section above apply unchanged. Shared code: `snapshot/gc.py`
+  (`plan_token`, `execute_prune`).
+- **Guards:** `tests/architecture/test_mcp_tool_surface.py` pins the tool
+  set and which tools are cluster-touching;
+  `tests/integration/test_mcp_explicit_cluster.py` exercises them with ambient
+  selection set; `tests/architecture/test_import_layers.py` forbids `cli`,
+  `mcp` and `web` importing each other (only `cli.commands.ui` → `web`).
+
+##### Asynchronous workflow runs (`run_workflow`)
+`run_workflow` returns as soon as the run exists: validation, guards, sync
+approval, mount locks, rsync and row creation happen inside the tool call (and
+fail fast there), then a worker thread
+(`runtime/workflow/background.py`, `BackgroundRunRegistry`) executes the run
+and closes the SSH pool, mount locks and run lock when it ends. The response
+carries `run_id` (plain) or `sweep_run_id` (sweep) with `finished: false`;
+`wait_seconds` (max 300) waits that long and returns the results when the run
+finished in time. Context scopes (`project_scope`, `activate_config`) are
+entered and left in the tool call; the worker activates its own copy.
+`WorkflowRunner` job threads run inside a copy of the submitting thread's
+context (`submit_in_context`), so they see the same active config.
+
+- `get_workflow_run` / `list_workflow_runs` report status, per-job ids and
+  states (or sweep cells + counters), the recorded target `cluster`, and
+  `orphaned` / `in_process`.
+- `cancel_workflow_run(run_id, kind, cluster)` verifies `cluster` against the
+  run's recorded target first (`target_mismatch` changes nothing), then sets
+  the cancel event and runs the shared cancel service
+  (`runtime/workflow/cancel.py`; Web uses it too): scancel of the run's jobs,
+  `cancelled` status, watches closed. A cancelled run ends `cancelled`, never
+  `failed`. Cancel is checked before each submission and retry (event and DB
+  status, so a Web / other-process cancel is seen), inside the job monitor
+  loops, and in sweep cells. A worker that stops on cancel scancels every job
+  it submitted.
+- **Run locks** (`runtime/workflow/run_lock.py`): an `flock` on
+  `<state_dir>/locks/run-<kind>-<id>.lock` owned by the process running an MCP
+  run, taken under the creation lock before the rows are visible. A
+  non-terminal run whose lock is free is `orphaned: true` (process died; jobs
+  already submitted may still run; plain runs are not resumed). `orphaned:
+  null` means the run never had a lock (CLI / Web runs). A handled worker
+  failure marks the run `failed` before the lock is released, so it is not
+  reported as orphaned.
+- **Reconciler rule:** `SweepReconciler` resumes a sweep only if it wins the
+  sweep's run lock (non-blocking, under the creation lock) and holds it for
+  the resumed run's lifetime; a live MCP sweep is never resumed.
+- **Held mounts:** the registry records mounts held by background runs from
+  lock acquisition to release; `submit_job` / `sync_files` / another
+  `run_workflow` on a held mount return `mount_busy` with `held_by` at once
+  instead of waiting for the flock timeout.
+
 #### Workflows
 - `uv run srunx flow run <yaml_file>` - Execute workflow from YAML
 - `uv run srunx flow run <yaml_file> --validate` - Validate without executing (replaces the old `flow validate` subcommand)
@@ -479,18 +586,20 @@ src/srunx/
 │   └── _version.py    # hatch-vcs auto-generated
 │
 ├── domain/            # Canonical models (Pydantic v2)
+│   ├── job_ids.py     # String job ids: normalize_job_id / base_job_id / array_task
 │   ├── jobs.py        # BaseJob / Job / ShellJob / JobResource / JobEnvironment / JobStatus / JobType / RunnableJobType / ContainerResource / DependencyType / JobDependency
 │   └── workflow.py    # Workflow
 │
 ├── runtime/           # Execution layer (no I/O primitives; sits above slurm/observability)
 │   ├── lifecycle.py   # JobLifecycleSink / CompositeSink / NoOpSink
 │   ├── rendering.py   # render_job_script + render_shell_job_script + SubmissionRenderContext + normalize_job_for_submission
+│   ├── sbatch/        # Framework-free sbatch planning/submission shared by CLI and MCP (request, options, resolve, plan, snapshot, submit, errors)
 │   ├── submission_plan.py  # plan_sbatch_submission / collect_touched_mounts / translate_local_to_remote / resolve_mount_for_path
 │   ├── templates.py   # Template registry + get_template_path / list_templates / get_template_info
 │   ├── _jinja/        # base.slurm.jinja
 │   ├── security/      # mount_paths + python_args guards
 │   ├── sweep/         # SweepSpec / SweepOrchestrator / aggregator / reconciler / state_service / expand
-│   └── workflow/      # WorkflowRunner + loader / safe_eval / transitions
+│   └── workflow/      # WorkflowRunner (+ submit_in_context) + loader / safe_eval / transitions; control (RunControl) / cancel (shared cancel service) / run_lock / run_context (recorded target) / background (BackgroundRunRegistry) / mounts / prep
 │
 ├── slurm/             # SLURM wrappers (local + SSH)
 │   ├── local.py       # LocalClient + Slurm wrapper + submit_job/retrieve_job/cancel_job
@@ -498,6 +607,11 @@ src/srunx/
 │   ├── ssh_executor.py # SlurmSSHExecutorPool
 │   ├── protocols.py   # Client / JobOperations / WorkflowJobExecutor / JobSnapshot / LogChunk
 │   ├── parsing.py     # GPU_TRES_RE, parse_slurm_datetime, parse_slurm_duration
+│   ├── array_state.py # Array parent-state aggregation (task + range rows)
+│   ├── accounting.py  # sacct wrapper rows
+│   ├── logs.py        # resolve_log_paths + log reading (scontrol → squeue → sacct → WorkDir)
+│   ├── waits.py       # wait_for_terminal (shared by MCP wait tools)
+│   ├── queue_filters.py, partitions.py
 │   └── states.py      # SLURM state normalisation
 │
 ├── transport/         # Cluster → transport resolver (scheduler key `local` / `ssh:<cluster>`)
@@ -531,7 +645,7 @@ src/srunx/
 │   ├── commands/      # Per-command-group modules: jobs (sbatch/squeue/scancel/sinfo/gpus/tail), reports (history), cluster, config, templates, snapshot, ui
 │   └── _helpers/      # debug_callback, sbatch_helpers, notification_setup, transport_options
 │
-├── mcp/               # MCP server for AI agent integration (FastMCP tool surface)
+├── mcp/               # MCP server for AI agent integration (app.py singleton + blocking_tool, transport.py, helpers.py, tools/{jobs,history,resources,workflows,workflow_runs,sync,snapshots,config,templates,notifications}.py)
 │
 └── web/               # FastAPI + React web UI
     ├── app.py, config.py, deps.py, sync_utils.py, serializers.py
@@ -633,6 +747,11 @@ srunx flow run --arg dataset=imagenet train.yaml
 srunx flow run --sweep lr=0.001,0.01 --max-parallel 2 --dry-run train.yaml
 ```
 
+Cancelling a sweep: the first Ctrl+C in `srunx flow run` only drains the
+pending cells (cells already running finish and their jobs keep running); a
+second Ctrl+C aborts the CLI. An MCP (`cancel_workflow_run`) or Web cancel also
+stops the running cells and `scancel`s their jobs.
+
 Constraints:
 
 - `max_parallel` is required (YAML or `--max-parallel`; Web API defaults to 4).
@@ -659,7 +778,10 @@ Constraints:
 DB schema (V3 migration): `sweep_runs` table + `workflow_runs.sweep_run_id`
 FK + widened `events.kind` / `watches.kind` CHECK allowlist. V4 migration
 widens `workflow_runs.triggered_by` CHECK to admit `'mcp'` alongside
-`'cli'`/`'web'`/`'schedule'`. Each cell has a
+`'cli'`/`'web'`/`'schedule'`. V7 (`v7_jobs_job_id_text`) rebuilds `jobs` with
+`job_id TEXT` (existing integer ids convert to their decimal strings; row
+PKs, FKs, `UNIQUE(scheduler_key, job_id)` and the AUTOINCREMENT mark are kept;
+transactional, safe under concurrent migration). Each cell has a
 per-cell `workflow_runs` row and inherits the parent's `sweep_run_id`. The
 parent `sweep_runs` row tracks aggregate counters (cells_pending /
 cells_running / cells_completed / cells_failed / cells_cancelled) that the

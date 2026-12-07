@@ -48,4 +48,4 @@ class DBRecorderSink:
             return
         from srunx.observability.storage.cli_helpers import record_completion
 
-        record_completion(int(job.job_id), job.status)
+        record_completion(job.job_id, job.status)

@@ -111,3 +111,68 @@ class TestMcpTransport:
             with mcp_transport("local"):
                 pass
         rt.job_ops.disconnect.assert_not_called()
+
+
+class TestOpenMcpTransport:
+    def test_close_disconnects_ssh_adapter_once(self):
+        from srunx.mcp.transport import open_mcp_transport
+
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        inner_close = MagicMock()
+
+        with patch(
+            "srunx.mcp.transport.open_transport", return_value=(rt, inner_close)
+        ):
+            _, close = open_mcp_transport("dgx")
+        close()
+        close()
+        inner_close.assert_called_once()
+        rt.job_ops.disconnect.assert_called_once()
+
+    def test_close_swallows_disconnect_errors(self):
+        from srunx.mcp.transport import open_mcp_transport
+
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        rt.job_ops.disconnect.side_effect = RuntimeError("boom")
+
+        with patch(
+            "srunx.mcp.transport.open_transport", return_value=(rt, MagicMock())
+        ):
+            _, close = open_mcp_transport("dgx")
+        close()
+
+    def test_local_close_does_not_disconnect(self):
+        from srunx.mcp.transport import open_mcp_transport
+
+        rt = MagicMock()
+        rt.transport_type = "local"
+
+        with patch(
+            "srunx.mcp.transport.open_transport", return_value=(rt, MagicMock())
+        ):
+            _, close = open_mcp_transport("local")
+        close()
+        rt.job_ops.disconnect.assert_not_called()
+
+    def test_ignores_server_cwd_project(self, tmp_path: Path, monkeypatch):
+        from srunx.common.config import load_settings
+        from srunx.mcp.transport import open_mcp_transport
+
+        (tmp_path / ".srunx").mkdir()
+        (tmp_path / ".srunx" / "config.toml").write_text('name = "cwdproj"\n')
+        monkeypatch.chdir(tmp_path)
+        assert load_settings().project_root is not None  # sanity: cwd is a project
+
+        rt = MagicMock()
+        rt.transport_type = "local"
+        seen: list[object] = []
+
+        def fake_open(**kwargs):
+            seen.append(load_settings().project_root)
+            return rt, MagicMock()
+
+        with patch("srunx.mcp.transport.open_transport", fake_open):
+            open_mcp_transport("local")
+        assert seen == [None]

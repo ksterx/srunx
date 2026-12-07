@@ -560,3 +560,97 @@ class TestSshBannerProxy:
             monkeypatch, SSHHost(hostname="dgx", user="u", proxy_jump="bastion")
         )
         assert "u@dgx via bastion" in body
+
+
+class TestOpenTransport:
+    def test_returns_transport_and_close(self):
+        from srunx.transport import open_transport
+
+        _write_user(CLUSTERS)
+        rt, close = open_transport(cluster="local", banner=False)
+        assert isinstance(rt, ResolvedTransport)
+        assert rt.scheduler_key == "local"
+        close()
+
+    def test_enters_no_config_scope(self):
+        from srunx.common.config import active_config
+        from srunx.transport import open_transport
+
+        _write_user(CLUSTERS)
+        before = active_config()
+        rt, close = open_transport(cluster="local", banner=False)
+        try:
+            assert active_config() is before
+        finally:
+            close()
+
+    def test_close_closes_pool_once_and_swallows_errors(self):
+        from srunx.transport import open_transport
+
+        _write_user(CLUSTERS)
+        pool = MagicMock()
+        pool.close.side_effect = RuntimeError("boom")
+        with patch(
+            "srunx.transport.registry._build_ssh_handle",
+            return_value=(_fake_ssh_handle("foo"), pool),
+        ):
+            _, close = open_transport(cluster="foo", banner=False)
+        close()
+        close()
+        pool.close.assert_called_once()
+
+    def test_resolve_transport_still_scopes_config(self):
+        from srunx.common.config import active_config
+
+        _write_user(CLUSTERS)
+        with resolve_transport(cluster="local", banner=False):
+            assert active_config() is not None
+
+
+class TestSlurmRunnerFor:
+    def test_ssh_joins_argv_with_quoting(self):
+        from srunx.transport import slurm_runner_for
+
+        handle = _fake_ssh_handle("foo")
+        handle.job_ops.run_slurm_command.return_value = ("out", "err", 3)
+        rt = ResolvedTransport(label="foo", source="--cluster", handle=handle)
+        run = slurm_runner_for(rt)
+        result = run(["tail", "-c", "5", "--", "/w/a b; $(touch x).out"])
+        assert result == ("out", "err", 3)
+        (cmd,), _ = handle.job_ops.run_slurm_command.call_args
+        assert cmd == "tail -c 5 -- '/w/a b; $(touch x).out'"
+
+    def test_ssh_without_runner_is_a_transport_error(self):
+        import dataclasses
+
+        from srunx.common.exceptions import TransportError
+        from srunx.transport import slurm_runner_for
+
+        handle = dataclasses.replace(
+            _fake_ssh_handle("foo"),
+            job_ops=object(),  # type: ignore[arg-type]
+        )
+        rt = ResolvedTransport(label="foo", source="--cluster", handle=handle)
+        with pytest.raises(TransportError):
+            slurm_runner_for(rt)
+
+    def test_local_runs_without_shell(self, tmp_path):
+        from srunx.transport import slurm_runner_for
+
+        _write_user(CLUSTERS)
+        with resolve_transport(cluster="local", banner=False) as rt:
+            run = slurm_runner_for(rt)
+        f = tmp_path / "a.txt"
+        f.write_text("hi")
+        out, _, rc = run(["cat", str(f)])
+        assert (out, rc) == ("hi", 0)
+
+    def test_local_missing_binary_is_a_failed_command(self):
+        from srunx.transport import slurm_runner_for
+
+        _write_user(CLUSTERS)
+        with resolve_transport(cluster="local", banner=False) as rt:
+            run = slurm_runner_for(rt)
+        _, err, rc = run(["definitely-not-a-binary-xyz"])
+        assert rc != 0
+        assert err

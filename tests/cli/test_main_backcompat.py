@@ -96,7 +96,7 @@ class TestSSHHappyPath:
         ):
             result = runner.invoke(app, ["scancel", "--cluster", "dgx", "12345"])
         assert result.exit_code == 0, result.output + result.stderr
-        job_ops.cancel.assert_called_once_with(12345)
+        job_ops.cancel.assert_called_once_with("12345")
 
 
 class TestProfileWhitespaceNormalized:

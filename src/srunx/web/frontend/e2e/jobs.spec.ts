@@ -95,31 +95,31 @@ test.describe("Jobs", () => {
         json: [
           {
             ...MOCK_JOBS[0],
-            job_id: 20001,
+            job_id: "20001",
             name: "completing-job",
             status: "COMPLETING",
           },
           {
             ...MOCK_JOBS[0],
-            job_id: 20002,
+            job_id: "20002",
             name: "nodefail-job",
             status: "NODE_FAIL",
           },
           {
             ...MOCK_JOBS[0],
-            job_id: 20003,
+            job_id: "20003",
             name: "preempted-job",
             status: "PREEMPTED",
           },
           {
             ...MOCK_JOBS[0],
-            job_id: 20004,
+            job_id: "20004",
             name: "suspended-job",
             status: "SUSPENDED",
           },
           {
             ...MOCK_JOBS[0],
-            job_id: 20005,
+            job_id: "20005",
             name: "unknown-status-job",
             status: "CONFIGURING",
           },
@@ -172,7 +172,7 @@ test.describe("Jobs", () => {
           json: [
             {
               ...MOCK_JOBS[0],
-              job_id: 30001,
+              job_id: "30001",
               name: "changing-job",
               status: "RUNNING",
             },
@@ -184,7 +184,7 @@ test.describe("Jobs", () => {
         json: [
           {
             ...MOCK_JOBS[0],
-            job_id: 30001,
+            job_id: "30001",
             name: "changing-job",
             status: "COMPLETED",
           },
@@ -213,13 +213,13 @@ test.describe("Jobs", () => {
         json: [
           {
             ...MOCK_JOBS[0],
-            job_id: 40001,
+            job_id: "40001",
             name: "null-status-job",
             status: null,
           },
           {
             ...MOCK_JOBS[0],
-            job_id: 40002,
+            job_id: "40002",
             name: "empty-status-job",
             status: "",
           },

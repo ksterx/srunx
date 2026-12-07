@@ -20,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.storage.repositories.endpoints import EndpointRepository
 from srunx.observability.storage.repositories.job_state_transitions import (
     JobStateTransitionRepository,
@@ -77,7 +78,7 @@ class AttachResult:
 def attach_job_notification(
     *,
     conn: sqlite3.Connection,
-    job_id: int,
+    job_id: str,
     endpoint_id: int,
     preset: str = "terminal",
     scheduler_key: str = "local",
@@ -121,6 +122,7 @@ def attach_job_notification(
 
     # V5 grammar: ``target_ref`` is ``job:<scheduler_key>:<id>``. The
     # ``scheduler_key`` kwarg encodes "local" / "ssh:<profile>" already.
+    job_id = normalize_job_id(job_id)
     target_ref = f"job:{scheduler_key}:{job_id}"
 
     # Dedup: ``(kind, target_ref)`` is not UNIQUE, so a second attach

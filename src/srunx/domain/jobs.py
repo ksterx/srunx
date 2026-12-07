@@ -5,12 +5,13 @@ import re
 import subprocess
 import time
 from enum import Enum
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import normalize_job_id
 
 logger = get_logger(__name__)
 
@@ -215,6 +216,22 @@ class ContainerResource(BaseModel):
         return self
 
 
+def validate_env_var_key(key: str) -> None:
+    """Raise ``ValueError`` (naming only the key) for an unusable env var name."""
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+        raise ValueError(
+            f"Invalid environment variable name: '{key}'. "
+            "Must be a valid identifier (letters, digits, underscores; "
+            "no leading digit, no whitespace/newline/NUL)."
+        )
+    if key.startswith(("SLURM_", "SBATCH_")):
+        raise ValueError(
+            f"Invalid environment variable name: '{key}'. "
+            "The 'SLURM_' and 'SBATCH_' prefixes are reserved by the "
+            "scheduler and cannot be set via env_vars."
+        )
+
+
 class JobEnvironment(BaseModel):
     """Job environment configuration."""
 
@@ -237,18 +254,7 @@ class JobEnvironment(BaseModel):
         empty keys and keys containing newline/NUL.
         """
         for key in v:
-            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
-                raise ValueError(
-                    f"Invalid environment variable name: '{key}'. "
-                    "Must be a valid identifier (letters, digits, underscores; "
-                    "no leading digit, no whitespace/newline/NUL)."
-                )
-            if key.startswith(("SLURM_", "SBATCH_")):
-                raise ValueError(
-                    f"Invalid environment variable name: '{key}'. "
-                    "The 'SLURM_' and 'SBATCH_' prefixes are reserved by the "
-                    "scheduler and cannot be set via env_vars."
-                )
+            validate_env_var_key(key)
         return v
 
     @model_validator(mode="before")
@@ -282,7 +288,7 @@ class JobEnvironment(BaseModel):
 
 class BaseJob(BaseModel):
     name: str = Field(default="job", description="Job name")
-    job_id: int | None = Field(default=None, description="SLURM job ID")
+    job_id: str | None = Field(default=None, description="SLURM job ID")
     depends_on: list[str] = Field(
         default_factory=list, description="Task dependencies for workflow execution"
     )
@@ -293,6 +299,15 @@ class BaseJob(BaseModel):
             "`{{ deps.<this_job>.<key> }}` at workflow load time."
         ),
     )
+
+    @field_validator("job_id", mode="before")
+    @classmethod
+    def _coerce_job_id(cls, v: Any) -> Any:
+        # Ints (legacy callers, DB rows) become decimal strings; strings are
+        # validated so "123_4" stays intact instead of passing through int().
+        if v is None:
+            return None
+        return normalize_job_id(v)
 
     @field_validator("exports")
     @classmethod

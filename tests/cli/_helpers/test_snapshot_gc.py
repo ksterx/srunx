@@ -11,12 +11,11 @@ from rich.console import Console
 
 from srunx.cli._helpers.snapshot_gc import (
     execute_plan,
-    list_as_json,
     render_list_table,
     render_plan,
-    slurm_runner,
 )
 from srunx.snapshot.errors import SnapshotLockTimeoutError
+from srunx.snapshot.gc import list_as_json, slurm_runner
 from srunx.snapshot.inventory import PruneRepoResult, PruneTarget
 from srunx.snapshot.prune import decide
 from tests.snapshot.test_prune import (

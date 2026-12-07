@@ -51,11 +51,20 @@ type Toast =
 // watch. The ``target_ref`` is ``job:local:<id>`` or ``job:ssh:<profile>:<id>``
 // — both end with ``:<id>``, so stripping the last colon segment gives us
 // the job id regardless of transport.
-function jobIdFromTargetRef(targetRef: string): number | null {
+const JOB_ID_RE = /^\d+(_(\d+|\[[0-9,\-:%]+\]))?$/;
+
+function jobIdFromTargetRef(targetRef: string): string | null {
   const tail = targetRef.split(":").pop();
-  if (!tail) return null;
-  const n = Number(tail);
-  return Number.isFinite(n) ? n : null;
+  if (!tail || !JOB_ID_RE.test(tail)) return null;
+  return tail;
+}
+
+/** Sort key for job id strings: base id, then array task (ranges sort first). */
+function jobIdSortKey(id: string | undefined): [number, number] {
+  if (!id) return [-Infinity, -Infinity];
+  const [base, task] = id.split("_");
+  const taskNum = Number(task);
+  return [Number(base), task !== undefined && !Number.isNaN(taskNum) ? taskNum : -1];
 }
 
 export function Jobs() {
@@ -64,7 +73,7 @@ export function Jobs() {
   const [statusFilter, setStatusFilter] = useState<JobStatus | "ALL">("ALL");
   const [actionError, setActionError] = useState<string | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
-  const [bellPending, setBellPending] = useState<Set<number>>(new Set());
+  const [bellPending, setBellPending] = useState<Set<string>>(new Set());
 
   const {
     data: jobList,
@@ -83,7 +92,7 @@ export function Jobs() {
   const { data: srunxConfig } = useApi(() => configApi.get(), []);
 
   const jobsWithWatches = useMemo(() => {
-    const set = new Set<number>();
+    const set = new Set<string>();
     for (const w of openWatches ?? []) {
       const id = jobIdFromTargetRef(w.target_ref);
       if (id !== null) set.add(id);
@@ -106,7 +115,9 @@ export function Jobs() {
       const aTerminal = TERMINAL_STATUSES.has(a.status);
       const bTerminal = TERMINAL_STATUSES.has(b.status);
       if (aTerminal !== bTerminal) return aTerminal ? 1 : -1;
-      return (b.job_id ?? -Infinity) - (a.job_id ?? -Infinity);
+      const [ab, at] = jobIdSortKey(a.job_id);
+      const [bb, bt] = jobIdSortKey(b.job_id);
+      return bb - ab || bt - at;
     });
 
   // Auto-dismiss success/warning toasts after 4s. Errors stick until cleared.
@@ -116,7 +127,7 @@ export function Jobs() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const handleCancel = async (jobId: number) => {
+  const handleCancel = async (jobId: string) => {
     try {
       setActionError(null);
       await jobsApi.cancel(jobId);
@@ -128,7 +139,7 @@ export function Jobs() {
     }
   };
 
-  const setBellPendingFor = (jobId: number, pending: boolean) => {
+  const setBellPendingFor = (jobId: string, pending: boolean) => {
     setBellPending((prev) => {
       const next = new Set(prev);
       if (pending) next.add(jobId);
@@ -137,7 +148,7 @@ export function Jobs() {
     });
   };
 
-  const handleToggleBell = async (jobId: number) => {
+  const handleToggleBell = async (jobId: string) => {
     if (bellPending.has(jobId)) return;
     setActionError(null);
     setBellPendingFor(jobId, true);
@@ -204,7 +215,7 @@ export function Jobs() {
     }
   };
 
-  const openJobDetail = (jobId: number) => {
+  const openJobDetail = (jobId: string) => {
     navigate(`/jobs/${jobId}`);
   };
 

@@ -188,7 +188,7 @@ class TestLeasedSnapshot:
             assert handle.lease_path == (
                 f"{REPO_DIR}/leases/{store.commit_lease.lease_id}.json"
             )
-            handle.bind(4242)
+            handle.bind("4242")
         assert store.calls == ["probe", "push", "commit", "bind"]
         assert store.bound_lease is not None
         assert store.bound_lease.state == "bound" and store.bound_lease.job_id == 4242
@@ -199,7 +199,7 @@ class TestLeasedSnapshot:
         store = FakeStore()
         with make_service(store).leased_snapshot(make_plan()) as handle:
             meta = handle.metadata()
-            handle.bind(1)
+            handle.bind("1")
         assert meta == {
             "snapshot": {
                 "repo_id": "proj-0123456789ab",
@@ -266,7 +266,7 @@ class TestLeasedSnapshot:
         store = FakeStore()
         store.bind_result = SnapshotRemoteError("lock timeout")
         with make_service(store).leased_snapshot(make_plan()) as handle:
-            handle.bind(9)  # must not raise
+            handle.bind("9")  # must not raise
         assert handle.lease.state == "provisional"
         assert not handle.is_bound
         assert "delete_lease" not in store.calls
@@ -279,7 +279,7 @@ class TestLeasedSnapshot:
         store = FakeStore()
         store.bind_result = False
         with make_service(store).leased_snapshot(make_plan()) as handle:
-            handle.bind(11)
+            handle.bind("11")
         assert handle.lease.state == "bound" and handle.lease.job_id == 11
         errors = messages(logs, "ERROR")
         assert len(errors) == 1 and TREE in errors[0] and "11" in errors[0]
@@ -291,7 +291,7 @@ class TestLeasedSnapshot:
         store = FakeStore()
         with pytest.raises(RuntimeError):
             with make_service(store).leased_snapshot(make_plan()) as handle:
-                handle.bind(5)
+                handle.bind("5")
                 raise RuntimeError("later failure")
         assert "delete_lease" not in store.calls
         assert not messages(logs, "WARNING")
@@ -330,12 +330,34 @@ def _sacct_runner(
     return run
 
 
+class TestLeaseBindAcceptsStringId:
+    """``bind`` takes the string job id; the lease file keeps an integer."""
+
+    def _bind(self, job_id: str) -> FakeStore:
+        store = FakeStore()
+        with make_service(store).leased_snapshot(make_plan()) as handle:
+            handle.bind(job_id)
+        return store
+
+    def test_plain_id_is_stored_as_integer(self) -> None:
+        store = self._bind("4242")
+        assert store.bound_lease is not None
+        assert store.bound_lease.job_id == 4242
+
+    def test_array_task_id_binds_the_integer_base_id(self) -> None:
+        store = self._bind("123_4")
+        assert store.bound_lease is not None
+        assert store.bound_lease.job_id == 123
+        assert isinstance(store.bound_lease.job_id, int)
+        assert '"job_id":123' in store.bound_lease.to_json().replace(" ", "")
+
+
 class TestBindCluster:
     def _bind(self, store: FakeStore, execute: SlurmExecute | None) -> None:
         with make_service(store, slurm_execute=execute).leased_snapshot(
             make_plan()
         ) as handle:
-            handle.bind(9)
+            handle.bind("9")
 
     def test_cluster_is_stored_when_found(self) -> None:
         store = FakeStore()

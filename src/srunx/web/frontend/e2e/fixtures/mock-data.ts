@@ -3,7 +3,7 @@
 export const MOCK_JOBS = [
   {
     name: "train-resnet",
-    job_id: 10001,
+    job_id: "10001",
     status: "RUNNING",
     depends_on: [],
     command: ["python", "train.py", "--model", "resnet50"],
@@ -19,7 +19,7 @@ export const MOCK_JOBS = [
   },
   {
     name: "preprocess-data",
-    job_id: 10002,
+    job_id: "10002",
     status: "COMPLETED",
     depends_on: [],
     command: ["python", "preprocess.py"],
@@ -33,7 +33,7 @@ export const MOCK_JOBS = [
   },
   {
     name: "evaluate-model",
-    job_id: 10003,
+    job_id: "10003",
     status: "PENDING",
     depends_on: ["train-resnet"],
     command: ["python", "evaluate.py"],
@@ -46,7 +46,7 @@ export const MOCK_JOBS = [
   },
   {
     name: "failed-job",
-    job_id: 10004,
+    job_id: "10004",
     status: "FAILED",
     depends_on: [],
     command: ["python", "broken.py"],
@@ -137,7 +137,7 @@ export const MOCK_RESOURCES = [
 
 export const MOCK_HISTORY = [
   {
-    job_id: 10001,
+    job_id: "10001",
     job_name: "train-resnet",
     command: "python train.py",
     status: "RUNNING",
@@ -148,7 +148,7 @@ export const MOCK_HISTORY = [
     gpus: 4,
   },
   {
-    job_id: 10002,
+    job_id: "10002",
     job_name: "preprocess-data",
     command: "python preprocess.py",
     status: "COMPLETED",

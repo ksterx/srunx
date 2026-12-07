@@ -4,13 +4,14 @@ Focus: REQ-3 / AC-4 — a positional-script submission must forward the
 built ``JobEnvironment`` into the ``ShellJob`` instead of dropping it, so
 ``--env`` is effective for scripts identically to ``--wrap``.
 
-We patch ``_submit_via_transport`` to capture the *built* job (and patch
+We patch ``submit_sbatch`` to capture the *built* job (and patch
 ``resolve_transport`` to a no-op context) so the assertion is on the model
 the CLI constructed, not on any real SLURM/SSH I/O.
 """
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -19,11 +20,48 @@ from typer.testing import CliRunner
 
 from srunx.cli.main import app
 from srunx.domain import ShellJob
+from srunx.runtime.sbatch.request import SubmitResult
 
 
 @pytest.fixture
 def runner() -> CliRunner:
     return CliRunner()
+
+
+def _as_submit_sbatch(fake):
+    """Adapt ``fake(job=..., extra_sbatch_args=..., ...)`` to ``submit_sbatch``.
+
+    The CLI hands the service a plan; these tests assert on the job model and
+    on the token list the plan carries (``None`` when empty, as the transport
+    receives it), so the plan's fields are passed under their old names.
+    """
+
+    def submit(
+        plan, rt, *, callbacks=(), assume_yes=False, verbose=False, on_event=None
+    ):
+        job = fake(
+            job=plan.job,
+            extra_sbatch_args=list(plan.extra_sbatch_args) or None,
+            script_path=plan.script_path,
+            sync_flag=plan.sync,
+            template=plan.template,
+            force_sync=plan.force_sync,
+            inject_job_name=plan.inject_job_name,
+            snapshot=plan.snapshot_plan,
+            verbose=verbose,
+            callbacks=list(callbacks),
+            assume_yes=assume_yes,
+        )
+        return SubmitResult(
+            job=job,
+            job_id=str(job.job_id),
+            name=job.name,
+            route="temp_upload",
+            synced_mount=None,
+            warnings=(),
+        )
+
+    return submit
 
 
 @contextmanager
@@ -52,8 +90,8 @@ def test_positional_script_forwards_env_to_shell_job(runner, tmp_path):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -88,8 +126,8 @@ def test_quiet_short_flag_is_Q_not_q(runner, tmp_path):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -128,8 +166,8 @@ def test_removed_alias_exits_2(runner, tmp_path, alias):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -156,8 +194,8 @@ def test_wrap_mode_does_not_forward_resource_flags(runner):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -205,8 +243,8 @@ def test_passthrough_forms_reach_extra_sbatch_args(runner, tmp_path, extra_argv)
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -252,8 +290,8 @@ def test_log_dir_output_precedence(runner, tmp_path):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -294,8 +332,8 @@ def test_wrap_mode_forwards_passthrough_only(runner):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -368,8 +406,8 @@ def test_help_still_works(runner, tmp_path):
             _fake_resolve_transport,
         ),
         patch(
-            "srunx.cli.commands.jobs.sbatch._submit_via_transport",
-            side_effect=fake_submit,
+            "srunx.cli.commands.jobs.sbatch.submit_sbatch",
+            side_effect=_as_submit_sbatch(fake_submit),
         ),
     ):
         result = runner.invoke(
@@ -405,7 +443,7 @@ def snapshot_env(monkeypatch, tmp_path):
     """Fake plan + service + profile so snapshot mode runs without git or SSH."""
     from contextlib import contextmanager as cm
 
-    from srunx.cli._helpers import snapshot_submit as ss
+    from srunx.runtime.sbatch import snapshot as ss
     from srunx.snapshot import PreparedSnapshot
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
@@ -416,7 +454,7 @@ def snapshot_env(monkeypatch, tmp_path):
         state["plan_calls"].append({"script": script, "rev": rev})  # type: ignore[attr-defined]
         return _snapshot_plan()
 
-    monkeypatch.setattr("srunx.cli.commands.jobs.sbatch.build_snapshot_plan", fake_plan)
+    monkeypatch.setattr("srunx.runtime.sbatch.plan.build_snapshot_plan", fake_plan)
 
     class _Handle:
         def __init__(self, prepared):
@@ -651,7 +689,7 @@ def test_snapshot_rejects_clusters_directive_in_the_committed_script(
         script_text="#!/bin/bash\n#SBATCH --clusters=other\necho\n",
     )
     monkeypatch.setattr(
-        "srunx.cli.commands.jobs.sbatch.build_snapshot_plan",
+        "srunx.runtime.sbatch.plan.build_snapshot_plan",
         lambda *, script, rev, cwd: plan,
     )
     script = tmp_path / "job.sbatch"
@@ -665,7 +703,7 @@ def test_snapshot_rejects_clusters_directive_in_the_committed_script(
 
 
 def test_clusters_passthrough_is_still_accepted_without_snapshot(runner, tmp_path):
-    from srunx.cli._helpers.snapshot_submit import validate_snapshot_options
+    from srunx.runtime.sbatch.snapshot import validate_snapshot_options
 
     assert (
         validate_snapshot_options(
@@ -709,3 +747,80 @@ def test_snapshot_sbatch_defaults_follow_commit_directives(
     extra = rt.job_ops.submit_remote_sbatch.call_args.kwargs["extra_sbatch_args"]
     assert "--exclude=n[1-4]" in extra
     assert "--requeue" in extra
+
+
+class TestServiceErrorsMapToCliExits:
+    """``srunx sbatch`` reports service errors by ``exc.exit_code``."""
+
+    def _invoke(self, runner, tmp_path, error):
+        script = tmp_path / "run.sh"
+        script.write_text("#!/bin/bash\necho hi\n")
+        with (
+            patch(
+                "srunx.cli.commands.jobs.sbatch.resolve_transport",
+                _fake_resolve_transport,
+            ),
+            patch("srunx.cli.commands.jobs.sbatch.submit_sbatch", side_effect=error),
+        ):
+            return runner.invoke(
+                app, ["sbatch", "--cluster", "test-profile", str(script)]
+            )
+
+    def test_submit_error_with_exit_code_2_is_a_parameter_error(self, runner, tmp_path):
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
+
+        result = self._invoke(
+            runner, tmp_path, SbatchSubmissionError("sbatch failed: x", exit_code=2)
+        )
+        assert result.exit_code == 2
+        assert "sbatch failed: x" in result.output
+
+    def test_submit_error_defaults_to_exit_1_with_a_plain_message(
+        self, runner, tmp_path
+    ):
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
+
+        result = self._invoke(
+            runner, tmp_path, SbatchSubmissionError("remote exploded")
+        )
+        assert result.exit_code == 1
+        assert "Error: remote exploded" in result.output
+
+    def test_unapproved_sync_target_exits_2(self, runner, tmp_path):
+        from srunx.sync.approval import SyncNotApprovedError
+
+        result = self._invoke(
+            runner,
+            tmp_path,
+            SyncNotApprovedError(
+                "First sync needs approval.",
+                cluster="gold",
+                local="/l",
+                remote="/r/proj",
+            ),
+        )
+        assert result.exit_code == 2
+        assert "First sync needs approval." in result.output
+
+
+def test_invalid_request_is_reported_before_a_malformed_env(runner, tmp_path):
+    """A rejected option comes first, as it always did; ``--env`` is parsed
+    after the request's own validation."""
+    result = runner.invoke(
+        app,
+        [
+            "sbatch",
+            "--cluster",
+            "test-profile",
+            "--wrap",
+            "x",
+            "--env",
+            "NOEQ",
+            "--sbatch-arg=--parsable",
+        ],
+    )
+    assert result.exit_code == 2
+    # Rich styles the error box under GitHub Actions (NO_COLOR keeps bold).
+    assert "not allowed via --sbatch-arg" in re.sub(
+        r"\x1b\[[0-9;]*m", "", result.output
+    )

@@ -17,6 +17,7 @@ Callers pass ``scheduler_key='local'`` explicitly for local SLURM, or
 
 from __future__ import annotations
 
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.storage.models import JobStateTransition, TransitionSource
 from srunx.observability.storage.repositories.base import BaseRepository, now_iso
 
@@ -41,16 +42,16 @@ class JobStateTransitionRepository(BaseRepository):
         "jst.source AS source",
     )
 
-    def _resolve_jobs_row_id(self, job_id: int, scheduler_key: str) -> int | None:
+    def _resolve_jobs_row_id(self, job_id: str, scheduler_key: str) -> int | None:
         row = self.conn.execute(
             "SELECT id FROM jobs WHERE scheduler_key = ? AND job_id = ?",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         ).fetchone()
         return int(row["id"]) if row is not None else None
 
     def insert(
         self,
-        job_id: int,
+        job_id: str,
         from_status: str | None,
         to_status: str,
         source: TransitionSource,
@@ -84,7 +85,7 @@ class JobStateTransitionRepository(BaseRepository):
         return int(cur.lastrowid or 0)
 
     def latest_for_job(
-        self, job_id: int, *, scheduler_key: str
+        self, job_id: str, *, scheduler_key: str
     ) -> JobStateTransition | None:
         """Return the most recent transition for ``(scheduler_key, job_id)``.
 
@@ -103,12 +104,12 @@ class JobStateTransitionRepository(BaseRepository):
             "LEFT JOIN jobs j ON j.id = jst.jobs_row_id "
             "WHERE j.scheduler_key = ? AND j.job_id = ? "
             "ORDER BY jst.observed_at DESC, jst.id DESC LIMIT 1",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         ).fetchone()
         return self._row_to_model(row, JobStateTransition)
 
     def history_for_job(
-        self, job_id: int, *, scheduler_key: str
+        self, job_id: str, *, scheduler_key: str
     ) -> list[JobStateTransition]:
         """Return all transitions for the given job in chronological order.
 
@@ -121,7 +122,7 @@ class JobStateTransitionRepository(BaseRepository):
             "LEFT JOIN jobs j ON j.id = jst.jobs_row_id "
             "WHERE j.scheduler_key = ? AND j.job_id = ? "
             "ORDER BY jst.observed_at ASC, jst.id ASC",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         ).fetchall()
         return [
             self._row_to_model(r, JobStateTransition)  # type: ignore[misc]

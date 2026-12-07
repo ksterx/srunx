@@ -27,10 +27,10 @@ class TestJobMonitorErrorRecovery:
         jobs = monitor._get_monitored_jobs()
 
         assert len(jobs) == 2
-        assert jobs[0].job_id == 123
+        assert jobs[0].job_id == "123"
         assert jobs[0].status == JobStatus.RUNNING
         # Second job should be placeholder with UNKNOWN status
-        assert jobs[1].job_id == 456
+        assert jobs[1].job_id == "456"
         assert jobs[1].status == JobStatus.UNKNOWN
 
     def test_get_monitored_jobs_all_fail(self):
@@ -43,7 +43,7 @@ class TestJobMonitorErrorRecovery:
 
         assert len(jobs) == 3
         assert all(job.status == JobStatus.UNKNOWN for job in jobs)
-        assert [job.job_id for job in jobs] == [123, 456, 789]
+        assert [job.job_id for job in jobs] == ["123", "456", "789"]
 
     def test_check_condition_with_error_doesnt_crash(self):
         """Test that check_condition doesn't crash on SLURM errors."""

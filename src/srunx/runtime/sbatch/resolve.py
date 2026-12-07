@@ -1,4 +1,8 @@
-"""Merge config defaults with a script's ``#SBATCH`` directives (design §6).
+"""Resolve a submission from config defaults and a script's ``#SBATCH`` directives.
+
+Also holds the ``#SBATCH`` scanning helpers and the offline job-name resolution.
+
+Merging (design §6):
 
 ``srunx sbatch script.sh`` must not override what the script itself
 declares. Values from config layers 2–6 (system / user / cluster /
@@ -9,17 +13,147 @@ never forwarded — Slurm already has its own.
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from srunx.cli._helpers.sbatch_helpers import last_option_value, script_sbatch_tokens
 from srunx.common.sbatch_options import (
     CPU_OPTIONS,
     GPU_OPTIONS,
     MEM_OPTIONS,
     option_group,
 )
+
+
+def last_option_value(tokens: Sequence[str], short: str, long: str) -> str | None:
+    """Value of the LAST ``-s V`` / ``-sV`` / ``--long V`` / ``--long=V`` in *tokens*.
+
+    Last-wins matches SLURM's semantics within a directive line. A trailing
+    option with no value is ignored. ``None`` when the option is absent.
+    """
+    result: str | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith(f"{long}="):
+            result = tok.split("=", 1)[1]
+        elif tok in (long, short) and i + 1 < len(tokens):
+            result = tokens[i + 1]
+            i += 1
+        elif tok.startswith(short) and not tok.startswith("--") and len(tok) > 2:
+            result = tok[2:]
+        i += 1
+    return result
+
+
+def job_name_from_tokens(tokens: list[str]) -> str | None:
+    """Extract ``--job-name`` / ``-J`` from one ``#SBATCH`` line's tokens.
+
+    ``None`` when the line carries no (or an empty) job-name option.
+    """
+    return last_option_value(tokens, "-J", "--job-name") or None
+
+
+def script_sbatch_tokens(text: str) -> list[list[str]]:
+    """Tokenise each ``#SBATCH`` directive line at the top of a script's text.
+
+    Mirrors ``sbatch``'s own directive scan: read ``#SBATCH`` lines from the
+    top, stop at the first non-blank, non-comment line (the first executable
+    command). Returns one token list per directive line, in file order. A line
+    that cannot be shell-split is skipped.
+    """
+    lines: list[list[str]] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#SBATCH"):
+            try:
+                lines.append(shlex.split(stripped[len("#SBATCH") :]))
+            except ValueError:
+                continue
+            continue
+        if stripped.startswith("#"):
+            continue  # shebang / comment line — keep scanning
+        break  # first executable line ends #SBATCH processing
+    return lines
+
+
+def script_job_name_from_text(text: str) -> str | None:
+    """Return the job name declared by ``#SBATCH`` directives in script text.
+
+    Honours the LAST ``--job-name`` / ``-J`` seen. ``None`` when absent.
+
+    Only the job-name option is parsed (not a general ``#SBATCH`` grammar);
+    a ``%x`` / env-expansion inside a name is returned verbatim (best-effort
+    — the value is used only for srunx's own display, never re-injected).
+    """
+    found: str | None = None
+    for tokens in script_sbatch_tokens(text):
+        name = job_name_from_tokens(tokens)
+        if name is not None:
+            found = name  # last directive wins, matching SLURM
+    return found
+
+
+def script_job_name(script_path: Path | str) -> str | None:
+    """Return the job name declared by a script file's ``#SBATCH`` directives.
+
+    Returns ``None`` when no such directive exists or the file can't be read
+    — callers fall back to SLURM's default naming.
+    """
+    try:
+        # ``errors="replace"`` so a non-UTF-8 byte anywhere in the script
+        # (e.g. a locale-encoded comment) never raises — such scripts are
+        # valid shell and previously submitted fine (rsync is byte-exact,
+        # the remote sbatch reads the bytes); this display-only scan must
+        # not become a new failure point. ``UnicodeDecodeError`` subclasses
+        # ``ValueError``, NOT ``OSError``, so it would otherwise escape.
+        text = Path(script_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return script_job_name_from_text(text)
+
+
+def resolve_job_name(
+    script: Path | str,
+    cli_name: str,
+    *,
+    cli_name_explicit: bool,
+    script_text: str | None = None,
+) -> tuple[str, bool]:
+    """Resolve ``(logical job name, inject-as---job-name?)`` for a positional script.
+
+    Name precedence mirrors ``sbatch``: an explicit CLI ``-J`` wins, else
+    the script's own ``#SBATCH --job-name`` / ``-J`` directive, else the
+    script's file name (sbatch(1): "The default job name is the name of the
+    batch script"). Resolved offline so srunx's CLI display / history match
+    the scheduler without a post-submit ``squeue`` / ``sacct`` query.
+
+    The second element says whether to place ``--job-name`` on the sbatch
+    command line. Injection is suppressed **only** when the script declares
+    its own directive and the user didn't type ``-J`` — then the directive
+    must win. With no directive we inject the resolved name so SLURM agrees
+    with srunx; this is essential on the temp-upload path, where the script
+    is uploaded to a random ``job_<uuid>.sh`` and SLURM's *default* name
+    would be that opaque temp filename rather than the source basename.
+
+    ``script_text`` (snapshot mode) supplies the script's content from the
+    commit, so the local file is neither read nor required to exist.
+    """
+    if cli_name_explicit:
+        return cli_name, True
+    directive = (
+        script_job_name_from_text(script_text)
+        if script_text is not None
+        else script_job_name(script)
+    )
+    if directive is not None:
+        return directive, False
+    return Path(script).name, True
+
 
 # The #SBATCH options srunx understands: canonical long name → short form.
 DIRECTIVES: dict[str, str | None] = {
@@ -94,10 +228,7 @@ _UNTABLED_SBATCH_OPTIONS = frozenset(
 
 
 def _known_long_options() -> frozenset[str]:
-    from srunx.cli._helpers.sbatch_passthrough import (
-        REJECTED_SBATCH_OPTIONS,
-        SBATCH_OPTIONS,
-    )
+    from srunx.common.sbatch_options import REJECTED_SBATCH_OPTIONS, SBATCH_OPTIONS
 
     return (
         frozenset(DIRECTIVES)
@@ -123,13 +254,13 @@ def canonical_option(name: str) -> str:
 def _expand_short_bundle(tok: str) -> list[str]:
     """``-vp gpu`` → ``-v -p`` (+ value token kept by the caller);
     ``-vpgpu`` → ``-v -p gpu``. Mirrors getopt's short-option bundling."""
-    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+    from srunx.runtime.sbatch.options import ALL_SHORT_TAKES_VALUE
 
     out: list[str] = []
     body = tok[1:]
     for i, letter in enumerate(body):
         out.append(f"-{letter}")
-        if _ALL_SHORT_TAKES_VALUE.get(letter, False):
+        if ALL_SHORT_TAKES_VALUE.get(letter, False):
             rest = body[i + 1 :]
             if rest:
                 out.append(rest)
@@ -157,8 +288,6 @@ def translate_local_paths(args: Sequence[str], mounts: Sequence[Any]) -> list[st
     Applied to config-derived ``--chdir`` / ``--output`` / ``--error``
     values before they are sent to a remote ``sbatch``.
     """
-    from pathlib import Path
-
     out: list[str] = []
     for arg in args:
         head, sep, value = arg.partition("=")
@@ -197,7 +326,7 @@ def parse_directives(script_text: str) -> dict[str, str]:
 
 
 def _takes_value(long: str) -> bool:
-    from srunx.cli._helpers.sbatch_passthrough import SBATCH_OPTIONS
+    from srunx.common.sbatch_options import SBATCH_OPTIONS
 
     if long in SBATCH_OPTIONS:
         return SBATCH_OPTIONS[long][1]
@@ -205,7 +334,7 @@ def _takes_value(long: str) -> bool:
 
 
 def _short_to_long() -> dict[str, str]:
-    from srunx.cli._helpers.sbatch_passthrough import SBATCH_OPTIONS
+    from srunx.common.sbatch_options import SBATCH_OPTIONS
 
     mapping = {short: long for long, short in DIRECTIVES.items() if short}
     for long, (short, _takes) in SBATCH_OPTIONS.items():
@@ -224,7 +353,7 @@ def option_names(tokens: Sequence[str]) -> dict[str, str]:
     unambiguous long abbreviations. Flags map to ``""``. The last occurrence
     wins; unknown options are skipped.
     """
-    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+    from srunx.runtime.sbatch.options import ALL_SHORT_TAKES_VALUE
 
     shorts = _short_to_long()
     found: dict[str, str] = {}
@@ -242,7 +371,7 @@ def option_names(tokens: Sequence[str]) -> dict[str, str]:
         elif tok.startswith("-") and len(tok) > 1:
             body = tok[1:]
             for pos, letter in enumerate(body):
-                takes = _ALL_SHORT_TAKES_VALUE.get(letter, False)
+                takes = ALL_SHORT_TAKES_VALUE.get(letter, False)
                 long = shorts.get(f"-{letter}", "")
                 value = ""
                 if takes:
@@ -269,7 +398,7 @@ def has_clusters_option(tokens: Sequence[str]) -> bool:
     (even if sbatch might call it ambiguous), and ``M`` anywhere in a short
     option bundle before the first value-taking letter (``-vMother``).
     """
-    from srunx.cli._helpers.sbatch_passthrough import _ALL_SHORT_TAKES_VALUE
+    from srunx.runtime.sbatch.options import ALL_SHORT_TAKES_VALUE
 
     for tok in tokens:
         if tok.startswith("--"):
@@ -281,7 +410,7 @@ def has_clusters_option(tokens: Sequence[str]) -> bool:
             for letter in tok[1:]:
                 if letter == "M":
                     return True
-                if _ALL_SHORT_TAKES_VALUE.get(letter, False):
+                if ALL_SHORT_TAKES_VALUE.get(letter, False):
                     break
     return False
 
@@ -434,8 +563,6 @@ def code_dir_for(cluster: str, script: Any | None) -> str | None:
     * local cluster: the project root;
     * ``None`` when there is no project / mount to point at.
     """
-    from pathlib import Path
-
     from srunx.common.config import load_settings
 
     settings = load_settings()

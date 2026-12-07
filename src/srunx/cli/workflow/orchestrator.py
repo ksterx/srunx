@@ -23,30 +23,24 @@ from srunx.cli.workflow.guards import (
     _enforce_shell_script_roots_cli,
     _warn_missing_mounts,
 )
-from srunx.cli.workflow.loading import _load_yaml_sweep, _resolve_endpoint_id
-from srunx.cli.workflow.mounts import (
-    _hold_workflow_mounts,
-    _in_place_context,
-    _resolve_sync_flag,
-)
+from srunx.cli.workflow.loading import _resolve_endpoint_id
+from srunx.cli.workflow.mounts import _hold_workflow_mounts
 from srunx.cli.workflow.notifications import _build_workflow_callbacks
-from srunx.cli.workflow.sweep import (
-    _expand_sweep_cell_args,
-    _preview_sweep_dry_run,
-    _resolve_sweep_locked_mounts,
-    _run_sweep,
-    _validate_all_sweep_cells,
-)
+from srunx.cli.workflow.sweep import _preview_sweep_dry_run, _run_sweep
 from srunx.common.config import get_config
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import configure_workflow_logging, get_logger
 from srunx.domain import Job, ShellJob
-from srunx.runtime.sweep.expand import (
-    merge_sweep_specs,
-    parse_arg_flags,
-    parse_sweep_flags,
+from srunx.runtime.sweep.expand import parse_arg_flags, parse_sweep_flags
+from srunx.runtime.workflow.mounts import (
+    in_place_context,
+    resolve_sync_flag,
 )
-from srunx.runtime.workflow.runner import WorkflowRunner
+from srunx.runtime.workflow.mounts import (
+    sweep_locked_mounts as _resolve_sweep_locked_mounts,
+)
+from srunx.runtime.workflow.prep import prepare_workflow, validate_all_sweep_cells
+from srunx.runtime.workflow.runner import WorkflowRunner, executor_pool_size
 
 logger = get_logger(__name__)
 
@@ -147,19 +141,19 @@ def _execute_workflow(
             k: list(v) for k, v in cli_sweep_axes_raw.items()
         }
 
-        workflow_data, yaml_sweep_spec = _load_yaml_sweep(yaml_file)
-
         # Only pass a bool when the user set --fail-fast; otherwise let
         # YAML decide (merge_sweep_specs treats ``None`` as "unset").
         cli_fail_fast: bool | None = True if fail_fast else None
 
-        sweep_spec = merge_sweep_specs(
-            yaml_sweep_spec,
-            cli_sweep_axes,
-            args_override,
-            cli_fail_fast,
-            max_parallel,
+        prepared = prepare_workflow(
+            yaml_file,
+            args_override=args_override,
+            sweep_axes=cli_sweep_axes,
+            fail_fast=cli_fail_fast,
+            max_parallel=max_parallel,
         )
+        workflow_data = prepared.workflow_data
+        sweep_spec = prepared.sweep_spec
 
         # Build callbacks BEFORE resolve_transport so the SSH adapter +
         # pool both see the full callback list at construction time (the
@@ -185,11 +179,17 @@ def _execute_workflow(
         # manager closes any SSH pool on exit. Validation / dry-run /
         # sweep / single-run all branch inside this scope so every path
         # sees the same executor_factory + submission_context.
+        # Every job a run (or sweep cell) monitors holds a pooled SSH client.
+        pool_size = executor_pool_size(
+            len(workflow_data.get("jobs") or []),
+            parallel_runs=sweep_spec.max_parallel if sweep_spec is not None else 1,
+        )
         with resolve_transport(
             cluster=cluster,
             quiet=quiet,
             callbacks=callbacks,
             submission_source="cli",
+            pool_size=pool_size,
         ) as rt:
             _warn_missing_mounts(rt)
 
@@ -198,13 +198,7 @@ def _execute_workflow(
                     # Validate every matrix cell: a Jinja undefined or type
                     # error in a non-zero cell (e.g. only cell 3 references
                     # an undeclared arg) must still fail the validator.
-                    _validate_all_sweep_cells(
-                        yaml_file=yaml_file,
-                        workflow_data=workflow_data,
-                        args_override=args_override,
-                        sweep_spec=sweep_spec,
-                        callbacks=callbacks,
-                    )
+                    validate_all_sweep_cells(prepared, callbacks=callbacks)
                     logger.info("Workflow validation successful")
                     return
 
@@ -238,9 +232,7 @@ def _execute_workflow(
                 # the touched mounts so the lock-set covers every
                 # cell. Then it is safe to flip ``allow_in_place=True``
                 # for the sweep path.
-                cell_args_overrides = _expand_sweep_cell_args(
-                    workflow_data, args_override, sweep_spec
-                )
+                cell_args_overrides = prepared.cell_args
                 # Render every cell once, take the union of touched
                 # mounts, and feed the SAME list to both the lock-
                 # acquisition step and the SSH adapter's defence-in-
@@ -258,7 +250,7 @@ def _execute_workflow(
                     workflow_for_mounts=_check_runner.workflow
                     if rt.transport_type == "ssh"
                     else None,
-                    sync_required=_resolve_sync_flag(sync),
+                    sync_required=resolve_sync_flag(sync),
                     assume_yes=yes,
                     explicit_mounts=sweep_locked_mounts
                     if rt.transport_type == "ssh"
@@ -284,7 +276,7 @@ def _execute_workflow(
                     # unsynchronised remote). Both outcomes match the
                     # safer pre-#143 sweep behaviour.
                     if rt.transport_type == "ssh" and sweep_locked_mounts:
-                        sweep_submission_context = _in_place_context(
+                        sweep_submission_context = in_place_context(
                             rt, locked_mount_names=sweep_locked_names
                         )
                     else:
@@ -366,7 +358,7 @@ def _execute_workflow(
             with _hold_workflow_mounts(
                 rt=rt,
                 workflow_for_mounts=runner.workflow,
-                sync_required=_resolve_sync_flag(sync),
+                sync_required=resolve_sync_flag(sync),
                 assume_yes=yes,
             ):
                 # Lock is held → flip ``allow_in_place`` so the SSH
@@ -375,7 +367,7 @@ def _execute_workflow(
                 # rather than re-building the runner so all the
                 # per-job state (parsed dependencies, etc.) survives.
                 if rt.transport_type == "ssh":
-                    in_place_ctx = _in_place_context(rt)
+                    in_place_ctx = in_place_context(rt)
                     if in_place_ctx is not None:
                         runner._submission_context = in_place_ctx  # noqa: SLF001
                 results = runner.run(from_job=from_job, to_job=to_job, single_job=job)

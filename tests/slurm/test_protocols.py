@@ -87,7 +87,7 @@ def test_queue_by_ids_parses_squeue_output() -> None:
     )
     with patch("subprocess.run") as run_mock:
         run_mock.return_value = _run_result(squeue_out)
-        got = client.queue_by_ids([12345, 12346])
+        got = client.queue_by_ids(["12345", "12346"])
 
     # Only squeue was called (all ids found there).
     assert run_mock.call_count == 1
@@ -95,15 +95,15 @@ def test_queue_by_ids_parses_squeue_output() -> None:
     assert cmd[0] == "squeue"
     assert "12345,12346" in cmd
 
-    assert got[12345].status == "RUNNING"
-    assert got[12345].started_at == datetime(2026, 4, 18, 10, 0, 0)
-    assert got[12345].duration_secs == 5 * 60 + 23
-    assert got[12345].nodelist == "node01"
-    assert got[12345].completed_at is None
+    assert got["12345"].status == "RUNNING"
+    assert got["12345"].started_at == datetime(2026, 4, 18, 10, 0, 0)
+    assert got["12345"].duration_secs == 5 * 60 + 23
+    assert got["12345"].nodelist == "node01"
+    assert got["12345"].completed_at is None
 
-    assert got[12346].status == "PENDING"
-    assert got[12346].started_at is None
-    assert got[12346].duration_secs == 0
+    assert got["12346"].status == "PENDING"
+    assert got["12346"].started_at is None
+    assert got["12346"].duration_secs == 0
 
 
 def test_queue_by_ids_falls_back_to_sacct_for_terminal_jobs() -> None:
@@ -122,13 +122,13 @@ def test_queue_by_ids_falls_back_to_sacct_for_terminal_jobs() -> None:
         return _run_result("", returncode=1)
 
     with patch("subprocess.run", side_effect=fake_run):
-        got = client.queue_by_ids([12345])
+        got = client.queue_by_ids(["12345"])
 
-    assert got[12345].status == "COMPLETED"
-    assert got[12345].started_at == datetime(2026, 4, 18, 10, 0, 0)
-    assert got[12345].completed_at == datetime(2026, 4, 18, 11, 0, 0)
-    assert got[12345].duration_secs == 3600
-    assert got[12345].nodelist == "node01"
+    assert got["12345"].status == "COMPLETED"
+    assert got["12345"].started_at == datetime(2026, 4, 18, 10, 0, 0)
+    assert got["12345"].completed_at == datetime(2026, 4, 18, 11, 0, 0)
+    assert got["12345"].duration_secs == 3600
+    assert got["12345"].nodelist == "node01"
 
 
 def test_queue_by_ids_missing_jobs_are_omitted() -> None:
@@ -139,7 +139,7 @@ def test_queue_by_ids_missing_jobs_are_omitted() -> None:
         return _run_result("")
 
     with patch("subprocess.run", side_effect=fake_run):
-        got = client.queue_by_ids([99999])
+        got = client.queue_by_ids(["99999"])
 
     assert got == {}
 
@@ -155,9 +155,9 @@ def test_queue_by_ids_cancelled_state_word_is_extracted() -> None:
         return _run_result(sacct_out)
 
     with patch("subprocess.run", side_effect=fake_run):
-        got = client.queue_by_ids([12345])
+        got = client.queue_by_ids(["12345"])
 
-    assert got[12345].status == "CANCELLED"
+    assert got["12345"].status == "CANCELLED"
 
 
 # ---- Protocol ----

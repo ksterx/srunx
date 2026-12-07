@@ -104,3 +104,79 @@ def test_provider_restores_config_and_project(tmp_path):
         assert active_config() is None
     finally:
         bundle.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("jobs", "max_parallel", "pool_env", "expected"),
+    [
+        (2, 3, None, 6),  # same sizing as a new sweep: jobs x parallel cells
+        (2, 3, "1", 6),  # SRUNX_SSH_POOL_SIZE no longer decides it
+        (20, 8, None, 32),  # capped like executor_pool_size
+    ],
+)
+def test_resumed_sweep_pool_is_sized_like_a_new_sweep(
+    tmp_path, monkeypatch, jobs, max_parallel, pool_env, expected
+):
+    from srunx.runtime.workflow.runner import executor_pool_size
+    from srunx.web import app as web_app
+    from tests.conftest import append_user_config
+
+    append_user_config(
+        '[clusters.gpu]\ntransport = "ssh"\nhostname = "gpu.example"\nusername = "u"\n'
+    )
+    if pool_env is not None:
+        monkeypatch.setenv("SRUNX_SSH_POOL_SIZE", pool_env)
+    yaml_path = tmp_path / "w.yaml"
+    yaml_path.write_text(
+        "name: w\njobs:\n"
+        + "".join(f"  - name: j{i}\n    command: ['echo']\n" for i in range(jobs))
+    )
+    with activate_config(load_settings(reload=True).effective("gpu")):
+        record_sweep_context(11)
+
+    sizes: list[int] = []
+
+    class RecordingPool:
+        def __init__(self, spec, *, callbacks, size):
+            sizes.append(size)
+
+        def lease(self, *a, **k): ...
+
+        def close(self): ...
+
+    monkeypatch.setattr(web_app, "SlurmSSHExecutorPool", RecordingPool)
+    sweep = _sweep(11).model_copy(
+        update={"workflow_yaml_path": str(yaml_path), "max_parallel": max_parallel}
+    )
+    bundle = web_app._build_web_executor_factory_provider()(sweep)
+    assert bundle is not None
+    assert sizes == [expected]
+    assert expected == executor_pool_size(jobs, parallel_runs=max_parallel)
+
+
+def test_resumed_sweep_pool_without_a_readable_workflow_uses_the_job_cap(
+    monkeypatch,
+):
+    from srunx.runtime.workflow.runner import MAX_PARALLEL_JOBS, executor_pool_size
+    from srunx.web import app as web_app
+    from tests.conftest import append_user_config
+
+    append_user_config(
+        '[clusters.gpu]\ntransport = "ssh"\nhostname = "gpu.example"\nusername = "u"\n'
+    )
+    with activate_config(load_settings(reload=True).effective("gpu")):
+        record_sweep_context(12)
+    sizes: list[int] = []
+
+    class RecordingPool:
+        def __init__(self, spec, *, callbacks, size):
+            sizes.append(size)
+
+        def lease(self, *a, **k): ...
+
+        def close(self): ...
+
+    monkeypatch.setattr(web_app, "SlurmSSHExecutorPool", RecordingPool)
+    sweep = _sweep(12).model_copy(update={"max_parallel": 2})
+    assert web_app._build_web_executor_factory_provider()(sweep) is not None
+    assert sizes == [executor_pool_size(MAX_PARALLEL_JOBS, parallel_runs=2)]

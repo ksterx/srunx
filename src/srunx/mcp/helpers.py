@@ -15,10 +15,15 @@ of the explicit ``transport`` argument.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from typing import Any
 
-_SAFE_JOB_ID = re.compile(r"^\d+(_\d+)?$")
+from pydantic import ValidationError
+
+from srunx.domain.job_ids import normalize_job_id
+
 _SAFE_PARTITION = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
 
@@ -31,16 +36,234 @@ def ok(data: Any = None, **kwargs: Any) -> dict[str, Any]:
     return result
 
 
-def err(message: str) -> dict[str, Any]:
-    """Build an error response payload."""
-    return {"success": False, "error": message}
+def err(message: str, *, code: str | None = None, **details: Any) -> dict[str, Any]:
+    """Build an error response payload.
+
+    ``code`` becomes ``error_code`` (a stable, machine-readable category) and
+    each non-``None`` detail is added as a top-level key.
+    """
+    result: dict[str, Any] = {"success": False, "error": message}
+    if code is not None:
+        result["error_code"] = code
+    result.update({k: v for k, v in details.items() if v is not None})
+    return result
+
+
+def unavailable(message: str, detail: str) -> dict[str, Any]:
+    """The scheduler / accounting command could not give an answer.
+
+    Never an empty success: callers must tell "nothing matched" from "could
+    not ask".
+    """
+    return err(message, code="unavailable", detail=detail)
+
+
+_SCHEDULER_BINARIES = frozenset(
+    {"squeue", "sbatch", "scancel", "sinfo", "sacct", "scontrol", "srun"}
+)
+
+
+def _command_name(cmd: Any) -> str:
+    """Executable name only: arguments could carry values worth keeping out."""
+    first = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else cmd
+    return os.path.basename(str(first)) if first else "scheduler command"
+
+
+def _first_line(text: Any) -> str:
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return str(text).strip()[:500] if text else ""
+
+
+def _is_scheduler_binary(exc: OSError) -> bool:
+    """A missing / unrunnable SLURM executable (not any file error)."""
+    return bool(exc.filename) and _command_name(exc.filename) in _SCHEDULER_BINARIES
+
+
+def _attach_error_codes() -> tuple[tuple[type[Exception], str], ...]:
+    """Typed notification-attach failures and their ``error_code``."""
+    from srunx.observability.notifications import attach as attach_mod
+
+    return (
+        (attach_mod.EndpointNotFoundError, "endpoint_not_found"),
+        (attach_mod.EndpointDisabledError, "endpoint_disabled"),
+        (attach_mod.InvalidPresetError, "invalid_preset"),
+        (attach_mod.UnsupportedPresetError, "unsupported_preset"),
+    )
+
+
+def _validation_message(exc: ValidationError) -> str:
+    """Pydantic errors as ``loc: msg`` lines, never the offending input."""
+    lines = []
+    for item in exc.errors(
+        include_input=False, include_url=False, include_context=False
+    ):
+        loc = ".".join(str(part) for part in item["loc"])
+        lines.append(f"{loc}: {item['msg']}" if loc else item["msg"])
+    return f"{exc.title}: " + "; ".join(lines)
+
+
+def error_from_exception(exc: BaseException) -> dict[str, Any]:
+    """Map an exception to a structured ``err`` payload.
+
+    Order matters: subclasses are tested before their bases (for example
+    ``SyncNotApprovedError`` and ``SyncLockTimeoutError`` before
+    ``SyncAbortedError``, ``SnapshotValidationError`` before ``SnapshotError``).
+    Anything unrecognised is ``internal_error``.
+    """
+    from srunx.common.exceptions import (
+        JobNotFoundError,
+        SbatchSubmitError,
+        SchedulerUnavailableError,
+        SubmissionError,
+        TransportError,
+        WorkflowValidationError,
+    )
+    from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
+    from srunx.runtime.workflow.cancel import (
+        RunAlreadyTerminalError,
+        RunNotFoundError,
+        RunTargetMismatchError,
+    )
+    from srunx.runtime.workflow.mounts import WorkflowMountError
+    from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
+    from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
+    from srunx.sync.approval import SyncNotApprovedError
+    from srunx.sync.lock import SyncLockTimeoutError
+    from srunx.sync.service import SyncAbortedError
+
+    if isinstance(exc, ValidationError):
+        # ``str()`` would echo ``input_value`` (env values, container env, ...).
+        return err(_validation_message(exc), code="usage_error")
+    message = str(exc)
+    hint = getattr(exc, "param_hint", None)
+    if isinstance(exc, PythonPrefixError):
+        return err(message, code="usage_error", path=exc.path)
+    if isinstance(exc, (SbatchUsageError, WorkflowValidationError)):
+        return err(message, code="usage_error", param=hint)
+    if isinstance(exc, SyncNotApprovedError):
+        return err(
+            message,
+            code="needs_approval",
+            target={"cluster": exc.cluster, "local": exc.local, "remote": exc.remote},
+        )
+    if isinstance(exc, WorkflowMountError):
+        cause = exc.__cause__
+        if isinstance(cause, SyncLockTimeoutError):
+            return err(message, code="lock_timeout", lock_path=str(cause.lock_path))
+        return err(message, code="sync_failed")
+    if isinstance(exc, SyncLockTimeoutError):
+        return err(message, code="lock_timeout", lock_path=str(exc.lock_path))
+    if isinstance(exc, SyncAbortedError):
+        return err(message, code="sync_failed")
+    if isinstance(exc, SnapshotValidationError):
+        return err(message, code="usage_error")
+    if isinstance(exc, SnapshotError):
+        return err(message, code="snapshot_failed")
+    if isinstance(
+        exc,
+        (SbatchSubmissionError, SbatchSubmitError, SubmissionError, TransportError),
+    ):
+        return err(message, code="submit_failed")
+    if isinstance(exc, LogNotFoundError):
+        return err(message, code="log_not_found", tried=list(exc.tried))
+    if isinstance(exc, LogUnreadableError):
+        return err(message, code="log_unreadable", path=exc.path)
+    if isinstance(exc, (JobNotFoundError, RunNotFoundError)):
+        return err(message, code="not_found")
+    if isinstance(exc, RunAlreadyTerminalError):
+        return err(message, code="already_terminal", status=exc.status)
+    if isinstance(exc, RunTargetMismatchError):
+        return err(
+            message,
+            code="target_mismatch",
+            expected=exc.expected,
+            recorded=exc.recorded,
+        )
+    for attach_type, attach_code in _attach_error_codes():
+        if isinstance(exc, attach_type):
+            return err(message, code=attach_code)
+    if isinstance(exc, SchedulerUnavailableError):
+        return unavailable(message, exc.detail or message)
+    if isinstance(exc, subprocess.CalledProcessError):
+        return unavailable(
+            f"{_command_name(exc.cmd)} failed (exit {exc.returncode})",
+            _first_line(exc.stderr) or f"exit {exc.returncode}",
+        )
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return unavailable(f"{_command_name(exc.cmd)} timed out", f"{exc.timeout}s")
+    if isinstance(exc, OSError) and _is_scheduler_binary(exc):
+        return unavailable(
+            f"{_command_name(exc.filename)} is not available",
+            exc.strerror or type(exc).__name__,
+        )
+    if isinstance(exc, ValueError):  # includes TransportSelectionError
+        return err(message, code="usage_error", param=hint)
+    return err(message, code="internal_error")
+
+
+def require_approved(
+    cluster: str, local: str, remote: str, *, approve_new_target: bool
+) -> None:
+    """Refuse a first sync to an unapproved target; never prompts.
+
+    MCP has no terminal to ask on, so unlike :func:`srunx.sync.approval.
+    ensure_approved` this never reaches ``typer.confirm``: an unapproved target
+    raises :class:`~srunx.sync.approval.SyncNotApprovedError` (``needs_approval``)
+    unless the caller passed ``approve_new_target``, in which case the target is
+    recorded as approved. Call it before anything is transferred.
+    """
+    from srunx.sync import approval
+
+    if approval.is_approved(cluster, remote):
+        return
+    if approve_new_target:
+        approval.approve(cluster, remote)
+        return
+    raise approval.SyncNotApprovedError(
+        f"First sync to {cluster}:{remote} needs approval. "
+        "Ask the user, then call again with approve_new_target=True.",
+        cluster=cluster,
+        local=local,
+        remote=remote,
+    )
+
+
+def mount_busy(profile: str, mount: str) -> dict[str, Any] | None:
+    """``mount_busy`` error when a background run in this server holds the mount.
+
+    Checked before the per-mount flock is tried, so the caller fails at once
+    instead of waiting for the lock timeout. ``held_by`` names the holder
+    (``kind`` / ``run_id`` are ``null`` while it is still in its sync /
+    pre-flight phase).
+    """
+    from srunx.runtime.workflow.background import REGISTRY
+
+    owner = REGISTRY.holder_of(profile, mount)
+    if owner is None:
+        return None
+    what = (
+        f"{owner.kind} run {owner.run_id}"
+        if owner.run_id is not None
+        else f"a {owner.tool} call that is still syncing"
+    )
+    return err(
+        f"Mount {mount!r} on {profile} is held by {what}. Wait for it to "
+        "finish (get_workflow_run) or cancel it (cancel_workflow_run).",
+        code="mount_busy",
+        held_by=owner.to_dict(),
+    )
 
 
 def validate_job_id(job_id: str) -> str:
-    """Validate that ``job_id`` is a numeric SLURM job ID (e.g. '12345' or '12345_1')."""
-    if not _SAFE_JOB_ID.match(job_id):
-        raise ValueError(f"Invalid job ID: {job_id!r}. Must be numeric (e.g. '12345').")
-    return job_id
+    """Validate a SLURM job ID: ``12345``, array task ``12345_1`` or range ``12345_[1-5]``."""
+    try:
+        return normalize_job_id(job_id)
+    except ValueError:
+        raise ValueError(
+            f"Invalid job ID: {job_id!r}. Must be numeric, optionally with an "
+            "array suffix (e.g. '12345', '12345_1')."
+        ) from None
 
 
 def validate_partition(partition: str) -> str:
@@ -80,46 +303,60 @@ def job_to_dict(job: Any) -> dict[str, Any]:
     return d
 
 
+class PythonPrefixError(ValueError):
+    """A ``python:`` value was found where it is not allowed; ``path`` locates it."""
+
+    def __init__(self, message: str, *, path: str) -> None:
+        super().__init__(message)
+        self.path = path
+
+
 def reject_python_prefix(payload: Any, *, source: str) -> None:
     """Reject ``python:``-prefixed strings in MCP tool payloads.
 
     MCP is reachable by any Claude Code session so we apply the same
-    security rule as the Web path. Raises :class:`ValueError` on the
-    first violation; callers convert that to the tool's
-    ``{"success": False}`` response shape.
+    security rule as the Web path. Raises :class:`PythonPrefixError` (a
+    :class:`ValueError`) on the first violation; callers convert that to the
+    tool's ``{"success": False}`` response shape.
     """
     from srunx.runtime.security import find_python_prefix
 
     violation = find_python_prefix(payload, source=source)
     if violation is not None:
-        raise ValueError(
+        raise PythonPrefixError(
             f"{violation.source} at '{violation.path}' contains 'python:' "
-            f"prefix which is not allowed: {violation.value!r}"
+            f"prefix which is not allowed: {violation.value!r}",
+            path=violation.path,
         )
 
 
-def reject_python_prefix_in_yaml_file(yaml_path: str) -> None:
-    """Apply the ``python:`` guard to a workflow file's own ``args`` section.
+def reject_python_in_workflow(
+    yaml_path: str,
+    args: dict[str, Any] | None,
+    sweep: dict[str, Any] | None,
+) -> None:
+    """Apply the ``python:`` guard to every place a workflow takes values from.
 
-    ``WorkflowRunner.from_yaml`` merges and evaluates the YAML file's ``args``
-    at load time, so guarding only the caller-supplied ``args`` override
-    (as :func:`reject_python_prefix` does) leaves the file's own args
-    unguarded. This mirrors the Web path's ``reject_python_prefix_in_yaml_args``
-    so MCP validate/run/get share the same boundary. Missing/malformed files
-    are left to downstream validation to report.
+    ``WorkflowRunner.from_yaml`` merges and evaluates ``args`` at load time, and
+    sweep matrix values become args of each cell, so all four sources are
+    checked before anything is loaded: the YAML ``args``, the YAML
+    ``sweep.matrix``, the tool's ``args`` and the tool's ``sweep.matrix``.
+    A missing or malformed YAML file is left to downstream validation to report.
     """
     from pathlib import Path
 
     import yaml
 
     try:
-        text = Path(yaml_path).read_text()
-        data = yaml.safe_load(text)
-    except Exception:
-        return
+        data = yaml.safe_load(Path(yaml_path).read_text())
+    except Exception:  # noqa: BLE001 — reported by the loader
+        data = None
 
-    if not isinstance(data, dict):
-        return
-    args = data.get("args")
-    if isinstance(args, dict):
-        reject_python_prefix(args, source="args")
+    if isinstance(data, dict):
+        yaml_sweep = data.get("sweep")
+        reject_python_prefix(data.get("args"), source="YAML args")
+        if isinstance(yaml_sweep, dict):
+            reject_python_prefix(yaml_sweep.get("matrix"), source="YAML sweep.matrix")
+    reject_python_prefix(args, source="args")
+    if isinstance(sweep, dict):
+        reject_python_prefix(sweep.get("matrix"), source="sweep.matrix")

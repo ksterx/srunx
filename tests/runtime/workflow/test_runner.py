@@ -1,10 +1,14 @@
 """Tests for srunx.runtime.workflow.runner module."""
 
+import threading
+import time
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 import yaml  # type: ignore
 
+from srunx.common.config import SrunxConfig, activate_config, get_config
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.domain import (
     Job,
@@ -1754,3 +1758,430 @@ class TestSafeEvalExec:
         assert _has_python_prefix("PYTHON: x")
         assert _has_python_prefix("  python: x")
         assert not _has_python_prefix("not python at all")
+
+
+class TestTriggeredBy:
+    """The runner creates its own ``workflow_runs`` row with the caller's origin."""
+
+    @staticmethod
+    def _run(**run_kwargs):
+        job = Job(name="a", command=["echo"], environment=JobEnvironment(conda="env"))
+        job._status = JobStatus.PENDING
+        runner = WorkflowRunner(Workflow(name="wf", jobs=[job]))
+
+        def fake_run(j, **_kw):
+            j.status = JobStatus.COMPLETED
+            return j
+
+        with (
+            patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls,
+            patch("srunx.runtime.workflow.runner._transition_workflow_run"),
+            patch(
+                "srunx.observability.storage.cli_helpers.create_cli_workflow_run",
+                return_value=5,
+            ) as create,
+        ):
+            slurm_cls.return_value.run.side_effect = fake_run
+            runner.run(**run_kwargs)
+        return create
+
+    def test_default_is_cli(self):
+        create = self._run()
+        assert create.call_args.kwargs.get("triggered_by", "cli") == "cli"
+
+    def test_mcp_reaches_row_creation(self):
+        create = self._run(triggered_by="mcp")
+        assert create.call_args.kwargs["triggered_by"] == "mcp"
+
+
+class TestCooperativeCancel:
+    """``run(control=...)``: nothing is submitted or retried after a cancel."""
+
+    @pytest.fixture
+    def db(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        from srunx.observability.storage.connection import init_db
+
+        return init_db()
+
+    @staticmethod
+    def _run_row() -> int:
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.workflow_runs import (
+            WorkflowRunRepository,
+        )
+
+        with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
+            return WorkflowRunRepository(conn).create(
+                workflow_name="wf", yaml_path=None, args=None, triggered_by="mcp"
+            )
+
+    @staticmethod
+    def _status(run_id: int) -> str:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            return conn.execute(
+                "SELECT status FROM workflow_runs WHERE id = ?", (run_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _workflow(*, retry: int = 0) -> Workflow:
+        a = Job(name="a", command=["echo", "a"], retry=retry, retry_delay=0)
+        b = Job(name="b", command=["echo", "b"], depends_on=["a"])
+        return Workflow(name="wf", jobs=[a, b])
+
+    class _Executor:
+        def __init__(self, behaviour):
+            self.behaviour = behaviour
+            self.runs: list[str] = []
+            self.cancelled: list[str] = []
+            self.kwargs: list[dict] = []
+
+        def run(self, job, **kwargs):
+            self.runs.append(job.name)
+            self.kwargs.append(kwargs)
+            return self.behaviour(job, kwargs.get("control"))
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+
+        def get_job_output_detailed(self, job_id, job_name=None, skip_content=False):
+            return {"found_files": [], "output": "", "error": "", "searched_dirs": []}
+
+    def _runner(self, workflow, executor):
+        from contextlib import nullcontext
+
+        return WorkflowRunner(workflow, executor_factory=lambda: nullcontext(executor))
+
+    @staticmethod
+    def _control(run_id: int, **kw):
+        from srunx.runtime.workflow.control import RunControl
+
+        return RunControl(kind="workflow", run_id=run_id, **kw)
+
+    def test_no_submission_after_cancel(self, db) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                job.job_id = "1"
+                ctl.record_submitted("1")
+            ctl.request_cancel()  # arrives while "a" is monitored
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(), executor).run(
+                workflow_run_id=run_id, control=control
+            )
+        assert executor.runs == ["a"]
+        assert executor.cancelled == ["1"]
+        assert self._status(run_id) == "running"  # no terminal transition
+
+    def test_no_retry_after_cancel(self, db) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                ctl.record_submitted("5")
+            ctl.request_cancel()
+            raise RuntimeError("Job 'a' ended with status CANCELLED")
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(retry=3), executor).run(
+                workflow_run_id=run_id, control=control
+            )
+        assert executor.runs == ["a"]
+        assert executor.cancelled == ["5"]
+        assert self._status(run_id) == "running"
+
+    def test_single_job_cancel_writes_no_failed_transition(self, db) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                ctl.record_submitted("8")
+            ctl.request_cancel()
+            raise WorkflowCancelled("stopped")
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(), executor).run(
+                single_job="a", workflow_run_id=run_id, control=control
+            )
+        assert executor.cancelled == ["8"]
+        assert self._status(run_id) == "running"
+
+    def test_db_cancel_from_another_process_stops_run(self, db) -> None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id, db_poll_seconds=0)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                ctl.record_submitted("7")
+            # Another process (Web UI) cancels the run through the DB only.
+            conn = open_connection()
+            try:
+                conn.execute(
+                    "UPDATE workflow_runs SET status = 'cancelled' WHERE id = ?",
+                    (run_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = self._Executor(behaviour)
+        with pytest.raises(WorkflowCancelled):
+            self._runner(self._workflow(), executor).run(
+                workflow_run_id=run_id, control=control
+            )
+        assert executor.runs == ["a"]
+        assert executor.cancelled == ["7"]
+        assert self._status(run_id) == "cancelled"
+
+    @staticmethod
+    def _record_job(job_id: str, run_id: int, name: str) -> None:
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+
+        with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
+            JobRepository(conn).record_submission(
+                job_id=job_id,
+                name=name,
+                status="RUNNING",
+                submission_source="mcp",
+                workflow_run_id=run_id,
+            )
+
+    def test_cross_process_cancel_is_not_a_job_failure(self, db) -> None:
+        """Another process cancels; its scancel makes job "a" end CANCELLED.
+
+        The runner must stop as cancelled (no retry, its own jobs
+        scancelled, row ``cancelled``), not record a job failure. A frozen
+        clock keeps every throttled DB read stale, as within the 5 s window.
+        """
+        from srunx.runtime.workflow.cancel import cancel_workflow_run
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id, db_poll_seconds=5.0, clock=lambda: 0.0)
+        both_submitted = threading.Barrier(3)
+        a_scancelled = threading.Event()
+        result: dict = {}
+
+        def scancel(job_id: str) -> None:
+            if job_id == "1":
+                a_scancelled.set()
+
+        def behaviour(job, ctl):
+            job_id = "1" if job.name == "a" else "2"
+            with ctl.submission():
+                job.job_id = job_id
+                if job.name == "a":
+                    self._record_job(job_id, run_id, job.name)
+                ctl.record_submitted(job_id)
+            if job.name == "a":
+                if executor.runs.count("a") == 1:
+                    both_submitted.wait(5)
+                assert a_scancelled.wait(5)
+                raise RuntimeError("Job 'a' ended with status CANCELLED")
+            both_submitted.wait(5)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:  # the executor's monitor loop
+                if ctl.wait(0.01):
+                    raise WorkflowCancelled("stopped monitoring b")
+            raise RuntimeError("b never saw the cancel")
+
+        def canceller() -> None:
+            both_submitted.wait(5)
+            result["r"] = cancel_workflow_run(run_id, cancel_job=scancel)
+
+        a = Job(name="a", command=["echo", "a"], retry=2, retry_delay=0)
+        b = Job(name="b", command=["echo", "b"])
+        executor = self._Executor(behaviour)
+        thread = threading.Thread(target=canceller)
+        thread.start()
+        try:
+            with pytest.raises(WorkflowCancelled):
+                self._runner(Workflow(name="wf", jobs=[a, b]), executor).run(
+                    workflow_run_id=run_id, control=control
+                )
+        finally:
+            thread.join(10)
+        assert executor.runs.count("a") == 1  # never retried
+        assert sorted(executor.cancelled) == ["1", "2"]
+        assert self._status(run_id) == "cancelled"
+
+    def test_cross_process_cancel_of_single_job_is_not_failed(self, db) -> None:
+        from srunx.runtime.workflow.cancel import cancel_workflow_run
+        from srunx.runtime.workflow.control import WorkflowCancelled
+
+        run_id = self._run_row()
+        control = self._control(run_id, db_poll_seconds=5.0, clock=lambda: 0.0)
+        a_submitted = threading.Event()
+        a_scancelled = threading.Event()
+        runner_returned = threading.Event()
+
+        def scancel(job_id: str) -> None:
+            a_scancelled.set()
+            # The canceller is slow to continue; the runner finishes first.
+            runner_returned.wait(5)
+
+        def behaviour(job, ctl):
+            with ctl.submission():
+                job.job_id = "1"
+                self._record_job("1", run_id, job.name)
+                ctl.record_submitted("1")
+            a_submitted.set()
+            assert a_scancelled.wait(5)
+            raise RuntimeError("Job 'a' ended with status CANCELLED")
+
+        def canceller() -> None:
+            assert a_submitted.wait(5)
+            cancel_workflow_run(run_id, cancel_job=scancel)
+
+        executor = self._Executor(behaviour)
+        thread = threading.Thread(target=canceller)
+        thread.start()
+        try:
+            with pytest.raises(WorkflowCancelled):
+                self._runner(self._workflow(), executor).run(
+                    single_job="a", workflow_run_id=run_id, control=control
+                )
+        finally:
+            runner_returned.set()
+            thread.join(10)
+        assert executor.cancelled == ["1"]
+        assert self._status(run_id) == "cancelled"
+
+    def test_without_control_executor_gets_no_control_kwarg(self, db) -> None:
+        run_id = self._run_row()
+
+        def behaviour(job, ctl):
+            job.status = JobStatus.COMPLETED
+            return job
+
+        executor = self._Executor(behaviour)
+        self._runner(self._workflow(), executor).run(workflow_run_id=run_id)
+        assert executor.runs == ["a", "b"]
+        assert all("control" not in kw for kw in executor.kwargs)
+        assert self._status(run_id) == "completed"
+
+
+class TestExecutorPoolSize:
+    """Every job holds an executor lease while it is monitored."""
+
+    def test_pool_covers_independent_jobs_monitored_at_once(self) -> None:
+        from contextlib import contextmanager
+
+        from srunx.runtime.workflow.runner import executor_pool_size
+
+        both_running = threading.Barrier(2)
+
+        class _Executor:
+            def run(self, job, **kwargs):
+                # Monitoring: job "a" is still running when "b" starts.
+                both_running.wait(5)
+                job.status = JobStatus.COMPLETED
+                return job
+
+            def get_job_output_detailed(self, *a, **k):
+                return {}
+
+        class _Pool:
+            """Bounded like SlurmSSHExecutorPool, but fails at once when empty."""
+
+            def __init__(self, size: int) -> None:
+                self.free = size
+                self.lock = threading.Lock()
+
+            @contextmanager
+            def lease(self):
+                with self.lock:
+                    if self.free == 0:
+                        raise TimeoutError("no free pooled client")
+                    self.free -= 1
+                try:
+                    yield _Executor()
+                finally:
+                    with self.lock:
+                        self.free += 1
+
+        a = Job(name="a", command=["echo", "a"])
+        b = Job(name="b", command=["echo", "b"])
+        pool = _Pool(executor_pool_size(2))
+        results = WorkflowRunner(
+            Workflow(name="wf", jobs=[a, b]), executor_factory=pool.lease
+        ).run()
+        assert {r.status for r in results.values()} == {JobStatus.COMPLETED}
+
+    def test_size_per_run_and_cap(self) -> None:
+        from srunx.runtime.workflow.runner import (
+            EXECUTOR_POOL_CAP,
+            MAX_PARALLEL_JOBS,
+            executor_pool_size,
+        )
+
+        assert executor_pool_size(1) == 1
+        assert executor_pool_size(0) == 1
+        assert executor_pool_size(2, parallel_runs=1) == 2
+        assert executor_pool_size(3, parallel_runs=2) == 6
+        assert executor_pool_size(50) == MAX_PARALLEL_JOBS
+        assert executor_pool_size(50, parallel_runs=50) == EXECUTOR_POOL_CAP
+
+
+@patch("srunx.runtime.workflow.runner._transition_workflow_run")
+@patch("srunx.observability.storage.cli_helpers.create_cli_workflow_run")
+@patch("srunx.runtime.workflow.runner.Slurm")
+def test_job_thread_sees_active_config(
+    mock_slurm_class: Mock, mock_create: Mock, _transition: Mock
+) -> None:
+    mock_create.return_value = 1
+    seen: list[Any] = []
+
+    def run(job: Any, **_kwargs: Any) -> Any:
+        seen.append(get_config())
+        job.status = JobStatus.COMPLETED
+        return job
+
+    mock_slurm_class.return_value.run.side_effect = run
+
+    job = Job(
+        name="j",
+        command=["echo"],
+        environment=JobEnvironment(conda="env"),
+    )
+    job._status = JobStatus.PENDING
+    runner = WorkflowRunner(Workflow(name="w", jobs=[job]))
+
+    config = SrunxConfig(log_dir="sentinel-log-dir")
+    with activate_config(config):
+        runner.run()
+
+    assert seen == [config]

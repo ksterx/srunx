@@ -24,7 +24,7 @@ from fastapi import HTTPException, Request
 
 from srunx.common.exceptions import SweepExecutionError, WorkflowValidationError
 from srunx.common.logging import get_logger
-from srunx.runtime.workflow.runner import WorkflowRunner
+from srunx.runtime.workflow.runner import WorkflowRunner, executor_pool_size
 from srunx.slurm.clients.ssh import SlurmSSHClient
 from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
 
@@ -182,7 +182,11 @@ class SweepSubmissionService:
         # lets tests patch
         # ``srunx.web.routers.workflows.SlurmSSHExecutorPool`` and have
         # that replacement reach this constructor call.
-        pool_size = max(1, min(sweep_spec.max_parallel, 8))
+        # One pooled client per job each running cell monitors at once.
+        pool_size = executor_pool_size(
+            len(workflow_data.get("jobs") or []),
+            parallel_runs=sweep_spec.max_parallel,
+        )
         pool = self._executor_pool_cls(
             adapter.connection_spec,
             callbacks=[],

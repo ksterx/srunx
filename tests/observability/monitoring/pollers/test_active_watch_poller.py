@@ -40,16 +40,16 @@ from srunx.slurm.protocols import JobSnapshot
 class StubSlurmClient:
     """Minimal ``Client`` stub returning pre-canned status."""
 
-    def __init__(self, responses: dict[int, JobSnapshot]) -> None:
-        self.responses = responses
-        self.calls: list[list[int]] = []
+    def __init__(self, responses: dict[int | str, JobSnapshot]) -> None:
+        self.responses = {str(k): v for k, v in responses.items()}
+        self.calls: list[list[str]] = []
 
-    def queue_by_ids(self, job_ids: list[int]) -> dict[int, JobSnapshot]:
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         self.calls.append(list(job_ids))
         return {jid: self.responses[jid] for jid in job_ids if jid in self.responses}
 
 
-def _seed_job(conn: sqlite3.Connection, job_id: int, *, status: str = "PENDING") -> int:
+def _seed_job(conn: sqlite3.Connection, job_id: str, *, status: str = "PENDING") -> int:
     repo = JobRepository(conn)
     return repo.record_submission(
         job_id=job_id,
@@ -59,13 +59,13 @@ def _seed_job(conn: sqlite3.Connection, job_id: int, *, status: str = "PENDING")
     )
 
 
-def _seed_open_job_watch(conn: sqlite3.Connection, job_id: int) -> int:
+def _seed_open_job_watch(conn: sqlite3.Connection, job_id: str) -> int:
     # V5+ grammar: ``job:<scheduler_key>:<id>``. Local SLURM jobs always
     # use ``scheduler_key='local'``.
     return WatchRepository(conn).create(kind="job", target_ref=f"job:local:{job_id}")
 
 
-def _seed_pending_transition(conn: sqlite3.Connection, job_id: int, status: str) -> int:
+def _seed_pending_transition(conn: sqlite3.Connection, job_id: str, status: str) -> int:
     return JobStateTransitionRepository(conn).insert(
         job_id=job_id,
         from_status=None,
@@ -94,7 +94,7 @@ class TestJobTransitions:
     ) -> None:
         conn, db_path = tmp_srunx_db
 
-        job_id = 4242
+        job_id = "4242"
         _seed_job(conn, job_id, status="PENDING")
         watch_id = _seed_open_job_watch(conn, job_id)
 
@@ -120,7 +120,8 @@ class TestJobTransitions:
         _run_once(poller)
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert len(transitions) == 2
         assert transitions[0].to_status == "PENDING"
@@ -139,7 +140,7 @@ class TestJobTransitions:
         assert event.payload.get("to_status") == "RUNNING"
         # Payload is enriched with job_id + job_name so adapters do not
         # have to re-query the DB or parse source_ref.
-        assert event.payload.get("job_id") == job_id
+        assert event.payload.get("job_id") == str(job_id)
         assert event.payload.get("job_name") == f"job_{job_id}"
 
         job_row = JobRepository(conn).get(job_id, scheduler_key="local")
@@ -154,7 +155,7 @@ class TestJobTransitions:
         assert deliveries[0].endpoint_id == endpoint_id
 
         # Stub was called once with the single job id we seeded.
-        assert stub.calls == [[job_id]]
+        assert stub.calls == [[str(job_id)]]
 
     def test_no_subscription_means_no_delivery(
         self,
@@ -162,7 +163,7 @@ class TestJobTransitions:
     ) -> None:
         conn, db_path = tmp_srunx_db
 
-        job_id = 77
+        job_id = "77"
         _seed_job(conn, job_id, status="PENDING")
         _seed_open_job_watch(conn, job_id)
         _seed_pending_transition(conn, job_id, "PENDING")
@@ -172,7 +173,8 @@ class TestJobTransitions:
 
         # Transition + event present…
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert any(t.to_status == "RUNNING" for t in transitions)
         events = EventRepository(conn).list_recent()
@@ -190,7 +192,7 @@ class TestJobTransitions:
     ) -> None:
         conn, db_path = tmp_srunx_db
 
-        job_id = 1001
+        job_id = "1001"
         _seed_job(conn, job_id, status="RUNNING")
         watch_id = _seed_open_job_watch(conn, job_id)
         _seed_pending_transition(conn, job_id, "RUNNING")
@@ -222,7 +224,7 @@ class TestJobTransitions:
     ) -> None:
         conn, db_path = tmp_srunx_db
 
-        job_id = 9000
+        job_id = "9000"
         _seed_job(conn, job_id, status="RUNNING")
         _seed_open_job_watch(conn, job_id)
         _seed_pending_transition(conn, job_id, "RUNNING")
@@ -231,7 +233,8 @@ class TestJobTransitions:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         # Only the seed transition — the poller should not insert a duplicate.
         assert len(transitions) == 1
@@ -245,7 +248,7 @@ class TestJobTransitions:
     ) -> None:
         conn, db_path = tmp_srunx_db
 
-        job_id = 5555
+        job_id = "5555"
         _seed_job(conn, job_id, status="PENDING")
         _seed_open_job_watch(conn, job_id)
         _seed_pending_transition(conn, job_id, "PENDING")
@@ -255,7 +258,8 @@ class TestJobTransitions:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert len(transitions) == 1  # still only the seed row
 
@@ -274,7 +278,7 @@ class TestJobTransitions:
         """
         conn, db_path = tmp_srunx_db
 
-        job_id = 1234
+        job_id = "1234"
         _seed_job(conn, job_id, status="PENDING")
         _seed_open_job_watch(conn, job_id)
         # No seed transition — poller sees this job for the first time.
@@ -283,7 +287,8 @@ class TestJobTransitions:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
 
         transitions = JobStateTransitionRepository(conn).history_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert transitions == []
 
@@ -313,15 +318,19 @@ class TestWorkflowAggregation:
         )
         WorkflowRunRepository(conn).update_status(run_id, "running")
 
-        job_a = 11
-        job_b = 22
+        job_a = "11"
+        job_b = "22"
         _seed_job(conn, job_a, status="COMPLETED")
         _seed_job(conn, job_b, status="COMPLETED")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="train", job_id=job_a
+            workflow_run_id=run_id,
+            job_name="train",
+            job_id=job_a,
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="eval", job_id=job_b
+            workflow_run_id=run_id,
+            job_name="eval",
+            job_id=job_b,
         )
 
         watch_id = WatchRepository(conn).create(
@@ -376,13 +385,17 @@ class TestWorkflowAggregation:
         )
         WorkflowRunRepository(conn).update_status(run_id, "running")
 
-        _seed_job(conn, 101, status="COMPLETED")
-        _seed_job(conn, 102, status="CANCELLED")
+        _seed_job(conn, "101", status="COMPLETED")
+        _seed_job(conn, "102", status="CANCELLED")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="train", job_id=101
+            workflow_run_id=run_id,
+            job_name="train",
+            job_id="101",
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="eval", job_id=102
+            workflow_run_id=run_id,
+            job_name="eval",
+            job_id="102",
         )
         watch_id = WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{run_id}"
@@ -420,13 +433,17 @@ class TestWorkflowAggregation:
         )
         # Leave the run at its default 'pending' — exactly what the
         # fixed /run endpoint yields now.
-        _seed_job(conn, 601, status="PENDING")
-        _seed_job(conn, 602, status="PENDING")
+        _seed_job(conn, "601", status="PENDING")
+        _seed_job(conn, "602", status="PENDING")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="a", job_id=601
+            workflow_run_id=run_id,
+            job_name="a",
+            job_id="601",
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="b", job_id=602
+            workflow_run_id=run_id,
+            job_name="b",
+            job_id="602",
         )
         WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{run_id}"
@@ -459,13 +476,17 @@ class TestWorkflowAggregation:
         )
         WorkflowRunRepository(conn).update_status(run_id, "running")
 
-        _seed_job(conn, 501, status="RUNNING")
-        _seed_job(conn, 502, status="PENDING")
+        _seed_job(conn, "501", status="RUNNING")
+        _seed_job(conn, "502", status="PENDING")
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="a", job_id=501
+            workflow_run_id=run_id,
+            job_name="a",
+            job_id="501",
         )
         WorkflowRunJobRepository(conn).create(
-            workflow_run_id=run_id, job_name="b", job_id=502
+            workflow_run_id=run_id,
+            job_name="b",
+            job_id="502",
         )
         WatchRepository(conn).create(
             kind="workflow_run", target_ref=f"workflow_run:{run_id}"
@@ -497,3 +518,68 @@ class TestObservability:
         _run_once(ActiveWatchPoller(stub, db_path=db_path))
         # Never queried SLURM because there were no job watches.
         assert stub.calls == []
+
+
+class TestStringJobIds:
+    """Array task ids (``123_4``) are tracked end to end (REQ-F1)."""
+
+    def _setup(
+        self, conn: sqlite3.Connection, job_id: str, status: str = "PENDING"
+    ) -> int:
+        _seed_job(conn, job_id, status=status)
+        watch_id = _seed_open_job_watch(conn, job_id)
+        _seed_pending_transition(conn, job_id, status)
+        return watch_id
+
+    def test_array_task_transition_is_recorded(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        self._setup(conn, "123_4")
+        stub = StubSlurmClient({"123_4": JobSnapshot(status="RUNNING")})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        assert stub.calls == [["123_4"]]
+        history = JobStateTransitionRepository(conn).history_for_job(
+            "123_4",
+            scheduler_key="local",
+        )
+        assert [t.to_status for t in history] == ["PENDING", "RUNNING"]
+        events = [
+            e
+            for e in EventRepository(conn).list_recent(limit=10)
+            if e.kind == "job.status_changed"
+        ]
+        assert [e.source_ref for e in events] == ["job:local:123_4"]
+
+    def test_array_task_terminal_closes_watch(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "123_4", status="RUNNING")
+        stub = StubSlurmClient({"123_4": JobSnapshot(status="COMPLETED")})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+
+    def test_unknown_is_non_terminal_and_quiet(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "123", status="RUNNING")
+        stub = StubSlurmClient({"123": JobSnapshot(status="UNKNOWN")})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is None
+        history = JobStateTransitionRepository(conn).history_for_job(
+            "123",
+            scheduler_key="local",
+        )
+        assert [t.to_status for t in history] == ["RUNNING"]
+        assert not [
+            e
+            for e in EventRepository(conn).list_recent(limit=10)
+            if e.kind == "job.status_changed"
+        ]

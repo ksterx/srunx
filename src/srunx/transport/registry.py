@@ -22,6 +22,8 @@ paramiko import cost (R-3).
 from __future__ import annotations
 
 import getpass
+import shlex
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -65,6 +67,9 @@ class TransportPolicy:
     """
 
     allow_implicit: bool = True
+    # How the caller spells the cluster argument in error messages and hints
+    # (``--cluster`` on the CLI, ``cluster`` for MCP tools).
+    cluster_arg: str = "--cluster"
 
 
 DEFAULT_POLICY = TransportPolicy()
@@ -331,7 +336,8 @@ def _resolve_source_and_cluster(
     cluster = cluster.strip() if cluster else cluster
     if cluster == "":
         raise TransportSelectionError(
-            "--cluster cannot be empty or whitespace.", param_hint="--cluster"
+            f"{policy.cluster_arg} cannot be empty or whitespace.",
+            param_hint=policy.cluster_arg,
         )
     try:
         settings = load_settings(reload=True)
@@ -359,7 +365,7 @@ def _resolve_source_and_cluster(
             )
         cfg = settings.cluster(name)
     except ConfigError as exc:
-        raise TransportSelectionError(str(exc), param_hint="--cluster") from exc
+        raise TransportSelectionError(str(exc), param_hint=policy.cluster_arg) from exc
     return source, name, cfg.transport
 
 
@@ -634,8 +640,7 @@ def _build_transport_label(handle: TransportHandle) -> str:
     return handle.scheduler_key
 
 
-@contextmanager
-def resolve_transport(
+def open_transport(
     *,
     cluster: str | None = None,
     source_override: TransportSource | None = None,
@@ -647,11 +652,13 @@ def resolve_transport(
     allow_cwd_mount: bool = False,
     pool_size: int = 2,
     policy: TransportPolicy = DEFAULT_POLICY,
-) -> Iterator[ResolvedTransport]:
-    """Resolve the target cluster and yield its transport for one invocation.
+) -> tuple[ResolvedTransport, Callable[[], None]]:
+    """Build the transport for the selected cluster without entering any scope.
 
-    Cluster selection follows design §5 (see
-    :func:`_resolve_source_and_cluster`). SSH pools are closed on exit.
+    Returns ``(transport, close)``. Unlike :func:`resolve_transport` no
+    ``ContextVar`` is set, so the result can be used from worker threads and
+    across ``await`` points; the caller owns calling ``close`` (idempotent,
+    never raises).
 
     Raises:
         TransportSelectionError: no / unknown cluster or invalid config.
@@ -682,26 +689,129 @@ def resolve_transport(
         handle=handle,
     )
 
-    if banner:
-        _emit_banner(resolved, quiet)
+    closed = False
 
-    from srunx.common.config import activate_config, active_config, load_settings
-
-    current = active_config()
-    config = (
-        current
-        if current is not None and current.cluster == name
-        else load_settings().effective(name)
-    )
-    try:
-        with activate_config(config):
-            yield resolved
-    finally:
+    def close() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
         if pool is not None:
             try:
                 pool.close()
             except Exception as exc:  # noqa: BLE001 — best-effort cleanup
                 logger.debug("Pool close failed (non-fatal): {}", exc)
+
+    if banner:
+        try:
+            _emit_banner(resolved, quiet)
+        except BaseException:
+            close()
+            raise
+    return resolved, close
+
+
+@contextmanager
+def resolve_transport(
+    *,
+    cluster: str | None = None,
+    source_override: TransportSource | None = None,
+    quiet: bool = False,
+    banner: bool = True,
+    callbacks: Sequence[Callback] | None = None,
+    submission_source: str = "cli",
+    mount_name: str | None = None,
+    allow_cwd_mount: bool = False,
+    pool_size: int = 2,
+    policy: TransportPolicy = DEFAULT_POLICY,
+) -> Iterator[ResolvedTransport]:
+    """Resolve the target cluster and yield its transport for one invocation.
+
+    Cluster selection follows design §5 (see
+    :func:`_resolve_source_and_cluster`). SSH pools are closed on exit.
+    Built on :func:`open_transport`, plus the effective config of the
+    cluster activated for the duration of the block.
+
+    Raises:
+        TransportSelectionError: no / unknown cluster or invalid config.
+        TransportError: the SSH adapter could not be built.
+    """
+    resolved, close = open_transport(
+        cluster=cluster,
+        source_override=source_override,
+        quiet=quiet,
+        banner=banner,
+        callbacks=callbacks,
+        submission_source=submission_source,
+        mount_name=mount_name,
+        allow_cwd_mount=allow_cwd_mount,
+        pool_size=pool_size,
+        policy=policy,
+    )
+    name = resolved.label
+
+    from srunx.common.config import activate_config, active_config, load_settings
+
+    try:
+        current = active_config()
+        config = (
+            current
+            if current is not None and current.cluster == name
+            else load_settings().effective(name)
+        )
+        with activate_config(config):
+            yield resolved
+    finally:
+        close()
+
+
+_LOCAL_COMMAND_TIMEOUT = 60.0
+
+
+def slurm_runner_for(
+    rt: ResolvedTransport,
+) -> Callable[[Sequence[str]], tuple[str, str, int]]:
+    """An argv runner for SLURM and file commands on *rt*'s machine.
+
+    Local: the argv goes to ``subprocess`` without a shell. SSH: the argv is
+    joined with ``shlex.quote`` and run through the adapter's SLURM
+    environment. Either way a path inside the argv is never interpreted.
+    Returns ``(stdout, stderr, exit code)``; a command that cannot be started
+    is exit code 127 rather than an exception.
+    """
+    if rt.transport_type == "ssh":
+        run_slurm = getattr(rt.job_ops, "run_slurm_command", None)
+        if not callable(run_slurm):
+            raise TransportError(
+                f"Cluster {rt.label!r} has no SLURM command runner over SSH"
+            )
+
+        def ssh_run(argv: Sequence[str]) -> tuple[str, str, int]:
+            return run_slurm(shlex.join(argv))  # type: ignore[no-any-return]
+
+        return ssh_run
+
+    def local_run(argv: Sequence[str]) -> tuple[str, str, int]:
+        # Popen rather than subprocess.run so the child is killed on timeout.
+        try:
+            proc = subprocess.Popen(
+                list(argv),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
+        except OSError as exc:
+            return "", str(exc), 127
+        try:
+            out, err = proc.communicate(timeout=_LOCAL_COMMAND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return "", f"{argv[0]} timed out", 124
+        return out, err, proc.returncode
+
+    return local_run
 
 
 class TransportRegistry:

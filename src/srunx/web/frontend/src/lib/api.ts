@@ -63,13 +63,13 @@ export const jobs = {
     return res.json();
   },
 
-  get: async (jobId: number): Promise<CommandJob> => {
+  get: async (jobId: string): Promise<CommandJob> => {
     const res = await fetch(`/api/jobs/${jobId}`);
     if (!res.ok) throw new Error(`Failed to fetch job ${jobId}`);
     return res.json();
   },
 
-  cancel: async (jobId: number): Promise<void> => {
+  cancel: async (jobId: string): Promise<void> => {
     const res = await fetch(`/api/jobs/${jobId}`, { method: "DELETE" });
     if (!res.ok) {
       const err = await res.json();
@@ -87,7 +87,7 @@ export const jobs = {
       endpointId?: number | null;
       preset?: string;
     },
-  ): Promise<{ name: string; job_id: number | null; status: string }> => {
+  ): Promise<{ name: string; job_id: string | null; status: string }> => {
     const body: Record<string, unknown> = {
       name: jobName,
       script_content: scriptContent,
@@ -132,7 +132,7 @@ export const jobs = {
   },
 
   logs: async (
-    jobId: number,
+    jobId: string,
     offsets?: { stdout_offset?: number; stderr_offset?: number },
   ): Promise<LogData> => {
     const params = new URLSearchParams();
@@ -695,7 +695,7 @@ export const watches = {
   },
 
   createForJob: async (body: {
-    job_id: number;
+    job_id: string;
     endpoint_id: number;
     preset: NotificationPreset;
   }): Promise<CreateJobWatchResult> => {

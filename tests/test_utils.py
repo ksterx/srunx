@@ -19,7 +19,7 @@ class TestGetJobStatus:
 
         job = get_job_status(12345)
 
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "test_job"
         # Use private _status to avoid calling refresh()
         job._status = JobStatus.RUNNING
@@ -47,7 +47,7 @@ class TestGetJobStatus:
 
         job = get_job_status(12345)
 
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "ml_training"
         job._status = JobStatus.COMPLETED
         assert job._status == JobStatus.COMPLETED
@@ -59,7 +59,7 @@ class TestGetJobStatus:
 
         job = get_job_status(12345)
 
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "failed_job"
         job._status = JobStatus.FAILED
         assert job._status == JobStatus.FAILED
@@ -71,7 +71,7 @@ class TestGetJobStatus:
 
         job = get_job_status(12345)
 
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "waiting_job"
         job._status = JobStatus.PENDING
         assert job._status == JobStatus.PENDING
@@ -83,7 +83,7 @@ class TestGetJobStatus:
 
         job = get_job_status(12345)
 
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "cancelled_job"
         job._status = JobStatus.CANCELLED
         assert job._status == JobStatus.CANCELLED
@@ -95,7 +95,7 @@ class TestGetJobStatus:
 
         job = get_job_status(12345)
 
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "timeout_job"
         job._status = JobStatus.TIMEOUT
         assert job._status == JobStatus.TIMEOUT
@@ -139,7 +139,7 @@ class TestGetJobStatus:
         job = get_job_status(12345)
 
         # Should use the first line (parent job)
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "parent_job"
         job._status = JobStatus.RUNNING
         assert job._status == JobStatus.RUNNING
@@ -152,7 +152,7 @@ class TestGetJobStatus:
         job = get_job_status(12345)
 
         # Should still parse correctly using first 3 fields
-        assert job.job_id == 12345
+        assert job.job_id == "12345"
         assert job.name == "test_job"
         job._status = JobStatus.RUNNING
         assert job._status == JobStatus.RUNNING

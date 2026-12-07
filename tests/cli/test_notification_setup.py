@@ -28,7 +28,7 @@ def _seed_endpoint_and_job(
     *,
     endpoint_name: str,
     disabled: bool = False,
-) -> tuple[int, int]:
+) -> tuple[int, str]:
     """Create an endpoint row + a corresponding job row. Returns (endpoint_id, job_id)."""
     from srunx.observability.storage.connection import open_connection
     from srunx.observability.storage.repositories.endpoints import EndpointRepository
@@ -44,7 +44,7 @@ def _seed_endpoint_and_job(
         if disabled:
             EndpointRepository(conn).disable(endpoint_id)
 
-        job_id = 9001
+        job_id = "9001"
         JobRepository(conn).record_submission(
             job_id=job_id,
             name=f"job_{job_id}",
@@ -60,7 +60,9 @@ def test_attach_watch_happy_path(isolated_db: Path) -> None:
     endpoint_id, job_id = _seed_endpoint_and_job(endpoint_name="primary")
 
     subscription_id = attach_notification_watch(
-        job_id=job_id, endpoint_name="primary", preset="terminal"
+        job_id=job_id,
+        endpoint_name="primary",
+        preset="terminal",
     )
 
     assert subscription_id is not None
@@ -86,7 +88,8 @@ def test_attach_watch_happy_path(isolated_db: Path) -> None:
         # A PENDING transition should be present so the poller's first
         # observation produces a real state change.
         latest = JobStateTransitionRepository(conn).latest_for_job(
-            job_id, scheduler_key="local"
+            job_id,
+            scheduler_key="local",
         )
         assert latest is not None
         assert latest.to_status == "PENDING"
@@ -103,7 +106,7 @@ def test_attach_watch_missing_endpoint_is_noop(isolated_db: Path) -> None:
     conn = open_connection()
     try:
         JobRepository(conn).record_submission(
-            job_id=42,
+            job_id="42",
             name="job_42",
             status="PENDING",
             submission_source="cli",
@@ -112,7 +115,9 @@ def test_attach_watch_missing_endpoint_is_noop(isolated_db: Path) -> None:
         conn.close()
 
     result = attach_notification_watch(
-        job_id=42, endpoint_name="nope", preset="terminal"
+        job_id="42",
+        endpoint_name="nope",
+        preset="terminal",
     )
     assert result is None
 
@@ -122,7 +127,9 @@ def test_attach_watch_disabled_endpoint_skipped(isolated_db: Path) -> None:
     _seed_endpoint_and_job(endpoint_name="off", disabled=True)
 
     result = attach_notification_watch(
-        job_id=9001, endpoint_name="off", preset="terminal"
+        job_id="9001",
+        endpoint_name="off",
+        preset="terminal",
     )
     assert result is None
 
@@ -282,7 +289,9 @@ def test_rejects_unimplemented_preset(isolated_db: Path) -> None:
     endpoint_id, job_id = _seed_endpoint_and_job(endpoint_name="primary")
 
     subscription_id = attach_notification_watch(
-        job_id=job_id, endpoint_name="primary", preset="digest"
+        job_id=job_id,
+        endpoint_name="primary",
+        preset="digest",
     )
 
     assert subscription_id is None
@@ -309,10 +318,14 @@ def test_dedups_existing_watch_subscription(isolated_db: Path) -> None:
     endpoint_id, job_id = _seed_endpoint_and_job(endpoint_name="primary")
 
     first = attach_notification_watch(
-        job_id=job_id, endpoint_name="primary", preset="terminal"
+        job_id=job_id,
+        endpoint_name="primary",
+        preset="terminal",
     )
     second = attach_notification_watch(
-        job_id=job_id, endpoint_name="primary", preset="terminal"
+        job_id=job_id,
+        endpoint_name="primary",
+        preset="terminal",
     )
 
     assert first is not None
@@ -343,10 +356,14 @@ def test_dedup_scoped_by_preset(isolated_db: Path) -> None:
     endpoint_id, job_id = _seed_endpoint_and_job(endpoint_name="primary")
 
     first = attach_notification_watch(
-        job_id=job_id, endpoint_name="primary", preset="terminal"
+        job_id=job_id,
+        endpoint_name="primary",
+        preset="terminal",
     )
     second = attach_notification_watch(
-        job_id=job_id, endpoint_name="primary", preset="all"
+        job_id=job_id,
+        endpoint_name="primary",
+        preset="all",
     )
 
     assert first is not None

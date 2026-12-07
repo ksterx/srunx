@@ -59,6 +59,13 @@ class TestValidateJobId:
     def test_valid_array_job_id(self):
         assert validate_job_id("12345_1") == "12345_1"
 
+    def test_valid_array_range_id(self):
+        assert validate_job_id("12345_[1-5]") == "12345_[1-5]"
+
+    def test_invalid_heterogeneous_id(self):
+        with pytest.raises(ValueError, match="Invalid job ID"):
+            validate_job_id("123+0")
+
     def test_invalid_alpha(self):
         with pytest.raises(ValueError, match="Invalid job ID"):
             validate_job_id("abc")
@@ -182,3 +189,213 @@ class TestJobToDict:
         job.job_id = "111"
         result = job_to_dict(job)
         assert result["status"] == "UNKNOWN"
+
+
+class TestErrCodes:
+    """``err`` carries a machine-readable code and details."""
+
+    def test_code_and_details(self):
+        assert err("m", code="usage_error", param="--x") == {
+            "success": False,
+            "error": "m",
+            "error_code": "usage_error",
+            "param": "--x",
+        }
+
+    def test_no_code_keeps_legacy_shape(self):
+        assert err("m") == {"success": False, "error": "m"}
+
+    def test_none_details_are_dropped(self):
+        assert err("m", code="usage_error", param=None) == {
+            "success": False,
+            "error": "m",
+            "error_code": "usage_error",
+        }
+
+
+class TestErrorFromException:
+    @staticmethod
+    def _map(exc: Exception) -> dict:
+        from srunx.mcp.helpers import error_from_exception
+
+        return error_from_exception(exc)
+
+    def test_sbatch_usage_error(self):
+        from srunx.runtime.sbatch.errors import SbatchUsageError
+
+        r = self._map(SbatchUsageError("bad", param_hint="--array"))
+        assert r["error_code"] == "usage_error"
+        assert r["param"] == "--array"
+        assert r["error"] == "bad"
+
+    @pytest.mark.parametrize("code", [1, 2])
+    def test_sbatch_submission_error_any_exit_code(self, code):
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
+
+        r = self._map(SbatchSubmissionError("boom", exit_code=code))
+        assert r["error_code"] == "submit_failed"
+
+    def test_value_error_and_selection_error_are_usage(self):
+        from srunx.common.exceptions import TransportSelectionError
+
+        assert self._map(ValueError("v"))["error_code"] == "usage_error"
+        r = self._map(TransportSelectionError("no cluster", param_hint="--cluster"))
+        assert r["error_code"] == "usage_error"
+        assert r["param"] == "--cluster"
+
+    def test_transport_and_remote_sbatch_errors_are_submit_failed(self):
+        from srunx.common.exceptions import SbatchRejectedError, TransportError
+
+        assert self._map(TransportError("t"))["error_code"] == "submit_failed"
+        assert self._map(SbatchRejectedError("r"))["error_code"] == "submit_failed"
+
+    def test_sync_errors(self):
+        from pathlib import Path
+
+        from srunx.sync.approval import SyncNotApprovedError
+        from srunx.sync.lock import SyncLockTimeoutError
+        from srunx.sync.service import SyncAbortedError
+
+        r = self._map(SyncNotApprovedError("x", cluster="c", local="/l", remote="/r"))
+        assert r["error_code"] == "needs_approval"
+        assert r["target"] == {"cluster": "c", "local": "/l", "remote": "/r"}
+        r = self._map(SyncLockTimeoutError(Path("/tmp/l.lock"), 1.0))
+        assert r["error_code"] == "lock_timeout"
+        assert r["lock_path"] == "/tmp/l.lock"
+        assert self._map(SyncAbortedError("a"))["error_code"] == "sync_failed"
+
+    def test_job_not_found(self):
+        from srunx.common.exceptions import JobNotFoundError
+
+        assert self._map(JobNotFoundError("j"))["error_code"] == "not_found"
+
+    def test_snapshot_errors(self):
+        from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
+
+        assert self._map(SnapshotValidationError("v"))["error_code"] == "usage_error"
+        assert self._map(SnapshotError("s"))["error_code"] == "snapshot_failed"
+
+    def test_anything_else_is_internal(self):
+        r = self._map(KeyError("k"))
+        assert r["error_code"] == "internal_error"
+        assert r["success"] is False
+
+
+class TestRejectPythonInWorkflow:
+    @staticmethod
+    def _yaml(tmp_path, **extra):
+        import yaml
+
+        data = {"name": "w", "jobs": [{"name": "a", "command": ["x"]}], **extra}
+        path = tmp_path / "w.yaml"
+        path.write_text(yaml.dump(data))
+        return str(path)
+
+    @staticmethod
+    def _check(path, args=None, sweep=None):
+        from srunx.mcp.helpers import reject_python_in_workflow
+
+        reject_python_in_workflow(path, args, sweep)
+
+    def test_clean_workflow_passes(self, tmp_path):
+        path = self._yaml(
+            tmp_path, args={"a": 1}, sweep={"matrix": {"lr": [1]}, "max_parallel": 1}
+        )
+        self._check(path, {"b": "x"}, {"matrix": {"seed": [1, 2]}})
+
+    @pytest.mark.parametrize(
+        ("where", "source"),
+        [
+            ("yaml_args", "YAML args"),
+            ("yaml_matrix", "YAML sweep.matrix"),
+            ("tool_args", "args"),
+            ("tool_matrix", "sweep.matrix"),
+        ],
+    )
+    def test_each_placement_rejected(self, tmp_path, where, source):
+        from srunx.mcp.helpers import PythonPrefixError
+
+        bad = "python: 1+1"
+        yaml_extra = {}
+        args = None
+        sweep = None
+        if where == "yaml_args":
+            yaml_extra["args"] = {"x": bad}
+        elif where == "yaml_matrix":
+            yaml_extra["sweep"] = {"matrix": {"x": ["ok", bad]}, "max_parallel": 1}
+        elif where == "tool_args":
+            args = {"x": bad}
+        else:
+            sweep = {"matrix": {"x": [bad]}}
+        path = self._yaml(tmp_path, **yaml_extra)
+        with pytest.raises(PythonPrefixError, match="python:") as ei:
+            self._check(path, args, sweep)
+        assert source in str(ei.value)
+        assert ei.value.path.startswith("x")
+
+    def test_missing_file_is_left_to_the_loader(self, tmp_path):
+        self._check(str(tmp_path / "nope.yaml"), None, None)
+
+    def test_maps_to_usage_error_with_path(self, tmp_path):
+        from srunx.mcp.helpers import PythonPrefixError, error_from_exception
+
+        r = error_from_exception(PythonPrefixError("m", path="x[1]"))
+        assert r["error_code"] == "usage_error"
+        assert r["path"] == "x[1]"
+
+
+class TestRequireApproved:
+    """One non-interactive approval check shared by every MCP sync path."""
+
+    def test_unapproved_raises_with_mcp_wording_and_never_prompts(self, monkeypatch):
+        from srunx.mcp.helpers import require_approved
+        from srunx.sync.approval import SyncNotApprovedError
+
+        confirm = MagicMock(return_value=True)
+        monkeypatch.setattr("typer.confirm", confirm)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        with pytest.raises(SyncNotApprovedError) as raised:
+            require_approved("c1", "/l", "/r", approve_new_target=False)
+        message = str(raised.value)
+        assert "approve_new_target=True" in message
+        assert "--yes" not in message and "interactively" not in message
+        assert (raised.value.cluster, raised.value.local, raised.value.remote) == (
+            "c1",
+            "/l",
+            "/r",
+        )
+        confirm.assert_not_called()
+
+    def test_flag_approves_and_records_the_target(self):
+        from srunx.mcp.helpers import require_approved
+        from srunx.sync import approval
+
+        require_approved("c1", "/l", "/r", approve_new_target=True)
+        assert approval.is_approved("c1", "/r")
+        require_approved("c1", "/l", "/r", approve_new_target=False)
+
+    def test_already_approved_passes_without_the_flag(self):
+        from srunx.mcp.helpers import require_approved
+        from srunx.sync import approval
+
+        approval.approve("c2", "/r2")
+        require_approved("c2", "/l", "/r2", approve_new_target=False)
+
+
+class TestAttachErrorCodes:
+    @pytest.mark.parametrize(
+        ("name", "code"),
+        [
+            ("EndpointNotFoundError", "endpoint_not_found"),
+            ("EndpointDisabledError", "endpoint_disabled"),
+            ("InvalidPresetError", "invalid_preset"),
+            ("UnsupportedPresetError", "unsupported_preset"),
+        ],
+    )
+    def test_attach_errors_map_to_their_own_codes(self, name, code):
+        from srunx.mcp.helpers import error_from_exception
+        from srunx.observability.notifications import attach as attach_mod
+
+        out = error_from_exception(getattr(attach_mod, name)("boom"))
+        assert out["error_code"] == code
+        assert out["success"] is False

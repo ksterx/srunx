@@ -126,7 +126,7 @@ class TestSSHAdapterRun:
         result = adapter.run(job, workflow_name="wf", workflow_run_id=7)
 
         assert result is job
-        assert result.job_id == 42
+        assert result.job_id == "42"
         assert result.status == JobStatus.COMPLETED
         assert len(submit_calls) == 1
         assert submit_calls[0]["name"] == "happy"
@@ -373,7 +373,7 @@ class TestMonitorTimeout:
         monkeypatch.setattr(adapter, "get_job_status", lambda _jid: "RUNNING")
 
         with pytest.raises(SSHMonitorTimeoutError, match="Timed out"):
-            adapter._monitor_until_terminal(123, poll_interval=0, timeout=0.1)
+            adapter._monitor_until_terminal("123", poll_interval=0, timeout=0.1)
 
     def test_timeout_none_waits_until_terminal(
         self, monkeypatch: pytest.MonkeyPatch
@@ -392,7 +392,7 @@ class TestMonitorTimeout:
 
         monkeypatch.setattr(adapter, "get_job_status", _status)
 
-        result = adapter._monitor_until_terminal(42, poll_interval=0, timeout=None)
+        result = adapter._monitor_until_terminal("42", poll_interval=0, timeout=None)
         assert result == "COMPLETED"
         assert calls["n"] == 3
 
@@ -406,7 +406,7 @@ class TestMonitorTimeout:
 
         with pytest.raises(SSHMonitorTimeoutError):
             # No explicit timeout kwarg; env var should kick in.
-            adapter._monitor_until_terminal(99, poll_interval=0)
+            adapter._monitor_until_terminal("99", poll_interval=0)
 
     def test_invalid_env_var_falls_back_to_no_timeout(
         self, monkeypatch: pytest.MonkeyPatch
@@ -424,7 +424,7 @@ class TestMonitorTimeout:
 
         monkeypatch.setattr(adapter, "get_job_status", _status)
 
-        result = adapter._monitor_until_terminal(1, poll_interval=0)
+        result = adapter._monitor_until_terminal("1", poll_interval=0)
         assert result == "COMPLETED"
 
 
@@ -823,7 +823,7 @@ class TestSSHAdapterRunSubmissionContext:
 
         assert returned is original
         assert original.status == JobStatus.COMPLETED
-        assert original.job_id == 4242
+        assert original.job_id == "4242"
 
 
 class TestAdapterFromSpec:

@@ -198,7 +198,7 @@ class ResourceStats(BaseModel):
 class RunningJob(BaseModel):
     """Information about a running or pending job."""
 
-    job_id: int
+    job_id: str
     name: str
     user: str
     status: str

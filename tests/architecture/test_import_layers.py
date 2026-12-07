@@ -256,3 +256,78 @@ def test_import_layer_boundaries() -> None:
             messages.append(f"  {key[0]} -> {key[1]}: {KNOWN_VIOLATIONS[key]}")
 
     assert not messages, "\n" + "\n".join(messages)
+
+
+# ── interface packages must not import each other ───────────────────────────
+
+INTERFACE_PACKAGES = frozenset({"cli", "mcp", "web"})
+
+# (source module, imported interface package) -> why it is allowed.
+INTERFACE_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("srunx.cli.commands.ui", "web"): (
+        "``srunx ui`` starts the web server; it is the one CLI command whose "
+        "job is to launch another interface."
+    ),
+}
+
+
+def _interface_violations(
+    edges: list[ImportEdge],
+) -> tuple[list[ImportEdge], set[tuple[str, str]]]:
+    """Edges between two different interface packages, and allowlist keys used."""
+    bad: list[ImportEdge] = []
+    used: set[tuple[str, str]] = set()
+    for edge in edges:
+        src = _top_level(edge.source_module)
+        dst = _top_level(edge.imported_module)
+        if src not in INTERFACE_PACKAGES or dst not in INTERFACE_PACKAGES:
+            continue
+        if src == dst:
+            continue
+        key = (edge.source_module, dst)
+        if key in INTERFACE_ALLOWLIST:
+            used.add(key)
+        else:
+            bad.append(edge)
+    return bad, used
+
+
+def test_interface_packages_do_not_import_each_other() -> None:
+    bad, used = _interface_violations(_collect_edges())
+    stale = set(INTERFACE_ALLOWLIST) - used
+    messages: list[str] = []
+    repo_root = SRC_ROOT.parent.parent
+    for edge in bad:
+        rel = edge.source_file.relative_to(repo_root)
+        messages.append(f"  {rel}: imports {edge.imported_module}")
+    for key in sorted(stale):
+        messages.append(f"  STALE allowlist entry {key}: {INTERFACE_ALLOWLIST[key]}")
+    assert not messages, (
+        "\nInterface packages (cli, mcp, web) must not import each other; move "
+        "shared code to a lower layer:\n" + "\n".join(messages)
+    )
+
+
+def test_interface_checker_flags_a_synthetic_mcp_to_cli_edge() -> None:
+    edge = ImportEdge(
+        SRC_ROOT / "mcp" / "tools" / "jobs.py",
+        "srunx.mcp.tools.jobs",
+        "srunx.cli.commands.jobs",
+    )
+    bad, _ = _interface_violations([edge])
+    assert bad == [edge]
+
+
+def test_interface_checker_allows_only_the_listed_edge() -> None:
+    ok_edge = ImportEdge(
+        SRC_ROOT / "cli" / "commands" / "ui.py",
+        "srunx.cli.commands.ui",
+        "srunx.web.app",
+    )
+    other = ImportEdge(
+        SRC_ROOT / "cli" / "commands" / "jobs.py",
+        "srunx.cli.commands.jobs",
+        "srunx.web.app",
+    )
+    bad, used = _interface_violations([ok_edge, other])
+    assert bad == [other] and used == {("srunx.cli.commands.ui", "web")}

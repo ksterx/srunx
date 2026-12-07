@@ -17,7 +17,11 @@ from srunx.common.logging import get_logger
 
 if TYPE_CHECKING:
     from srunx.domain import JobStatus, JobType
-    from srunx.observability.storage.models import SubmissionSource, TransportType
+    from srunx.observability.storage.models import (
+        SubmissionSource,
+        TransportType,
+        WorkflowRunTriggeredBy,
+    )
 
 logger = get_logger(__name__)
 
@@ -83,7 +87,7 @@ def record_submission_from_job(
 
             job_repo = JobRepository(conn)
             row_id = job_repo.record_submission(
-                job_id=int(job.job_id),
+                job_id=job.job_id,
                 name=job.name,
                 status=(job._status.value if hasattr(job, "_status") else "PENDING"),
                 submission_source=effective_source,
@@ -119,7 +123,7 @@ def record_submission_from_job(
             # noise in the transitions table.
             if row_id > 0:
                 JobStateTransitionRepository(conn).insert(
-                    job_id=int(job.job_id),
+                    job_id=job.job_id,
                     from_status=None,
                     to_status="PENDING",
                     source="webhook",
@@ -134,8 +138,11 @@ def create_cli_workflow_run(
     *,
     yaml_path: str | None = None,
     args: dict[str, Any] | None = None,
+    triggered_by: WorkflowRunTriggeredBy = "cli",
 ) -> int | None:
-    """Insert a ``workflow_runs`` row for a CLI-launched workflow.
+    """Insert a ``workflow_runs`` row for a runner-launched workflow.
+
+    ``triggered_by`` records the origin (``"cli"`` unless the caller is MCP etc.).
 
     Called at the start of :meth:`srunx.runtime.workflow.runner.WorkflowRunner.run` so
     CLI workflow submissions carry the same ``workflow_run_id`` that
@@ -157,7 +164,7 @@ def create_cli_workflow_run(
                 workflow_name=workflow_name,
                 yaml_path=yaml_path,
                 args=args,
-                triggered_by="cli",
+                triggered_by=triggered_by,
             )
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug(f"create_cli_workflow_run failed: {exc}")
@@ -165,7 +172,7 @@ def create_cli_workflow_run(
 
 
 def record_completion(
-    job_id: int,
+    job_id: str,
     status: JobStatus,
     *,
     scheduler_key: str = "local",
@@ -216,10 +223,58 @@ def record_completion(
         logger.debug(f"record_completion failed: {exc}")
 
 
+def record_job_metadata(
+    job_id: str, patch: dict[str, Any], *, scheduler_key: str
+) -> None:
+    """Merge ``patch`` into an already-recorded job's ``metadata``.
+
+    Best-effort like the other recorders: a missing row or any DB problem is
+    logged at debug and ignored, so it never fails a submission that already
+    succeeded.
+    """
+    try:
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+
+        with initialized_connection() as conn:
+            if not JobRepository(conn).merge_metadata(
+                job_id, patch, scheduler_key=scheduler_key
+            ):
+                logger.debug(
+                    f"record_job_metadata: no row for {scheduler_key}/{job_id}"
+                )
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug(f"record_job_metadata failed: {exc}")
+
+
+def recorded_array_ids(job_ids: list[str], *, scheduler_key: str) -> set[str]:
+    """Return the subset of ``job_ids`` srunx recorded as ``--array`` submissions.
+
+    Reads ``metadata.array`` written at submission time. Best-effort: any DB
+    problem yields an empty set, in which case array parents are recognised
+    only from the scheduler's own task rows.
+    """
+    try:
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+
+        found: set[str] = set()
+        with initialized_connection() as conn:
+            repo = JobRepository(conn)
+            for jid in job_ids:
+                row = repo.get(jid, scheduler_key=scheduler_key)
+                if row is not None and (row.metadata or {}).get("array") is True:
+                    found.add(jid)
+        return found
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug(f"recorded_array_ids failed: {exc}")
+        return set()
+
+
 def list_recent_jobs(
     limit: int = 100,
     *,
-    job_ids: list[int] | None = None,
+    job_ids: list[str] | None = None,
     scheduler_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the N most recent jobs as legacy-shaped dicts.

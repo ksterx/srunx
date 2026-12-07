@@ -13,12 +13,9 @@ text. ``--export-file`` is genuinely unknown to 23.11.6 and is kept here
 for newer builds: an older sbatch answers "unrecognized option" and stops,
 which is a clean failure, not a silent misparse.
 
-Known limitation (not fixed here): array job IDs (``123_4``) are parsed
-with ``int()`` in ``srunx.slurm.clients._ssh_queries`` — ``int("123_4")``
-is 1234 (Python's numeric-literal digit separator), so array jobs are
-mis-tracked by ``squeue``/``history`` once ``--array`` is submitted
-through this passthrough. Accepting ``--array`` here does not fix that
-downstream bug; it is tracked separately.
+Array job IDs (``123_4``) are strings throughout srunx; the only code that
+splits them is :mod:`srunx.domain.job_ids`, so ``--array`` submissions are
+tracked per task like any other job.
 
 Design (see plan.md for the full rationale):
 
@@ -26,7 +23,7 @@ Design (see plan.md for the full rationale):
   accepted verbatim. ``srunx`` options always win (see
   :func:`rewrite_sbatch_argv`), so this table is disjoint from srunx's own
   spellings by construction (tested in
-  ``tests/cli/_helpers/test_sbatch_passthrough.py``).
+  ``tests/runtime/sbatch/test_options.py``).
 * :data:`REJECTED_SBATCH_OPTIONS` — sbatch options rejected outright
   because they would break srunx's reading of the submission result. The
   per-option reason is recorded in a comment directly above the table.
@@ -34,11 +31,10 @@ Design (see plan.md for the full rationale):
   Click parses ``sbatch``'s arguments (:class:`SbatchCommand`). Recognized
   sbatch spellings are normalized into ``--sbatch-arg=<token>``; srunx's
   own spellings and anything unrecognized pass through untouched.
-* :func:`validate_passthrough_args` — the single point (called from
-  ``sbatch()`` after Click parsing) that enforces the token-format rule
-  (R2.6) and the reject list (R2.5) against the final ``--sbatch-arg``
-  list, whether those tokens came from the rewrite above or were typed by
-  hand.
+* ``validate_passthrough_args`` (now in :mod:`srunx.runtime.sbatch.options`)
+  — enforces the token-format rule (R2.6) and the reject list (R2.5)
+  against the final ``--sbatch-arg`` list, whether those tokens came from
+  the rewrite above or were typed by hand.
 
 Long-option abbreviations (``getopt_long`` style, e.g. ``--arr=1-10`` for
 ``--array=1-10``) are intentionally **not** accepted by
@@ -75,66 +71,17 @@ Table scope (R3.1b) — explicitly excluded:
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from typing import Any, cast
 
 import typer
 
 from srunx.cli._helpers.click_compat import OptionLike, is_option
-from srunx.common.sbatch_options import (  # re-exported
-    REJECTED_SBATCH_OPTIONS as REJECTED_SBATCH_OPTIONS,
+from srunx.common.sbatch_options import REJECTED_SBATCH_OPTIONS, SBATCH_OPTIONS
+from srunx.runtime.sbatch.options import (
+    SBATCH_ARG_OPT,
+    SCRIPT_ARG_OPT,
+    OwnOptionSpec,
 )
-from srunx.common.sbatch_options import (
-    SBATCH_OPTIONS as SBATCH_OPTIONS,
-)
-
-SBATCH_ARG_OPT = "--sbatch-arg"
-SCRIPT_ARG_OPT = "--script-arg"
-
-
-# Every real sbatch(1) short option that takes a mandatory argument, used
-# only to decompose a raw short-option cluster (e.g. ``-JQ``) into its
-# individual letters for the reject check in
-# ``_short_cluster_contains_rejected``. This intentionally includes short
-# spellings srunx models as "own" (``-J``/``--job-name``,
-# ``-N``/``--nodes``, ...) as well as passthrough-table shorts, because a
-# raw cluster passed manually via ``--sbatch-arg=-JQ`` must be decomposed
-# using real sbatch semantics regardless of which side of the own/table
-# split a given letter falls on.
-_OWN_SHORT_TAKES_VALUE: dict[str, bool] = {
-    "D": True,
-    "J": True,
-    "N": True,
-    "c": True,
-    "p": True,
-    "t": True,
-    "w": True,
-    "Q": False,
-    "h": False,
-    "v": False,
-}
-
-
-def _all_short_takes_value() -> dict[str, bool]:
-    merged = dict(_OWN_SHORT_TAKES_VALUE)
-    for _long, (short, takes_value) in SBATCH_OPTIONS.items():
-        if short:
-            merged[short.lstrip("-")] = takes_value
-    return merged
-
-
-_ALL_SHORT_TAKES_VALUE: dict[str, bool] = _all_short_takes_value()
-_REJECTED_SHORT_LETTERS: frozenset[str] = frozenset(
-    short.lstrip("-") for short in REJECTED_SBATCH_OPTIONS.values() if short
-)
-
-
-@dataclass(frozen=True)
-class OwnOptionSpec:
-    """A srunx-native option's spellings + whether it consumes a value."""
-
-    spellings: frozenset[str]
-    takes_value: bool
 
 
 def own_option_specs(params: Iterable[Any]) -> tuple[OwnOptionSpec, ...]:
@@ -306,147 +253,6 @@ def rewrite_sbatch_argv(args: Sequence[str], own: Sequence[OwnOptionSpec]) -> li
     if seen_dashdash:
         out.append("--")
     return out
-
-
-def _rejected_reason(head: str) -> str | None:
-    """Return the rejected long name ``head`` matches (exact or true
-    getopt_long-style prefix), or ``None``."""
-    for rejected_long in REJECTED_SBATCH_OPTIONS:
-        if rejected_long.startswith(head):
-            return rejected_long
-    return None
-
-
-def _canonical_long(head: str) -> str | None:
-    """Resolve a passthrough long name to its :data:`SBATCH_OPTIONS` key,
-    accepting a unique ``getopt_long``-style abbreviation.
-
-    Returns ``None`` when ``head`` matches no table entry, or when an
-    abbreviation is ambiguous (real sbatch errors on those too, so leaving
-    it unresolved and letting sbatch report it is the honest outcome).
-    """
-    if head in SBATCH_OPTIONS:
-        return head
-    matches = [long for long in SBATCH_OPTIONS if long.startswith(head)]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _short_cluster_missing_value(body: str) -> str | None:
-    """Return the letter of a value-taking short option left without a value.
-
-    Scans a raw short-option cluster body (no leading ``-``) the way
-    getopt does: letter by letter until the first option that takes a
-    mandatory value, at which point the remainder of the cluster *is*
-    that value. Returns the offending letter only when that option ends
-    the cluster (``-a``, ``-vt``), and ``None`` otherwise — including
-    when a value is attached (``-a1-10``, ``-Ateam``).
-    """
-    for pos, c in enumerate(body):
-        if _ALL_SHORT_TAKES_VALUE.get(c, False):
-            return c if pos + 1 == len(body) else None
-    return None
-
-
-def _short_cluster_rejected_letter(body: str) -> str | None:
-    """Scan a raw short-option cluster body (no leading ``-``) letter by
-    letter, stopping at the first value-taking option (the remainder is
-    that option's attached value, not further option letters). Returns the
-    first rejected letter found, or ``None``."""
-    for c in body:
-        if c in _REJECTED_SHORT_LETTERS:
-            return c
-        if _ALL_SHORT_TAKES_VALUE.get(c, False):
-            break
-    return None
-
-
-def validate_passthrough_args(
-    tokens: Sequence[str],
-    own: Sequence[OwnOptionSpec],
-) -> list[str]:
-    """Validate ``--sbatch-arg`` values: format (R2.6) then reject list (R2.5).
-
-    ``own`` is the live :func:`own_option_specs` view of the command's own
-    options. It is **required**, with no default: an omitted-argument
-    default would silently skip every srunx-own option — the same
-    "quietly partial source" failure this signature exists to prevent,
-    just moved one level up from a hand-written list to a forgotten
-    argument. It is needed because srunx models some sbatch options itself
-    (``--job-name``, ``--mem``, ``--gres``, ...), so they are absent from
-    :data:`SBATCH_OPTIONS` — yet a raw ``--sbatch-arg=--job-name`` still
-    reaches sbatch, where it takes a mandatory value. Deriving the set from
-    Click rather than listing it here keeps it from drifting as options are
-    added (a hand-written list was missing 16 of them).
-
-    Called once, from ``sbatch()`` after Click parsing, against the final
-    ``--sbatch-arg`` list — whichever combination of rewrite-generated and
-    hand-typed tokens it contains. Raises :class:`typer.BadParameter` on
-    the first violation found.
-    """
-    for tok in tokens:
-        if tok in ("-", "--") or not tok.startswith("-"):
-            raise typer.BadParameter(
-                f"--sbatch-arg value must be a single sbatch option token "
-                f"starting with '-' (got {tok!r}).",
-                param_hint=SBATCH_ARG_OPT,
-            )
-
-        head = tok.split("=", 1)[0]
-        if head.startswith("--"):
-            rejected = _rejected_reason(head)
-            if rejected is not None:
-                raise typer.BadParameter(
-                    f"sbatch option {head!r} is not allowed via --sbatch-arg "
-                    f"(resolves to rejected option {rejected!r}).",
-                    param_hint=SBATCH_ARG_OPT,
-                )
-            # A value-taking option left bare must be rejected HERE, before
-            # any transport or sync work. Passing it on is not a harmless
-            # "sbatch will complain" case: sbatch consumes the following
-            # script path as the option's value, is left with no batch
-            # script, and falls back to reading one from stdin — which
-            # hangs an interactive shell or submits whatever is piped in.
-            #
-            # Resolve abbreviations first (``--arr`` -> ``--array``): the
-            # module docstring advertises ``--sbatch-arg=--arr=1-10`` as the
-            # supported way to opt into an abbreviation, so a bare ``--arr``
-            # is an expected input, not an exotic one.
-            canonical = _canonical_long(head)
-            own_long_takes_value = any(
-                head in spec.spellings and spec.takes_value for spec in own
-            )
-            needs_value = (
-                canonical is not None and SBATCH_OPTIONS[canonical][1]
-            ) or own_long_takes_value
-            if needs_value and "=" not in tok:
-                raise typer.BadParameter(
-                    f"sbatch option {head!r} requires a value (use {head}=<value>).",
-                    param_hint=SBATCH_ARG_OPT,
-                )
-        else:
-            rejected_letter = _short_cluster_rejected_letter(head[1:])
-            if rejected_letter is not None:
-                raise typer.BadParameter(
-                    f"sbatch option {tok!r} is not allowed via --sbatch-arg "
-                    f"(contains rejected short option '-{rejected_letter}').",
-                    param_hint=SBATCH_ARG_OPT,
-                )
-            # Same stdin-fallback hazard via the short spelling. Scan from
-            # the START and stop at the first value-taking letter: every
-            # character after it is that option's attached value, not more
-            # option letters. Looking at the LAST character instead would
-            # reject ``-Ateam`` / ``-Jtrain`` / ``-olog.out``, whose values
-            # merely happen to end in a letter that names a value-taking
-            # option (``m``, ``n``, ``t``).
-            missing_value_letter = _short_cluster_missing_value(head[1:])
-            if missing_value_letter is not None and "=" not in tok:
-                raise typer.BadParameter(
-                    f"sbatch option '-{missing_value_letter}' requires a value "
-                    f"(use -{missing_value_letter}<value>).",
-                    param_hint=SBATCH_ARG_OPT,
-                )
-
-    return list(tokens)
 
 
 class SbatchCommand(typer.core.TyperCommand):

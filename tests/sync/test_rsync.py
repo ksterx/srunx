@@ -555,6 +555,38 @@ class TestPull:
         assert "-n" in mock_run.call_args[0][0]
 
 
+class TestPullMaxDelete:
+    def test_pull_max_delete_caps_a_mirror(self, tmp_path: Path):
+        client = _make_rsync_client(hostname="h", username="u")
+
+        with patch("srunx.sync.rsync.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            client.pull("~/remote/", tmp_path, delete=True, max_delete=5, itemize=True)
+
+        call_args = mock_run.call_args[0][0]
+        assert "--delete" in call_args
+        assert "--max-delete=5" in call_args
+        assert "-i" in call_args
+
+    def test_pull_max_delete_omitted_without_delete(self, tmp_path: Path):
+        client = _make_rsync_client(hostname="h", username="u")
+
+        with patch("srunx.sync.rsync.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            client.pull("~/remote/", tmp_path, delete=False, max_delete=5)
+
+        assert not any(a.startswith("--max-delete") for a in mock_run.call_args[0][0])
+
+    @pytest.mark.parametrize("bad", [0, -1])
+    def test_pull_rejects_non_positive_max_delete(self, tmp_path: Path, bad: int):
+        client = _make_rsync_client(hostname="h", username="u")
+
+        with patch("srunx.sync.rsync.subprocess.run") as mock_run:
+            with pytest.raises(ValueError, match="max_delete must be >= 1"):
+                client.pull("~/remote/", tmp_path, delete=True, max_delete=bad)
+        mock_run.assert_not_called()
+
+
 class TestPushWithExcludePatterns:
     def test_push_per_call_excludes(self, tmp_path: Path):
         client = _make_rsync_client(hostname="h", username="u")

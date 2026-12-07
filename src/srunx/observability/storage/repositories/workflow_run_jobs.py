@@ -9,6 +9,7 @@ hand can use the new ``jobs_row_id`` kwarg directly.
 
 from __future__ import annotations
 
+from srunx.domain.job_ids import normalize_job_id
 from srunx.observability.storage.models import WorkflowRunJob
 from srunx.observability.storage.repositories.base import BaseRepository
 
@@ -30,10 +31,10 @@ class WorkflowRunJobRepository(BaseRepository):
         "wrj.depends_on AS depends_on",
     )
 
-    def _resolve_jobs_row_id(self, job_id: int, scheduler_key: str) -> int | None:
+    def _resolve_jobs_row_id(self, job_id: str, scheduler_key: str) -> int | None:
         row = self.conn.execute(
             "SELECT id FROM jobs WHERE scheduler_key = ? AND job_id = ?",
-            (scheduler_key, job_id),
+            (scheduler_key, normalize_job_id(job_id)),
         ).fetchone()
         return int(row["id"]) if row is not None else None
 
@@ -42,7 +43,7 @@ class WorkflowRunJobRepository(BaseRepository):
         workflow_run_id: int,
         job_name: str,
         depends_on: list[str] | None = None,
-        job_id: int | None = None,
+        job_id: str | None = None,
         *,
         scheduler_key: str = "local",
         jobs_row_id: int | None = None,
@@ -80,7 +81,7 @@ class WorkflowRunJobRepository(BaseRepository):
     def update_job_id(
         self,
         row_id: int,
-        job_id: int,
+        job_id: str,
         *,
         scheduler_key: str = "local",
     ) -> bool:

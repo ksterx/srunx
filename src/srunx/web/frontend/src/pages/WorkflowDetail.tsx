@@ -161,7 +161,7 @@ export function WorkflowDetail() {
       return {
         ...job,
         status: runStatus ?? job.status,
-        job_id: runJobId ? Number(runJobId) : job.job_id,
+        job_id: runJobId ?? job.job_id,
       };
     });
   }, [workflow, runData]);

@@ -99,7 +99,7 @@ async function setupDemoRoutes(page: Page) {
   await page.route("**/api/jobs", (route) => {
     if (route.request().method() === "POST") {
       return route.fulfill({
-        json: { job_id: 847291, name: "train_bert", status: "PENDING" },
+        json: { job_id: "847291", name: "train_bert", status: "PENDING" },
       });
     }
     return route.fulfill({ json: [] });

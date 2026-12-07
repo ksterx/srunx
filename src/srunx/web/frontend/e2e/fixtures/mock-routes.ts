@@ -40,9 +40,9 @@ export async function setupMockRoutes(page: Page) {
     }
 
     /* GET /api/jobs/:id */
-    const match = url.match(/\/api\/jobs\/(\d+)/);
+    const match = url.match(/\/api\/jobs\/(\d+(?:_\d+)?)/);
     if (match) {
-      const id = Number(match[1]);
+      const id = match[1];
       const job = MOCK_JOBS.find((j) => j.job_id === id);
       if (job) {
         return route.fulfill({ json: job });

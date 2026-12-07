@@ -38,8 +38,14 @@ import re
 from dataclasses import replace
 from typing import Any
 
-from srunx.mcp.app import mcp
-from srunx.mcp.helpers import err, ok
+from srunx.mcp.app import blocking_tool
+from srunx.mcp.helpers import (
+    err,
+    error_from_exception,
+    mount_busy,
+    ok,
+    require_approved,
+)
 from srunx.sync.rsync import unescape_rsync_path
 
 # rsync's ``--itemize-changes`` marks a removal with the literal pseudo-flag
@@ -260,7 +266,19 @@ def _stale_report(rsync: Any, mount_cfg: Any) -> Any:
     )
 
 
-@mcp.tool()
+def _check_excludes(exclude: list[str] | None) -> list[str]:
+    """Validate caller-supplied exclude patterns (one rsync pattern per entry)."""
+    patterns: list[str] = []
+    for pattern in exclude or []:
+        if not isinstance(pattern, str) or not pattern.strip() or "\n" in pattern:
+            raise ValueError(
+                f"exclude entries must be non-empty single-line patterns, got {pattern!r}"
+            )
+        patterns.append(pattern)
+    return patterns
+
+
+@blocking_tool()
 def inspect_mount(
     cluster: str,
     project: str,
@@ -354,7 +372,8 @@ def inspect_mount(
                 f"{result.stderr[:500] if result.stderr else 'unknown error'}. "
                 f"If '{mount_cfg.remote}' does not exist on the cluster yet, "
                 f"there is nothing to inspect — sync once with "
-                f"sync_files(delete=False) to create it."
+                f"sync_files(delete=False) to create it.",
+                code="sync_failed",
             )
 
         paths, candidates, transferred = _parse_itemized(
@@ -411,10 +430,10 @@ def inspect_mount(
             ),
         )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
-@mcp.tool()
+@blocking_tool()
 def sync_files(
     cluster: str,
     project: str,
@@ -423,11 +442,21 @@ def sync_files(
     delete: bool = False,
     max_delete: int = DEFAULT_MAX_DELETE,
     approve_new_target: bool = False,
+    direction: str = "push",
+    exclude: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Sync a configured mount from this machine to a remote SLURM cluster.
+    """Sync a configured mount between this machine and a remote SLURM cluster.
 
-    Copies new and changed files only. Files that exist on the cluster but not
-    locally are left untouched unless ``delete=True``.
+    ``direction="push"`` (default) sends local files to the cluster;
+    ``direction="pull"`` brings the cluster's files (job outputs, checkpoints)
+    into the mount's local directory. Copies new and changed files only. Files
+    that exist only on the destination side are left untouched unless
+    ``delete=True``.
+
+    WARNING: ``direction="pull"`` OVERWRITES local files that differ from the
+    cluster's copy (like ``srunx cluster sync --pull``), including local
+    edits that were never pushed. Run it with ``dry_run=True`` first to
+    preview the itemized changes.
 
     That means a file deleted locally stays on the cluster, where a job can
     still pick it up. This tool does not report those — call ``inspect_mount``
@@ -458,8 +487,17 @@ def sync_files(
             local directory. Must be >= 1; to sync without deleting, leave
             ``delete`` off. Only applies to a real ``delete=True`` run — a
             ``dry_run`` preview is never capped, so it can show the whole list.
-        approve_new_target: The first real sync into a remote path needs
+        approve_new_target: The first real **push** into a remote path needs
             approval. Only pass True when the user confirmed the target.
+            Pulls need none (they only write the mount's local directory).
+        direction: ``"push"`` (local to cluster) or ``"pull"`` (cluster to
+            local). A pull overwrites modified local files; preview it with
+            ``dry_run=True`` first. With ``delete=True`` a pull deletes LOCAL files that no
+            longer exist on the cluster, under the same ``max_delete`` cap
+            and dry-run preflight as a push mirror.
+        exclude: Extra rsync exclude patterns for this call, added to the
+            mount's own excludes. Excluded paths are neither transferred nor
+            deleted.
 
     Returns:
         On success: ``files_transferred``, ``entries_deleted``, and the
@@ -491,22 +529,65 @@ def sync_files(
             return err(
                 f"max_delete must be >= 1, got {max_delete}. To sync without "
                 "deleting anything, leave delete=False (the default) instead "
-                "of capping deletions at zero."
+                "of capping deletions at zero.",
+                code="usage_error",
+                param="max_delete",
             )
 
-        pname, profile, mount_cfg = _resolve_mount(cluster, mount, project)
-        if not dry_run:
-            from srunx.sync.approval import ensure_approved
+        if direction not in ("push", "pull"):
+            return err(
+                f"direction must be 'push' or 'pull', got {direction!r}",
+                code="usage_error",
+                param="direction",
+            )
+        pull = direction == "pull"
+        extra_excludes = _check_excludes(exclude)
 
-            # Non-interactive: raises unless already approved or approved now.
-            ensure_approved(
+        pname, profile, mount_cfg = _resolve_mount(cluster, mount, project)
+        busy = mount_busy(pname, mount_cfg.name)
+        if busy is not None:
+            return busy
+        if not dry_run and not pull:
+            require_approved(
                 pname,
                 mount_cfg.local,
                 mount_cfg.remote,
-                assume_yes=approve_new_target,
+                approve_new_target=approve_new_target,
             )
         rsync = build_rsync_client(profile)
         timeout = get_config().sync.lock_timeout_seconds
+        # The mount's own excludes first, then the caller's extras (deduped).
+        # Without extras the mount's list is passed through untouched.
+        excludes = mount_cfg.exclude_patterns
+        if extra_excludes:
+            excludes = list(excludes or []) + [
+                p for p in extra_excludes if p not in (excludes or [])
+            ]
+        # Where the data lands: what a mirror deletes and what a refusal protects.
+        dest = mount_cfg.local if pull else mount_cfg.remote
+        remote_src = mount_cfg.remote.rstrip("/") + "/"
+
+        def transfer(*, dry: bool, delete_: bool, cap: int | None) -> Any:
+            if pull:
+                return rsync.pull(
+                    remote_src,
+                    mount_cfg.local,
+                    delete=delete_,
+                    dry_run=dry,
+                    # Always itemize: the per-file lines ARE the report.
+                    itemize=True,
+                    max_delete=cap,
+                    exclude_patterns=excludes,
+                )
+            return rsync.push(
+                mount_cfg.local,
+                mount_cfg.remote,
+                delete=delete_,
+                dry_run=dry,
+                itemize=True,
+                max_delete=cap,
+                exclude_patterns=excludes,
+            )
 
         # Hold the per-(profile, mount) lock that every srunx writer of a mount
         # takes — submission auto-sync, workflow runs, `srunx cluster sync`, and the
@@ -526,41 +607,40 @@ def sync_files(
                 # Counting the deletions in a dry run first is what lets a
                 # refusal actually mean the remote is untouched.
                 if delete and not dry_run:
-                    preview = rsync.push(
-                        mount_cfg.local,
-                        mount_cfg.remote,
-                        delete=True,
-                        dry_run=True,
-                        itemize=True,
-                        # The preflight carries the cap too. Without it, a
-                        # mirror against a wrong or empty source enumerates
-                        # every deletable path before we get to refuse it, so
-                        # the cap would bound the damage but not the memory —
-                        # the process could die counting deletions it was
-                        # about to reject. With it, rsync stops counting at
-                        # the cap and exits 25, which IS the refusal signal.
-                        max_delete=max_delete,
-                        exclude_patterns=mount_cfg.exclude_patterns,
-                    )
+                    # The preflight carries the cap too. Without it, a
+                    # mirror against a wrong or empty source enumerates every
+                    # deletable path before we get to refuse it, so the cap
+                    # would bound the damage but not the memory — the process
+                    # could die counting deletions it was about to reject.
+                    # With it, rsync stops counting at the cap and exits 25,
+                    # which IS the refusal signal.
+                    preview = transfer(dry=True, delete_=True, cap=max_delete)
                     if preview.returncode == _RERR_DEL_LIMIT:
                         return err(
                             f"Refused to mirror: it would delete more than "
-                            f"{max_delete} entries under '{mount_cfg.remote}' "
+                            f"{max_delete} entries under '{dest}' "
                             f"(the max_delete cap; entries count directories "
                             f"as well as files). Nothing was changed. Re-run "
                             f"with dry_run=True to see the deletions, and only "
-                            f"raise max_delete if they are expected."
+                            f"raise max_delete if they are expected.",
+                            code="delete_cap_exceeded",
                         )
                     if not preview.success:
                         return err(
                             f"Mirror preflight failed (exit "
                             f"{preview.returncode}): "
                             f"{preview.stderr[:500] if preview.stderr else 'unknown error'}. "
-                            f"Nothing was changed. If '{mount_cfg.remote}' does "
-                            f"not exist on the cluster yet, sync once with "
-                            f"delete=False to create it — a preview cannot "
-                            f"create the destination, because a dry run is not "
-                            f"allowed to modify the remote."
+                            f"Nothing was changed. "
+                            + (
+                                ""
+                                if pull
+                                else f"If '{mount_cfg.remote}' does not exist on "
+                                f"the cluster yet, sync once with delete=False "
+                                f"to create it — a preview cannot create the "
+                                f"destination, because a dry run is not allowed "
+                                f"to modify the remote."
+                            ),
+                            code="sync_failed",
                         )
                     # Count only: the preflight compares against the cap and
                     # never reports paths, so retaining none keeps this bounded
@@ -572,43 +652,41 @@ def sync_files(
                         return err(
                             f"Refused to mirror: it would delete "
                             f"{would_delete_count} entries (files and "
-                            f"directories) under '{mount_cfg.remote}', over the "
+                            f"directories) under '{dest}', over the "
                             f"max_delete cap of {max_delete}. Nothing was "
                             f"changed. Re-run with dry_run=True to see the full "
                             f"list, and only raise max_delete if those "
-                            f"deletions are expected."
+                            f"deletions are expected.",
+                            code="delete_cap_exceeded",
                         )
 
                 from srunx.sync.mount_helpers import record_upload, snapshot_local
 
+                # A pull never touches the upload record: that record says
+                # what srunx sent to the cluster, and pulled files are not that.
+                track = not dry_run and not pull
                 before = (
-                    None if dry_run else snapshot_local(rsync, mount_cfg)
+                    snapshot_local(rsync, mount_cfg) if track else None
                 )  # paired with record_upload below
 
-                result = rsync.push(
-                    mount_cfg.local,
-                    mount_cfg.remote,
-                    delete=delete,
-                    dry_run=dry_run,
-                    # Always itemize: the per-file lines ARE the report, for a
-                    # real push as much as for a preview.
-                    itemize=True,
+                result = transfer(
+                    dry=dry_run,
+                    delete_=delete,
                     # Kept as a backstop behind the preflight for a real
                     # mirror. A preview passes no cap: it changes nothing, and
                     # capping it would replace the very list the caller asked
                     # to see with an error.
-                    max_delete=max_delete if (delete and not dry_run) else None,
-                    exclude_patterns=mount_cfg.exclude_patterns,
+                    cap=max_delete if (delete and not dry_run) else None,
                 )
 
-                if result.success and not dry_run:
+                if result.success and track:
                     # Inside the lock, deliberately. Recording after releasing it
                     # lets an overlapping sync finish its push and then have its
                     # record overwritten by this one's older path set, leaving
                     # the manifest describing neither tree.
                     record_upload(rsync, mount_cfg, mirrored=delete, before=before)
         except SyncLockTimeoutError as exc:
-            return err(str(exc))
+            return error_from_exception(exc)
 
         if not result.success:
             if result.returncode == _RERR_DEL_LIMIT:
@@ -617,11 +695,13 @@ def sync_files(
                     f"the preflight check passed, so the remote changed in "
                     f"between. Files may already have been deleted or "
                     f"transferred — re-run with dry_run=True to see the "
-                    f"current difference before retrying."
+                    f"current difference before retrying.",
+                    code="delete_cap_exceeded",
                 )
             return err(
                 f"rsync failed (exit {result.returncode}): "
-                f"{result.stderr[:500] if result.stderr else 'unknown error'}"
+                f"{result.stderr[:500] if result.stderr else 'unknown error'}",
+                code="sync_failed",
             )
 
         # Retain one path beyond the reporting limit: that is all it takes to
@@ -635,6 +715,7 @@ def sync_files(
             mount=mount_cfg.name,
             local=mount_cfg.local,
             remote=mount_cfg.remote,
+            direction=direction,
             dry_run=dry_run,
             delete=delete,
             files_transferred=transferred,
@@ -652,4 +733,4 @@ def sync_files(
         )
 
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
