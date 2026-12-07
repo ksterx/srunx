@@ -226,13 +226,18 @@ def _symlink_problem(link: bytes, links: dict[bytes, bytes]) -> str | None:
     return None
 
 
-def ensure_supported_tree(top: Path, sha: str) -> None:
-    """Reject shallow clones, submodules, Git LFS paths and escaping symlinks."""
+def ensure_not_shallow(top: Path) -> None:
+    """A shallow clone has no reliable root commit, so no reliable repo id."""
     shallow = run_git(["rev-parse", "--is-shallow-repository"], cwd=top).strip()
     if shallow != "false":
         raise SnapshotValidationError(
             "shallow clones are not supported for snapshots; run `git fetch --unshallow`"
         )
+
+
+def ensure_supported_tree(top: Path, sha: str) -> None:
+    """Reject shallow clones, submodules, Git LFS paths and escaping symlinks."""
+    ensure_not_shallow(top)
     entries = _list_tree(top, sha)
     for entry in entries:
         meta, _, name = entry.partition("\t")
@@ -332,6 +337,19 @@ def _relative_to_top(path: Path, top: Path) -> str | None:
         return path.relative_to(top).as_posix()
     except ValueError:
         return None
+
+
+def resolve_snapshot_id(*, start: Path, rev: str | None) -> tuple[str, str]:
+    """``(repo_id, sha)`` naming the snapshot of *rev* (no remote access).
+
+    Unlike :func:`plan_snapshot` nothing is pushed, so the work tree may be
+    dirty and the commit's contents are not checked: the snapshot either
+    already exists on the cluster or the caller fails.
+    """
+    top = repo_toplevel(start)
+    sha = resolve_commit(top, rev or "HEAD")
+    ensure_not_shallow(top)
+    return compute_repo_id(top, sha), sha
 
 
 def plan_snapshot(

@@ -352,3 +352,35 @@ def test_non_utf8_symlink_names_do_not_collapse(repo: Path) -> None:
     sha = _commit_links(repo, {bad: "/home/u/live", ok: "README"})
     with pytest.raises(SnapshotValidationError, match="/home/u/live"):
         ensure_supported_tree(repo, sha)
+
+
+# ------------------------------------------------------------ resolve_snapshot_id
+
+
+def test_resolve_snapshot_id_matches_the_plan(repo: Path) -> None:
+    plan = plan_snapshot(start=repo, rev=None, script=None, cwd=repo)
+    assert local_git.resolve_snapshot_id(start=repo / "sub", rev=None) == (
+        plan.repo_id,
+        plan.sha,
+    )
+
+
+def test_resolve_snapshot_id_accepts_a_dirty_tree_at_head(repo: Path) -> None:
+    # Nothing is pushed, so tracked changes do not matter: the snapshot of HEAD
+    # either exists on the cluster or the lease fails there.
+    (repo / "README").write_text("changed")
+    _, sha = local_git.resolve_snapshot_id(start=repo, rev="HEAD")
+    assert sha == git(repo, "rev-parse", "HEAD")
+
+
+def test_resolve_snapshot_id_bad_rev_and_shallow(repo: Path, tmp_path: Path) -> None:
+    with pytest.raises(SnapshotValidationError, match="does not resolve"):
+        local_git.resolve_snapshot_id(start=repo, rev="nope")
+    with pytest.raises(SnapshotValidationError, match="invalid revision"):
+        local_git.resolve_snapshot_id(start=repo, rev="--all")
+    (repo / "README").write_text("two")
+    commit_all(repo)
+    clone = tmp_path / "shallow"
+    git(tmp_path, "clone", "-q", "--depth", "1", f"file://{repo}", str(clone))
+    with pytest.raises(SnapshotValidationError, match="shallow"):
+        local_git.resolve_snapshot_id(start=clone, rev=None)

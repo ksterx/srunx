@@ -13,6 +13,10 @@ class SnapshotRemoteError(SnapshotError):
     """A remote step (probe, push, commit, bind, lease) failed. CLI exit 1."""
 
 
+class SnapshotNotFoundError(SnapshotRemoteError):
+    """The snapshot, or a job to lease it to, does not exist on the cluster. CLI exit 1."""
+
+
 class SnapshotLockTimeoutError(SnapshotRemoteError):
     """The per-repo remote lock could not be acquired within the wait window."""
 
