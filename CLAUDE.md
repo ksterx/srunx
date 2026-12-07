@@ -192,12 +192,35 @@ untracked paths that `git -C <mount.local> ls-files --others --ignored
 --exclude-standard --directory` reports, when `mount.local` is in a git work
 tree (`.gitignore`, `.git/info/exclude` and `core.excludesFile` all apply;
 tracked files are still sent). They go to rsync as anchored, wildcard-escaped
-excludes via `--exclude-from`, so a `--delete` mirror never removes remote
-files at those paths; `pull` is unaffected. Not a work tree, or no `git`:
-no filter. A git error inside a work tree, or an ignored name containing a
-line break, fails the push with nothing sent. A mount whose root is itself
-ignored (e.g. an extra `data/` mount) is not filtered. See
+excludes via `--exclude-from`, each in both NFC and NFD form (macOS git
+reports names precomposed while the disk may hold them decomposed). Not a work
+tree, or no `git`: no filter. A git error inside a work tree, or an ignored
+name containing a line break, fails the push with nothing sent. See
 `src/srunx/sync/gitignore.py`.
+
+- **Mirrors never delete ignored paths.** `ls-files` only knows local paths,
+  so a `--delete` push first dry-runs, asks `git check-ignore` which deletion
+  candidates are ignored (remote-only `outputs/`, an old `.env`) and protects
+  them with `P` rules (`--filter=merge`, with their parent directories) for the
+  real run; previews (`--dry-run`, `inspect_mount`) and the `max_delete` count
+  show the protected result. A pull with `--delete` protects the local ignored
+  paths the same way (they never reach the cluster); ignored remote content is
+  still pulled.
+- **Copies uploaded before this filter existed stay on the cluster** (an old
+  `.env`, a venv): they are excluded now, so no sync reports, overwrites or
+  mirrors them away. Delete them on the cluster by hand; the `cluster sync`
+  summary says so whenever something is skipped.
+- **A git-ignored job script is refused** (`sbatch` exit 2 incl. `--dry-run`,
+  `flow run` exit 2, MCP `usage_error`) when it would run in place from a
+  synced mount with the filter on: the sync never uploads it, so the cluster
+  would run a stale copy. Un-ignore it (`git add -f`) or set `gitignore = false`
+  on the mount. A workflow ShellJob whose Jinja render changes the script is
+  uploaded as a rendered copy and is not refused.
+- **A mount whose root is itself git-ignored** (e.g. an extra `data/` mount
+  when `data/` is in `.gitignore`) is not filtered — git only reports the root
+  as ignored, and excluding it would send nothing. `cluster sync` and the
+  auto-sync notice say so; use the mount's `exclude` for files that must stay
+  local.
 
 Setting: mount `gitignore`, else the project's `[clusters.<c>] gitignore`
 (root mount only; also allowed in the user's `[projects.<name>.clusters.<c>]`),
