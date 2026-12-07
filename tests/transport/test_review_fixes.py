@@ -398,7 +398,7 @@ class TestStatusSnapshotDoesNotRefresh:
         adapter.submission_source = "cli"
 
         # Stub queue_by_ids so status() gets a deterministic reply.
-        def _stub_queue(job_ids):
+        def _stub_queue(job_ids, **_kw):
             return {job_ids[0]: JobSnapshot(status="RUNNING")}
 
         adapter.queue_by_ids = _stub_queue  # type: ignore[method-assign]
