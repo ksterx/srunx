@@ -48,7 +48,7 @@ class TestQueryJobStates:
 
         assert len(calls) == 1
         argv = calls[0]
-        assert argv[:2] == ["env", "SLURM_TIME_FORMAT=%s"]
+        assert argv[4:6] == ["env", "SLURM_TIME_FORMAT=%s"]
         assert "sacct" in argv
         assert "--allocations" in argv
         assert argv[argv.index("--jobs") + 1] == "10,11"
@@ -102,6 +102,23 @@ class TestQueryJobStates:
             "50_[2-5]|PENDING|Unknown|Unknown|00:00:00\n"
         )
         assert query_job_states(run, ["50"])["50"].status == "PENDING"
+
+    def test_task_id_is_not_answered_by_a_range_row(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner("123_[4-9]|PENDING|Unknown|Unknown|00:00:00\n")
+        assert query_job_states(run, ["123_4"]) == {}
+
+    def test_command_is_bounded_by_timeout_when_available(self) -> None:
+        from srunx.slurm.accounting import STATE_QUERY_TIMEOUT, query_job_states
+
+        run, calls = self._runner("")
+        query_job_states(run, ["10"])
+        argv = calls[0]
+        assert argv[:2] == ["sh", "-c"]
+        assert "command -v timeout" in argv[2]
+        assert str(STATE_QUERY_TIMEOUT) in argv[2]
+        assert argv[4:6] == ["env", "SLURM_TIME_FORMAT=%s"]
 
     @pytest.mark.parametrize("rc", [1, 127])
     def test_non_zero_exit_raises_unavailable(self, rc: int) -> None:

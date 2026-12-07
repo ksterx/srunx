@@ -226,19 +226,31 @@ def record_completion(
 
 
 def record_refreshed_states(
-    scheduler_key: str, snapshots: dict[str, JobSnapshot]
-) -> None:
-    """Store states that ``srunx history`` read from the scheduler.
+    scheduler_key: str, updates: dict[str, tuple[str, JobSnapshot]]
+) -> dict[str, str]:
+    """Store states that a history refresh read from the scheduler.
 
-    Updates the ``jobs`` row (status, start / end, duration) and appends a
-    ``cli_monitor`` transition when the status changed. A job with an open
-    watch gets only the ``jobs`` update: the watch's notification is emitted
-    by the poller when it sees a transition, and a transition written here
-    would make it see none. ``UNKNOWN`` is never stored.
+    *updates* maps a job id to ``(status the row was read with, snapshot)``.
+    Inside one ``BEGIN IMMEDIATE`` transaction each row is re-read and written
+    only when its status still equals the one it was read with and is not
+    terminal (compare-and-set). Otherwise another observer (the poller, a CLI
+    monitor) wrote after the read, its value may be newer than this ``sacct``
+    answer, and it is kept.
 
-    Best-effort like the other recorders: errors are logged at debug.
+    A write updates the ``jobs`` row (status, start / end, duration) and
+    appends a ``poller`` transition when the status changed: the refresh is a
+    one-shot poll of the scheduler, the same kind of observation the
+    ActiveWatchPoller records. A job with an open watch gets only the ``jobs``
+    update: the poller emits the watch's notification when it sees a
+    transition, and one written here would make it see none. ``UNKNOWN`` is
+    never stored.
+
+    Returns ``{job id: stored status}`` for the rows left alone because they
+    changed since the read. Best-effort like the other recorders: errors are
+    logged at debug and an empty dict is returned.
     """
     try:
+        from srunx.observability.history_refresh import TERMINAL_STATES
         from srunx.observability.storage.connection import (
             initialized_connection,
             transaction,
@@ -249,15 +261,21 @@ def record_refreshed_states(
         from srunx.observability.storage.repositories.jobs import JobRepository
         from srunx.observability.storage.repositories.watches import WatchRepository
 
+        kept: dict[str, str] = {}
         with initialized_connection() as conn:
             jobs = JobRepository(conn)
             transitions = JobStateTransitionRepository(conn)
             watches = WatchRepository(conn)
             with transaction(conn, "IMMEDIATE"):
-                for job_id, snap in snapshots.items():
+                for job_id, (read_status, snap) in updates.items():
                     if snap.status == "UNKNOWN":
                         continue
-                    if jobs.get(job_id, scheduler_key=scheduler_key) is None:
+                    row = jobs.get(job_id, scheduler_key=scheduler_key)
+                    if row is None:
+                        continue
+                    stored = str(row.status)
+                    if stored != read_status or stored in TERMINAL_STATES:
+                        kept[job_id] = stored
                         continue
                     latest = transitions.latest_for_job(
                         job_id, scheduler_key=scheduler_key
@@ -271,7 +289,7 @@ def record_refreshed_states(
                             job_id=job_id,
                             from_status=latest_status,
                             to_status=snap.status,
-                            source="cli_monitor",
+                            source="poller",
                             scheduler_key=scheduler_key,
                         )
                     jobs.update_status(
@@ -282,8 +300,10 @@ def record_refreshed_states(
                         completed_at=utc_iso(snap.completed_at),
                         duration_secs=snap.duration_secs,
                     )
+        return kept
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug(f"record_refreshed_states failed: {exc}")
+        return {}
 
 
 def utc_iso(value: datetime | None) -> str | None:

@@ -253,7 +253,7 @@ class TestRecordRefreshedStates:
                 job_id, scheduler_key="local"
             )
 
-    def test_updates_row_and_appends_cli_monitor_transition(self, _isolated_db):
+    def test_updates_row_and_appends_poller_transition(self, _isolated_db):
         from datetime import UTC, datetime
 
         from srunx.observability.storage.cli_helpers import record_refreshed_states
@@ -261,10 +261,16 @@ class TestRecordRefreshedStates:
 
         record_submission_from_job(_make_job("a", 5))
         end = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
-        record_refreshed_states(
+        changed = record_refreshed_states(
             "local",
-            {"5": JobSnapshot(status="FAILED", completed_at=end, duration_secs=42)},
+            {
+                "5": (
+                    "PENDING",
+                    JobSnapshot(status="FAILED", completed_at=end, duration_secs=42),
+                )
+            },
         )
+        assert changed == {}
 
         row = list_recent_jobs(job_ids=["5"])[0]
         assert row["status"] == "FAILED"
@@ -272,7 +278,8 @@ class TestRecordRefreshedStates:
         assert row["completed_at"] == "2026-12-01T10:00:00.000Z"
         latest = self._latest("5")
         assert latest is not None
-        assert (latest.to_status, latest.source) == ("FAILED", "cli_monitor")
+        # A one-shot scheduler poll: same source as the ActiveWatchPoller.
+        assert (latest.to_status, latest.source) == ("FAILED", "poller")
 
     def test_unknown_and_unrecorded_ids_are_ignored(self, _isolated_db):
         from srunx.observability.storage.cli_helpers import record_refreshed_states
@@ -281,7 +288,10 @@ class TestRecordRefreshedStates:
         record_submission_from_job(_make_job("a", 6))
         record_refreshed_states(
             "local",
-            {"6": JobSnapshot(status="UNKNOWN"), "999": JobSnapshot(status="RUNNING")},
+            {
+                "6": ("PENDING", JobSnapshot(status="UNKNOWN")),
+                "999": ("PENDING", JobSnapshot(status="RUNNING")),
+            },
         )
         assert list_recent_jobs(job_ids=["6"])[0]["status"] == "PENDING"
         assert list_recent_jobs(job_ids=["999"]) == []
@@ -295,8 +305,62 @@ class TestRecordRefreshedStates:
         record_submission_from_job(_make_job("a", 7))
         with initialized_connection() as conn:
             WatchRepository(conn).create(kind="job", target_ref="job:local:7")
-        record_refreshed_states("local", {"7": JobSnapshot(status="COMPLETED")})
+        record_refreshed_states(
+            "local", {"7": ("PENDING", JobSnapshot(status="COMPLETED"))}
+        )
 
         assert list_recent_jobs(job_ids=["7"])[0]["status"] == "COMPLETED"
         latest = self._latest("7")
         assert latest is not None and latest.to_status == "PENDING"
+
+    @pytest.mark.parametrize("newer", ["COMPLETED", "RUNNING"])
+    def test_row_changed_since_read_is_not_overwritten(self, _isolated_db, newer):
+        """Compare-and-set: another observer wrote after history read the row."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 900))
+        with initialized_connection() as conn, transaction(conn, "IMMEDIATE"):
+            JobStateTransitionRepository(conn).insert(
+                job_id="900",
+                from_status="PENDING",
+                to_status=newer,
+                source="poller",
+                scheduler_key="local",
+            )
+            JobRepository(conn).update_status("900", newer, scheduler_key="local")
+
+        # Read as PENDING; the lagging sacct answer is older than the poller's.
+        stale = "RUNNING" if newer == "COMPLETED" else "PENDING"
+        changed = record_refreshed_states(
+            "local", {"900": ("PENDING", JobSnapshot(status=stale))}
+        )
+
+        assert changed == {"900": newer}
+        assert list_recent_jobs(job_ids=["900"])[0]["status"] == newer
+        latest = self._latest("900")
+        assert latest is not None and latest.to_status == newer
+
+    def test_terminal_row_is_never_overwritten(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 901))
+        with initialized_connection() as conn:
+            JobRepository(conn).update_status("901", "FAILED", scheduler_key="local")
+
+        changed = record_refreshed_states(
+            "local", {"901": ("FAILED", JobSnapshot(status="RUNNING"))}
+        )
+        assert changed == {"901": "FAILED"}
+        assert list_recent_jobs(job_ids=["901"])[0]["status"] == "FAILED"

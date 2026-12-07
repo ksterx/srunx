@@ -334,14 +334,30 @@ STATE_QUERY_CHUNK = 500
 _STATE_QUERY_FORMAT = "JobID,State,Start,End,Elapsed"
 
 
+STATE_QUERY_TIMEOUT = 20
+# Run the command under coreutils ``timeout`` when the machine has it (the
+# snapshot code does the same); without it the command runs unbounded here
+# and only the caller's own deadline applies.
+_BOUNDED = (
+    "if command -v timeout >/dev/null 2>&1; "
+    f'then exec timeout {STATE_QUERY_TIMEOUT} "$@"; else exec "$@"; fi'
+)
+
+
 def build_state_query_argv(job_ids: Sequence[str]) -> list[str]:
     """``sacct`` argv asking for the state of *job_ids* in one call.
 
     ``SLURM_TIME_FORMAT=%s`` makes ``Start`` / ``End`` epoch seconds, so the
     times do not depend on the cluster's time zone. ``--allocations`` drops
-    job steps; array tasks are allocations of their own and stay.
+    job steps; array tasks are allocations of their own and stay. The command
+    is limited to :data:`STATE_QUERY_TIMEOUT` seconds (exit 124) where
+    ``timeout`` exists.
     """
     return [
+        "sh",
+        "-c",
+        _BOUNDED,
+        "sh",
         "env",
         "SLURM_TIME_FORMAT=%s",
         "sacct",

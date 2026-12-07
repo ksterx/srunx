@@ -135,7 +135,7 @@ class TestRefreshHistoryRows:
         assert job is not None and job.started_at is not None
         assert latest is not None
         assert (latest.from_status, latest.to_status) == ("PENDING", "COMPLETED")
-        assert latest.source == "cli_monitor"
+        assert latest.source == "poller"
 
     def test_terminal_rows_keep_the_recorded_values(self) -> None:
         _record("3")
@@ -233,6 +233,87 @@ class TestRefreshHistoryRows:
 
         assert _by_id(result.rows)["1"]["status"] == "COMPLETED"
         assert _by_id(list_recent_jobs())["1"]["status"] == "PENDING"
+
+    def test_row_changed_during_query_shows_the_stored_value(self) -> None:
+        """The poller wrote COMPLETED while sacct was answering (older) RUNNING."""
+        _record("1")
+
+        def query(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
+            _set_status("1", "COMPLETED")
+            return {"1": JobSnapshot(status="RUNNING")}
+
+        result = refresh_history_rows(list_recent_jobs(), query)
+
+        row = _by_id(result.rows)["1"]
+        assert (row["status"], row["state_source"]) == ("COMPLETED", "history")
+        assert _by_id(list_recent_jobs())["1"]["status"] == "COMPLETED"
+        with initialized_connection() as conn:
+            latest = JobStateTransitionRepository(conn).latest_for_job(
+                "1", scheduler_key="local"
+            )
+        assert latest is not None and latest.to_status == "PENDING"
+
+    def test_slow_cluster_is_cut_off_and_reported(self) -> None:
+        import threading
+
+        _record("1")
+        release = threading.Event()
+
+        def query(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
+            release.wait(5)
+            return {"1": JobSnapshot(status="COMPLETED")}
+
+        try:
+            result = refresh_history_rows(list_recent_jobs(), query, timeout=0.2)
+        finally:
+            release.set()
+
+        row = _by_id(result.rows)["1"]
+        assert (row["status"], row["state_source"]) == ("UNKNOWN", "unavailable")
+        assert "timed out" in result.warnings[0]
+        assert _by_id(list_recent_jobs())["1"]["status"] == "PENDING"
+
+
+class TestArrayAndTaskIds:
+    """Real ``sacct`` parsing through :func:`query_states_by_scheduler_key`."""
+
+    @staticmethod
+    def _sacct(monkeypatch, stdout: str) -> None:
+        def fake_runner_for(rt):
+            return lambda argv: (stdout, "", 0)
+
+        monkeypatch.setattr("srunx.transport.slurm_runner_for", fake_runner_for)
+
+    def test_recorded_array_parent_not_reported_is_not_found(self, monkeypatch) -> None:
+        from srunx.observability.history_refresh import query_states_by_scheduler_key
+
+        job = Job(
+            name="arr",
+            command=["true"],
+            resources=JobResource(),
+            environment=JobEnvironment(),
+            job_id="123",
+        )
+        record_submission_from_job(job, metadata={"array": True})
+        self._sacct(monkeypatch, "")
+
+        states = query_states_by_scheduler_key("local", ["123"])
+        assert states["123"].status == "UNKNOWN"
+
+        result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+        row = _by_id(result.rows)["123"]
+        assert (row["status"], row["state_source"]) == ("UNKNOWN", "not_found")
+        assert _by_id(list_recent_jobs())["123"]["status"] == "PENDING"
+
+    def test_task_id_is_not_answered_by_a_range_row(self, monkeypatch) -> None:
+        from srunx.observability.history_refresh import query_states_by_scheduler_key
+
+        _record("123_4")
+        self._sacct(monkeypatch, "123_[4-9]|PENDING|Unknown|Unknown|00:00:00\n")
+
+        result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+        row = _by_id(result.rows)["123_4"]
+        assert (row["status"], row["state_source"]) == ("UNKNOWN", "not_found")
 
 
 class TestClusterForSchedulerKey:

@@ -4,14 +4,17 @@
 recorded at submission until something observes it again. Before display,
 the rows that are not terminal are grouped by cluster (``scheduler_key``) and
 each cluster is asked once, via :func:`srunx.slurm.accounting.query_job_states`
-(one batched ``sacct``). What it reports is stored back into the DB so later
-reads (and the Web UI) see it.
+(one batched ``sacct``), within :data:`REFRESH_TIMEOUT_SECONDS`. What it
+reports is stored back into the DB so later reads (and the Web UI) see it,
+with compare-and-set: a row another observer changed since it was read keeps
+(and shows) the stored value (see
+:func:`srunx.observability.storage.cli_helpers.record_refreshed_states`).
 
 What is shown when the state cannot be learned (never stored):
 
-* the cluster cannot be reached or queried (not configured, SSH failure,
-  ``sacct`` unavailable): every such row is ``UNKNOWN``, with one warning per
-  cluster;
+* the cluster cannot be reached or queried in time (not configured, SSH
+  failure, timeout, ``sacct`` unavailable): every such row is ``UNKNOWN``,
+  with one warning per cluster;
 * ``sacct`` answered but did not report the job (accounting lag right after
   submission, purged records): the row is ``UNKNOWN`` and the DB keeps the
   recorded status, with one warning per cluster naming the jobs.
@@ -22,6 +25,8 @@ refreshed), ``"sacct"`` (refreshed now), ``"unavailable"`` or ``"not_found"``.
 
 from __future__ import annotations
 
+import contextvars
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -48,6 +53,9 @@ cluster could not be asked."""
 TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
 
 _MAX_IDS_IN_WARNING = 10
+# Wall-clock budget per cluster for connecting and running the one ``sacct``
+# (which is itself bounded remotely by STATE_QUERY_TIMEOUT, see accounting).
+REFRESH_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass
@@ -66,13 +74,19 @@ def refresh_history_rows(
     query: StateQuery,
     *,
     persist: bool = True,
+    timeout: float = REFRESH_TIMEOUT_SECONDS,
 ) -> RefreshResult:
     """Return *rows* with non-terminal states refreshed; see the module docstring.
 
     *rows* are :meth:`JobRepository.list_recent_as_dict` dicts (they carry
     ``scheduler_key``); they are copied, not modified. *query* is called once
-    per ``scheduler_key`` that has non-terminal rows; any exception it raises
-    marks that cluster unavailable and is reported in ``warnings``.
+    per ``scheduler_key`` that has non-terminal rows and is given *timeout*
+    seconds; an exception or the deadline marks that cluster unavailable and
+    is reported in ``warnings``.
+
+    A row the DB changed between the read and the write (the poller or a CLI
+    monitor stored a state meanwhile) keeps that stored state, shown with
+    ``state_source: "history"``: it may be newer than this ``sacct`` answer.
     """
     out = [{**row, "state_source": "history"} for row in rows]
     pending: dict[str, list[dict[str, Any]]] = {}
@@ -83,9 +97,10 @@ def refresh_history_rows(
     warnings: list[str] = []
     for scheduler_key, group in pending.items():
         label = cluster_label(scheduler_key)
-        ids = list(dict.fromkeys(str(r["job_id"]) for r in group))
+        read_status = {str(r["job_id"]): str(r.get("status")) for r in group}
+        ids = list(read_status)
         try:
-            states = query(scheduler_key, ids)
+            states = _call_with_deadline(query, scheduler_key, ids, timeout)
         except Exception as exc:  # noqa: BLE001 — contained to this cluster
             warnings.append(
                 f"Could not refresh job states on cluster {label!r}: "
@@ -95,12 +110,27 @@ def refresh_history_rows(
                 _mark_unknown(row, "unavailable")
             continue
 
+        kept: dict[str, str] = {}
+        if persist:
+            kept = record_refreshed_states(
+                scheduler_key,
+                {
+                    jid: (read_status[jid], snap)
+                    for jid, snap in states.items()
+                    if jid in read_status and snap.status != "UNKNOWN"
+                },
+            )
+
         missing: list[str] = []
         for row in group:
-            snap = states.get(str(row["job_id"]))
+            jid = str(row["job_id"])
+            snap = states.get(jid)
+            if jid in kept:
+                row["status"] = kept[jid]
+                continue
             if snap is None or snap.status == "UNKNOWN":
                 _mark_unknown(row, "not_found")
-                missing.append(str(row["job_id"]))
+                missing.append(jid)
                 continue
             row["status"] = snap.status
             row["state_source"] = "sacct"
@@ -117,13 +147,40 @@ def refresh_history_rows(
                 f"sacct on cluster {label!r} did not report job(s) {shown}; "
                 "shown as UNKNOWN (the recorded status is kept)."
             )
-        if persist:
-            record_refreshed_states(
-                scheduler_key,
-                {jid: s for jid, s in states.items() if s.status != "UNKNOWN"},
-            )
 
     return RefreshResult(rows=out, warnings=warnings)
+
+
+def _call_with_deadline(
+    query: StateQuery, scheduler_key: str, ids: list[str], timeout: float
+) -> dict[str, JobSnapshot]:
+    """Run *query* in a daemon thread and give up after *timeout* seconds.
+
+    The SSH connect has no timeout of its own, so a black-holed host would
+    otherwise hold the command for the OS TCP timeout. A query cut off here
+    keeps running in its daemon thread (it cannot be interrupted) but its
+    answer is discarded and it does not keep the process alive.
+    """
+    box: dict[str, Any] = {}
+    done = threading.Event()
+    ctx = contextvars.copy_context()
+
+    def target() -> None:
+        try:
+            box["value"] = ctx.run(query, scheduler_key, ids)
+        except BaseException as exc:  # noqa: BLE001 — re-raised by the caller
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(
+        target=target, name=f"history-refresh-{scheduler_key}", daemon=True
+    ).start()
+    if not done.wait(timeout):
+        raise TimeoutError(f"timed out after {timeout:g} s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]  # type: ignore[no-any-return]
 
 
 def _mark_unknown(row: dict[str, Any], source: StateSource) -> None:
