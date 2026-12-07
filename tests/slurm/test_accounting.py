@@ -49,6 +49,8 @@ class TestQueryJobStates:
         assert len(calls) == 1
         argv = calls[0]
         assert argv[4:6] == ["env", "SLURM_TIME_FORMAT=%s"]
+        # Array task expressions are otherwise cut at 64 bytes.
+        assert "SLURM_BITSTR_LEN=0" in argv
         assert "sacct" in argv
         assert "--allocations" in argv
         assert argv[argv.index("--jobs") + 1] == "10,11"
@@ -108,6 +110,29 @@ class TestQueryJobStates:
 
         run, _ = self._runner("123_[4-9]|PENDING|Unknown|Unknown|00:00:00\n")
         assert query_job_states(run, ["123_4"]) == {}
+
+    def test_cut_off_range_row_makes_the_parent_unknown(self) -> None:
+        """A row the parser cannot read must not be ignored (fail closed)."""
+        from srunx.slurm.accounting import query_job_states
+
+        # sacct cut the pending range at 64 bytes: not a valid job id.
+        cut = "123_[5-9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
+        run, _ = self._runner(
+            "123_1|COMPLETED|1765000000|1765000010|00:00:10\n"
+            f"{cut}|PENDING|Unknown|Unknown|00:00:00\n"
+        )
+        assert query_job_states(run, ["123"])["123"].status == "UNKNOWN"
+
+    def test_unparsable_row_of_another_job_does_not_taint(self) -> None:
+        from srunx.slurm.accounting import query_job_states
+
+        run, _ = self._runner(
+            "10|COMPLETED|1765000000|1765000010|00:00:10\n"
+            "123_[5-9,11,13,1|PENDING|Unknown|Unknown|00:00:00\n"
+        )
+        result = query_job_states(run, ["10", "123"])
+        assert result["10"].status == "COMPLETED"
+        assert result["123"].status == "UNKNOWN"
 
     def test_command_is_bounded_by_timeout_when_available(self) -> None:
         from srunx.slurm.accounting import STATE_QUERY_TIMEOUT, query_job_states
