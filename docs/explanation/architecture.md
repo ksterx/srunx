@@ -198,15 +198,23 @@ factory; Web UI sweeps, and MCP sweeps on an SSH cluster, pass an
 
 ### SSH pool and mount-aware rendering
 
-`SlurmSSHExecutorPool` is a bounded pool of pre-built SSH executors,
-sized at `max(1, min(max_parallel, 8))`. The floor at 1 guards against
-a zero-sized pool when `max_parallel=0` would otherwise be pathological;
-the ceiling at 8 avoids drowning the remote SSH server in long-lived
-control sessions even when the sweep's nominal parallelism is higher.
+`SlurmSSHExecutorPool` is a bounded pool of SSH clients, sized by
+`executor_pool_size`: one session per job the running cells execute at
+once (`max_parallel` × `min(8, jobs per workflow)`), at least 1 and at
+most 32, so a wide sweep does not drown the remote SSH server in
+sessions. Sessions open on demand, so the size is a ceiling. A job
+checks a session out only for each remote operation (`sbatch`, one
+status poll, `scancel`, a log read) and returns it before sleeping until
+the next poll, so a sweep with more running jobs than sessions only
+waits briefly for one, and monitoring jobs no longer hold the sessions a
+cancel needs (#269). A cancel still waits for a free session like any
+other operation and fails after the pool's 30 s lease timeout. A status
+poll that finds no free session within that timeout is skipped rather
+than failing the still-running job.
 The pool's lifecycle is strictly **per sweep**: the Web UI's
 `_run_sweep_background` closes it in a `finally` block, and the MCP
-`run_workflow` tool closes it in its own `finally` -- there is no
-process-wide pool.
+`run_workflow` tool closes it when the background run ends, together
+with the run's other resources -- there is no process-wide pool.
 
 `SubmissionRenderContext` is the responsibility boundary for
 path translation. Where the local `Slurm` client can use absolute local

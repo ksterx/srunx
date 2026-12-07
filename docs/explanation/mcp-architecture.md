@@ -165,7 +165,7 @@ flowchart LR
     Expand["expand_matrix\n(load-time)"]
     Orchestrator["SweepOrchestrator\nanyio.Semaphore"]
     Factory["executor_factory\n= pool.lease"]
-    Pool["SlurmSSHExecutorPool\nsize=min(max_parallel, 8)"]
+    Pool["SlurmSSHExecutorPool\nsize=executor_pool_size (max 32)"]
     Expand --> Orchestrator
     Orchestrator --> Factory --> Pool
   end

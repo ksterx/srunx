@@ -258,6 +258,87 @@ remote_dir = "/home/x/proj"
         assert mount.remote.startswith("/home/u/.local/share/srunx/workspaces/proj-")
 
 
+class TestGitignoreSetting:
+    """``gitignore`` resolution (#266): mount, then project cluster, then [sync]."""
+
+    PROJECT = """
+name = "proj"
+
+[clusters.gpu]
+remote_dir = "/shared/proj"
+
+[[clusters.gpu.mounts]]
+name = "data"
+local = "../data"
+remote = "/data"
+"""
+
+    def test_default_is_on(self, tmp_path):
+        write_user(USER)
+        assert SrunxConfig().sync.gitignore is True
+        root = make_project(tmp_path / "proj", self.PROJECT)
+        assert [m.gitignore for m in Settings(root).mounts("gpu")] == [True, True]
+
+    def test_sync_section_turns_it_off(self, tmp_path):
+        write_user(USER + "\n[sync]\ngitignore = false\n")
+        root = make_project(tmp_path / "proj", self.PROJECT)
+        settings = Settings(root)
+        assert settings.effective("gpu").sync.gitignore is False
+        assert [m.gitignore for m in settings.mounts("gpu")] == [False, False]
+
+    def test_project_cluster_value_applies_to_the_root_mount_only(self, tmp_path):
+        write_user(USER)
+        root = make_project(
+            tmp_path / "proj",
+            self.PROJECT.replace(
+                'remote_dir = "/shared/proj"',
+                'remote_dir = "/shared/proj"\ngitignore = false',
+            ),
+        )
+        root_mount, data = Settings(root).mounts("gpu")
+        assert root_mount.gitignore is False
+        assert data.gitignore is True
+
+    def test_mount_value_wins(self, tmp_path):
+        write_user(USER + "\n[sync]\ngitignore = false\n")
+        root = make_project(tmp_path / "proj", self.PROJECT + "gitignore = true\n")
+        root_mount, data = Settings(root).mounts("gpu")
+        assert root_mount.gitignore is False
+        assert data.gitignore is True
+
+    def test_user_project_override(self, tmp_path):
+        write_user(USER + "\n[projects.proj.clusters.gpu]\ngitignore = false\n")
+        root = make_project(tmp_path / "proj", self.PROJECT)
+        root_mount, data = Settings(root).mounts("gpu")
+        assert root_mount.gitignore is False
+        assert data.gitignore is True
+
+    def test_mount_config_carries_the_resolved_value(self, tmp_path):
+        from srunx.ssh.core.config import ConfigManager
+
+        write_user(USER + "\n[projects.proj.clusters.gpu]\ngitignore = false\n")
+        root = make_project(tmp_path / "proj", self.PROJECT)
+        with use_project(root):
+            profile = ConfigManager().get_profile("gpu")
+        assert profile is not None
+        assert [(m.name, m.gitignore) for m in profile.mounts] == [
+            ("proj", False),
+            ("data", True),
+        ]
+
+    def test_rejects_a_non_boolean(self, tmp_path):
+        write_user(USER)
+        root = make_project(
+            tmp_path / "proj",
+            self.PROJECT.replace(
+                'remote_dir = "/shared/proj"',
+                'remote_dir = "/shared/proj"\ngitignore = "maybe"',
+            ),
+        )
+        with pytest.raises(ConfigError):
+            Settings(root).mounts("gpu")
+
+
 class TestProjectDiscovery:
     def test_walks_up_to_git_root(self, tmp_path, monkeypatch):
         root = make_project(tmp_path / "repo", 'name = "repo"\n')

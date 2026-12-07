@@ -2,8 +2,9 @@
 
 Step 4 of the Phase 2 SSH sweep integration. Provides:
 
-* :class:`SSHWorkflowJobExecutor` — a protocol-conforming wrapper around
-  a single :class:`~srunx.slurm.clients.ssh.SlurmSSHClient` lease.
+* :class:`SSHWorkflowJobExecutor` — a protocol-conforming executor that
+  checks a pooled :class:`~srunx.slurm.clients.ssh.SlurmSSHClient` out
+  for each remote operation.
 * :class:`SlurmSSHExecutorPool` — a thread-safe bounded pool of pre-built
   clients for concurrent sweep cells, exposing a context-manager factory
   that satisfies :data:`~srunx.slurm.protocols.WorkflowJobExecutorFactory`.
@@ -22,7 +23,11 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from srunx.common.logging import get_logger
-from srunx.slurm.clients.ssh import SlurmSSHClient, SlurmSSHClientSpec
+from srunx.slurm.clients.ssh import (
+    SlurmSSHClient,
+    SlurmSSHClientSpec,
+    poll_until_terminal,
+)
 from srunx.slurm.protocols import WorkflowJobExecutor
 
 if TYPE_CHECKING:
@@ -34,17 +39,29 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-class SSHWorkflowJobExecutor:
-    """Thin :class:`WorkflowJobExecutor` wrapper over a single client.
+class PoolLeaseTimeoutError(TimeoutError):
+    """No pooled client became free within the pool's ``lease_timeout``.
 
-    Yielded by :meth:`SlurmSSHExecutorPool.lease` for the lifetime of a
-    single sweep cell's ``run`` + optional log retrieval. The underlying
-    :class:`SlurmSSHClient` is owned by the pool; this wrapper forbids
-    closing it.
+    Distinct from a ``TimeoutError`` raised by the SSH operation itself,
+    so a status poll can tell "every client is busy" (try again at the
+    next poll) from "the cluster did not answer".
     """
 
-    def __init__(self, client: SlurmSSHClient) -> None:
-        self._client = client
+
+class SSHWorkflowJobExecutor:
+    """:class:`WorkflowJobExecutor` that checks a client out per operation.
+
+    Yielded by :meth:`SlurmSSHExecutorPool.lease`. Each remote operation
+    (``sbatch``, every status poll, ``scancel``, a log read) checks a
+    client out of the pool and returns it as soon as the operation ends,
+    so a job does not hold an SSH session across the sleeps of its
+    monitor loop. The pool's size then bounds the operations in flight,
+    not the jobs being monitored, and a ``scancel`` gets a client while
+    every job of a wide sweep is still running (#269).
+    """
+
+    def __init__(self, pool: SlurmSSHExecutorPool) -> None:
+        self._pool = pool
 
     def run(
         self,
@@ -55,30 +72,46 @@ class SSHWorkflowJobExecutor:
         submission_context: SubmissionRenderContext | None = None,
         control: RunControl | None = None,
     ) -> RunnableJobType:
-        """Delegate to :meth:`SlurmSSHClient.run`.
+        """Submit *job* and poll it to a terminal status.
 
-        ``submission_context`` is forwarded so mount-aware path
-        translation happens inside the client just before render (see
-        :meth:`SlurmSSHClient.run`); so is ``control`` (cooperative cancel).
+        Same phases and results as :meth:`SlurmSSHClient.run` (including
+        ``submission_context`` path translation and ``control``
+        cancellation); only the client checkout is per operation.
         """
-        if control is None:
-            return self._client.run(
+        with self._pool._checkout() as client:
+            submitted = client._submit_for_run(
                 job,
                 workflow_name=workflow_name,
                 workflow_run_id=workflow_run_id,
                 submission_context=submission_context,
+                control=control,
             )
-        return self._client.run(
-            job,
-            workflow_name=workflow_name,
-            workflow_run_id=workflow_run_id,
-            submission_context=submission_context,
-            control=control,
+        # The callbacks and the terminal bookkeeping below do no SSH I/O,
+        # so they may use ``client`` after it went back to the pool.
+        client._announce_submitted(submitted.job)
+        terminal_status = poll_until_terminal(
+            submitted.job_id, self._poll_status, control=control
         )
+        return client._finish_run(submitted, terminal_status)
+
+    def _poll_status(self, job_id: str) -> str | None:
+        """One status poll; ``None`` when no client became free in time.
+
+        The job is already on the cluster, so failing it because the pool
+        was busy would let the runner retry (resubmit) a running job. A
+        closed pool or an SSH error still raises.
+        """
+        try:
+            with self._pool._checkout() as client:
+                return client.get_job_status(job_id)
+        except PoolLeaseTimeoutError as exc:
+            logger.warning("Skipped a status poll of job {}: {}", job_id, exc)
+            return None
 
     def cancel(self, job_id: str) -> None:
-        """Delegate to :meth:`SlurmSSHClient.cancel` (``scancel``)."""
-        self._client.cancel(job_id)
+        """``scancel`` *job_id* through a pooled client."""
+        with self._pool._checkout() as client:
+            client.cancel(job_id)
 
     def get_job_output_detailed(
         self,
@@ -87,22 +120,25 @@ class SSHWorkflowJobExecutor:
         skip_content: bool = False,
     ) -> dict[str, str | list[str] | None]:
         """Delegate to :meth:`SlurmSSHClient.get_job_output_detailed`."""
-        return self._client.get_job_output_detailed(
-            job_id, job_name=job_name, skip_content=skip_content
-        )
+        with self._pool._checkout() as client:
+            return client.get_job_output_detailed(
+                job_id, job_name=job_name, skip_content=skip_content
+            )
 
 
 class SlurmSSHExecutorPool:
     """Bounded pool of :class:`SlurmSSHClient` clones for concurrent leases.
 
-    Each lease checked out via :meth:`lease` yields a protocol-conforming
-    executor. On release the underlying client is either returned to the
-    free queue (if healthy) or discarded (if the transport dropped), so a
-    broken connection never poisons subsequent sweep cells.
+    :meth:`lease` yields a protocol-conforming executor whose remote
+    operations each check a client out (:meth:`_checkout`). On release the
+    client is either returned to the free queue (if healthy) or discarded
+    (if the transport dropped), so a broken connection never poisons
+    subsequent sweep cells.
 
     Construction is cheap (no SSH I/O); clients are built lazily on first
-    :meth:`lease`. The pool is thread-safe: concurrent leases beyond
-    ``size`` block on the free queue rather than minting extra sessions.
+    checkout. The pool is thread-safe: checkouts beyond ``size`` wait on
+    the free queue (up to ``lease_timeout`` seconds) rather than minting
+    extra sessions.
 
     Example::
 
@@ -121,10 +157,12 @@ class SlurmSSHExecutorPool:
         callbacks: Sequence[Callback] | None = None,
         size: int = 8,
         submission_source: str = "web",
+        lease_timeout: float = 30.0,
     ) -> None:
         if size <= 0:
             raise ValueError(f"Pool size must be positive, got {size}")
         self._spec = spec
+        self._lease_timeout = lease_timeout
         self._callbacks: list[Callback] = list(callbacks) if callbacks else []
         self._size = size
         # Propagated into each cloned client's ``submission_source`` so
@@ -156,8 +194,11 @@ class SlurmSSHExecutorPool:
             submission_source=self._submission_source,
         )
 
-    def _acquire(self, timeout: float | None = 30.0) -> SlurmSSHClient:
-        """Pop a free client, build a new one, or block up to ``timeout``."""
+    def _acquire(self, timeout: float | None = None) -> SlurmSSHClient:
+        """Pop a free client, build a new one, or block up to ``timeout``
+        (default: the pool's ``lease_timeout``)."""
+        if timeout is None:
+            timeout = self._lease_timeout
         if self._closed:
             raise RuntimeError("SlurmSSHExecutorPool is closed")
 
@@ -180,7 +221,7 @@ class SlurmSSHExecutorPool:
         try:
             return self._free.get(timeout=timeout)
         except queue.Empty as exc:
-            raise TimeoutError(
+            raise PoolLeaseTimeoutError(
                 f"Timed out after {timeout}s waiting for a pooled SSH client"
             ) from exc
 
@@ -218,16 +259,30 @@ class SlurmSSHExecutorPool:
 
     @contextmanager
     def lease(self) -> Iterator[WorkflowJobExecutor]:
-        """Context manager yielding a pooled executor.
+        """Context manager yielding an executor backed by this pool.
 
         Signature matches :data:`WorkflowJobExecutorFactory`, so this
         method can be passed directly as the runner's factory kwarg::
 
             runner = WorkflowRunner(workflow, executor_factory=pool.lease)
+
+        Holds no client itself: the executor checks one out per remote
+        operation (see :class:`SSHWorkflowJobExecutor`).
+        """
+        if self._closed:
+            raise RuntimeError("SlurmSSHExecutorPool is closed")
+        yield SSHWorkflowJobExecutor(self)
+
+    @contextmanager
+    def _checkout(self) -> Iterator[SlurmSSHClient]:
+        """Hold one pooled client for a single remote operation.
+
+        Waits up to ``lease_timeout`` for a free client, then raises
+        :class:`PoolLeaseTimeoutError`.
         """
         client = self._acquire()
         try:
-            yield SSHWorkflowJobExecutor(client)
+            yield client
         finally:
             self._release(client)
 

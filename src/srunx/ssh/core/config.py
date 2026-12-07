@@ -58,6 +58,13 @@ class MountConfig(BaseModel):
         default=True,
         description="Rsync this mount before submission (false on shared storage)",
     )
+    gitignore: bool = Field(
+        default=True,
+        description=(
+            "Skip the untracked files git ignores when pushing this mount "
+            "(resolved from the mount, project cluster and [sync] settings)"
+        ),
+    )
 
     @field_validator("local", mode="before")
     @classmethod
@@ -297,6 +304,7 @@ class ConfigManager:
                 remote=m.remote,
                 exclude_patterns=m.exclude,
                 sync=m.sync,
+                gitignore=m.gitignore,
             )
             for m in settings.mounts(name)
         ]

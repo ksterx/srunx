@@ -1120,6 +1120,20 @@ class TestRunWorkflowParity:
         assert len(ssh.sessions) == 1
         assert ssh.sessions[0]["sync_required"] is False
 
+    def test_gitignored_script_is_refused_only_when_syncing(self, ssh, monkeypatch):
+        """#266: a synced run would never upload the script; ``sync=False``
+        uses the remote copy as is."""
+        monkeypatch.setattr("srunx.sync.gitignore.push_skips", lambda *a: True)
+        refused = self._call(ssh, approve_new_target=True)
+        assert refused["success"] is False
+        assert refused["error_code"] == "usage_error"
+        assert "git-ignored" in refused["error"]
+        assert ssh.sessions == []
+
+        result = self._call(ssh, sync=False)
+        assert result["success"] is True, result
+        assert ssh.sessions[0]["sync_required"] is False
+
     def test_jobs_run_in_place_under_the_locks(self, ssh):
         result = self._call(ssh, sync=False)
         assert result["success"] is True, result

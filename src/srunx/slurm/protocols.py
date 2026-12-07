@@ -328,7 +328,8 @@ Intended usage::
 Implementations:
 
 - Local: returns ``nullcontext(LocalClient())`` — singleton reuse, no teardown.
-- SSH pool: returns a lease from a bounded pool of ``SlurmSSHClient``
-  clones so concurrent sweep cells don't serialize through one SSH
-  connection.
+- SSH pool: returns an executor backed by a bounded pool of
+  ``SlurmSSHClient`` clones; it checks a client out per remote operation,
+  so concurrent sweep cells neither serialize through one SSH connection
+  nor hold one while a job is monitored.
 """

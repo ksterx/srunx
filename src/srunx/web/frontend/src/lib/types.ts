@@ -287,6 +287,7 @@ export type SyncDefaultsConfig = {
   require_clean: boolean;
   owner_check: boolean;
   verify_remote_hash: boolean;
+  gitignore: boolean;
 };
 
 export type SrunxConfig = {

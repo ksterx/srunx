@@ -23,6 +23,7 @@ from srunx.runtime.workflow.cancel import (
 )
 from srunx.slurm.clients.ssh import SlurmSSHClient
 
+from ..deps import job_canceller
 from .workflow_run_query import parse_run_id
 
 
@@ -50,9 +51,9 @@ class WorkflowRunCancellationService:
                     cancel_job=adapter.cancel_job,
                     conn=conn,
                     terminal_statuses=self._terminal,
-                    # The adapter is the UI's selected cluster; a job of the
-                    # run recorded elsewhere must not be scancelled there.
-                    scheduler_key=adapter.scheduler_key,
+                    # Each job is cancelled on the cluster it was recorded on,
+                    # not necessarily the UI's selected one.
+                    cancel_for=job_canceller(adapter),
                 )
             )
         except RunNotFoundError as exc:

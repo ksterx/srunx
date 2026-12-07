@@ -721,7 +721,7 @@ class TestReconcilerRunLock:
         monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
         _run_scan(mode)
         assert during == [True]
-        # A CLI sweep never had a lock: the one held for the resume is gone.
+        # The seeded sweep predates run locks: the claim's file is gone.
         assert is_run_lock_held("sweep", sweep_id) is None
 
     def test_resumed_orphan_keeps_its_lock_file(
@@ -734,7 +734,7 @@ class TestReconcilerRunLock:
         from srunx.runtime.workflow.run_lock import acquire_run_lock, is_run_lock_held
 
         sweep_id = _resumable_sweep(tmp_path)
-        acquire_run_lock("sweep", sweep_id).release()  # its MCP owner died
+        acquire_run_lock("sweep", sweep_id).release()  # its owner died
         resumed: list[int] = []
 
         async def fake_resume(
@@ -747,14 +747,16 @@ class TestReconcilerRunLock:
         assert resumed == [sweep_id]
         assert is_run_lock_held("sweep", sweep_id) is False
 
-    def test_live_cli_sweep_is_not_made_orphaned(
+    def test_live_lockless_sweep_is_not_made_orphaned(
         self,
         isolated_db: Path,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         mode: str,
     ) -> None:
-        """A CLI sweep running elsewhere, not resumed (no headroom).
+        """A lockless sweep (created before run locks) running elsewhere.
+
+        Not resumed (no headroom).
 
         Afterwards it must still look lockless: a free lock file would make
         status report it orphaned and a cancel treat it as ownerless.
@@ -869,3 +871,59 @@ class TestReconcilerRunLock:
         _run_scan(mode)
         assert resumed == []
         assert is_run_lock_held("sweep", sweep_id) is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+class TestReconcilerOwnedSweeps:
+    """Sweeps owned from creation (CLI / Web / MCP alike, issue #271)."""
+
+    @staticmethod
+    def _owned_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+        from srunx.runtime.sweep import SweepSpec
+
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        orch = SweepOrchestrator(
+            workflow_yaml_path=_write_yaml(tmp_path),
+            workflow_data={"name": "resume_test", "args": {"lr": 0.1}},
+            args_override=None,
+            sweep_spec=SweepSpec(matrix={"lr": [0.1, 0.01]}, max_parallel=2),
+            submission_source="web",
+        )
+        sweep_id, lock = orch.materialize_owned()
+        return sweep_id, lock, resumed
+
+    def test_live_owned_sweep_is_not_resumed(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        sweep_id, lock, resumed = self._owned_sweep(tmp_path, monkeypatch)
+        try:
+            _run_scan(mode)
+        finally:
+            lock.release()
+        assert resumed == []
+
+    def test_dead_owned_sweep_is_resumed(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        sweep_id, lock, resumed = self._owned_sweep(tmp_path, monkeypatch)
+        lock.release()  # its process died
+        _run_scan(mode)
+        assert resumed == [sweep_id]
+        assert is_run_lock_held("sweep", sweep_id) is False  # file kept

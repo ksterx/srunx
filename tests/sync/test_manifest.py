@@ -30,6 +30,7 @@ def _mount(local="/local/proj", remote="/remote/proj", excludes=None):
         local=local,
         remote=remote,
         exclude_patterns=excludes if excludes is not None else [],
+        gitignore=False,
     )
 
 
@@ -39,7 +40,10 @@ def _client_with_remote(files: dict[str, str] | None = None) -> MagicMock:
     client = MagicMock()
     client.read_remote_file.side_effect = lambda p, **kw: store.get(p)
     client.write_remote_file.side_effect = lambda p, c, **kw: store.__setitem__(p, c)
-    client.effective_excludes.side_effect = lambda extra=None: [".git/", *(extra or [])]
+    client.effective_excludes.side_effect = lambda extra=None, gitignore=False: [
+        ".git/",
+        *(extra or []),
+    ]
     client._store = store
     return client
 

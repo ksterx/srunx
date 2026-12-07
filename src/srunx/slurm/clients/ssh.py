@@ -29,12 +29,17 @@ from __future__ import annotations
 import contextlib
 import shlex
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from srunx.callbacks import Callback
-from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
+from srunx.common.exceptions import (
+    SbatchIndeterminateError,
+    SbatchRejectedError,
+    SSHConnectError,
+)
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import normalize_job_id
 
@@ -92,6 +97,23 @@ if TYPE_CHECKING:
 __all__ = ["SlurmSSHClient", "SlurmSSHClientSpec", "SSHMonitorTimeoutError"]
 
 logger = get_logger(__name__)
+
+#: Seconds between two status polls of a job being monitored to completion.
+MONITOR_POLL_INTERVAL: float = 10
+
+
+@dataclass(frozen=True)
+class _SubmittedRun:
+    """A job :meth:`SlurmSSHClient._submit_for_run` submitted.
+
+    ``job`` is the (possibly mount-normalized) copy that was rendered;
+    ``original_job`` is the caller's instance that receives the terminal
+    status in :meth:`SlurmSSHClient._finish_run`.
+    """
+
+    original_job: RunnableJobType
+    job: RunnableJobType
+    job_id: str
 
 
 class SlurmSSHClient:
@@ -364,7 +386,7 @@ class SlurmSSHClient:
             if ssh is None:
                 logger.debug("SSH client connecting for the first time")
                 if not self._client.connect():
-                    raise RuntimeError(
+                    raise SSHConnectError(
                         f"SSH connection failed: {self._connect_error()}"
                     )
                 self._set_keepalive()
@@ -377,7 +399,9 @@ class SlurmSSHClient:
             logger.warning("SSH connection lost, reconnecting...")
             self._client.disconnect()
             if not self._client.connect():
-                raise RuntimeError(f"SSH reconnection failed: {self._connect_error()}")
+                raise SSHConnectError(
+                    f"SSH reconnection failed: {self._connect_error()}"
+                )
             self._set_keepalive()
             logger.info("SSH reconnection successful")
 
@@ -841,6 +865,8 @@ class SlurmSSHClient:
             raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
         except paramiko.SSHException as exc:
             raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
+        except TransportConnectionError:
+            raise  # the session could not be opened: not a scancel answer
         except RuntimeError as exc:
             # ``_run_slurm_cmd`` wraps non-zero-exit stderr into RuntimeError.
             # SLURM's scancel emits "Invalid job id specified" for unknown
@@ -1046,6 +1072,41 @@ class SlurmSSHClient:
         loop raises :class:`~srunx.runtime.workflow.control.WorkflowCancelled`
         within one poll interval of a cancel. ``None`` keeps the behaviour
         above unchanged.
+
+        :class:`~srunx.slurm.ssh_executor.SSHWorkflowJobExecutor` runs the
+        same three phases (:meth:`_submit_for_run`, the status polls,
+        :meth:`_finish_run`) but checks a pooled client out per remote
+        operation instead of calling this method.
+        """
+        submitted = self._submit_for_run(
+            job,
+            workflow_name=workflow_name,
+            workflow_run_id=workflow_run_id,
+            submission_context=submission_context,
+            control=control,
+        )
+        self._announce_submitted(submitted.job)
+        terminal_status = (
+            self._monitor_until_terminal(submitted.job_id)
+            if control is None
+            else self._monitor_until_terminal(submitted.job_id, control=control)
+        )
+        return self._finish_run(submitted, terminal_status)
+
+    def _submit_for_run(
+        self,
+        job: RunnableJobType,
+        *,
+        workflow_name: str | None = None,
+        workflow_run_id: int | None = None,
+        submission_context: SubmissionRenderContext | None = None,
+        control: RunControl | None = None,
+    ) -> _SubmittedRun:
+        """Steps 0-3 of :meth:`run`: render, ``sbatch``, DB record.
+
+        The ``on_job_submitted`` callbacks are left to
+        :meth:`_announce_submitted` so a caller can return the client to
+        its pool first (a Slack callback may block on HTTP).
         """
         allow_in_place = (
             submission_context.allow_in_place
@@ -1246,7 +1307,10 @@ class SlurmSSHClient:
                     workflow_run_id=workflow_run_id,
                 )
 
-        # --- 4. Fire on_job_submitted callbacks ---
+        return _SubmittedRun(original_job=original_job, job=job, job_id=job_id)
+
+    def _announce_submitted(self, job: RunnableJobType) -> None:
+        """Step 4 of :meth:`run`: fire ``on_job_submitted`` (no SSH I/O)."""
         for callback in self.callbacks:
             try:
                 callback.on_job_submitted(job)
@@ -1257,11 +1321,21 @@ class SlurmSSHClient:
                     f"on_job_submitted callback failed for job {job.name}: {exc}"
                 )
 
-        # --- 5. Monitor to terminal ---
-        terminal_status = (
-            self._monitor_until_terminal(job_id)
-            if control is None
-            else self._monitor_until_terminal(job_id, control=control)
+    def _finish_run(
+        self, submitted: _SubmittedRun, terminal_status: str
+    ) -> RunnableJobType:
+        """Steps 5-6 of :meth:`run`: map *terminal_status*, record it, fire
+        the terminal callback, raise on a failed job.
+
+        Does no SSH I/O, so it is safe on a client already returned to its
+        pool (it reads only the callbacks and scheduler key).
+        """
+        from srunx.domain import JobStatus
+
+        original_job, job, job_id = (
+            submitted.original_job,
+            submitted.job,
+            submitted.job_id,
         )
         # NOT_FOUND means all three of sacct/squeue/scontrol lost track of
         # the job (typically because MinJobAge expired before we polled on
@@ -1315,64 +1389,24 @@ class SlurmSSHClient:
     def _monitor_until_terminal(
         self,
         job_id: str,
-        poll_interval: int = 10,
+        poll_interval: float | None = None,
         *,
         timeout: float | None = -1.0,
         control: RunControl | None = None,
     ) -> str:
         """Poll remote job status until it reaches a terminal SLURM state.
 
-        Returns the raw SLURM state string (e.g. ``"COMPLETED"``). Uses
-        :meth:`get_job_status` so the lock + reconnection discipline is
-        uniform with the rest of the client.
-
-        ``timeout`` caps the total wait (wall-clock seconds); on expiry
-        raises :class:`SSHMonitorTimeoutError` so the sweep orchestrator's
-        cell-failure path records the cell as failed without tearing down
-        the pooled client's SSH session. ``None`` waits indefinitely.
-        The ``-1.0`` default is a sentinel meaning "unspecified" — in that
-        case we fall back to ``SRUNX_SSH_MONITOR_TIMEOUT`` (seconds,
-        ``""`` or unset means no timeout) so ops can bound hung jobs
-        cluster-wide without a code change.
-
-        With a ``control``, a cancel wakes the poll sleep at once and raises
-        :class:`~srunx.runtime.workflow.control.WorkflowCancelled`, so the
-        run releases its locks instead of waiting for the job.
+        :func:`poll_until_terminal` over :meth:`get_job_status`, so the
+        lock + reconnection discipline is uniform with the rest of the
+        client. See :func:`poll_until_terminal` for the arguments.
         """
-        import time as _time
-
-        effective_timeout: float | None
-        if timeout is not None and timeout < 0:
-            # Sentinel — caller did not specify a timeout. Pick up the env
-            # var default (which may itself be None to preserve the
-            # pre-Phase-3 "wait forever" semantics).
-            effective_timeout = _resolve_monitor_timeout_default()
-        else:
-            effective_timeout = timeout
-
-        terminal = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NOT_FOUND"}
-        start = _time.monotonic()
-        while True:
-            status = self.get_job_status(job_id)
-            if status in terminal:
-                return status
-            if (
-                effective_timeout is not None
-                and (_time.monotonic() - start) >= effective_timeout
-            ):
-                raise SSHMonitorTimeoutError(
-                    f"Timed out after {effective_timeout:.1f}s waiting for "
-                    f"job {job_id} to reach a terminal state (last status: "
-                    f"{status!r})"
-                )
-            if control is None:
-                _time.sleep(poll_interval)
-            elif control.wait(poll_interval):
-                from srunx.runtime.workflow.control import WorkflowCancelled
-
-                raise WorkflowCancelled(
-                    f"stopped monitoring job {job_id}: the run was cancelled"
-                )
+        return poll_until_terminal(
+            job_id,
+            self.get_job_status,
+            poll_interval=poll_interval,
+            timeout=timeout,
+            control=control,
+        )
 
     # ── DB recording helpers (delegated to _ssh_recording) ──
 
@@ -1421,3 +1455,74 @@ class SlurmSSHClient:
         from srunx.slurm.clients._ssh_resources import partition_resources
 
         return partition_resources(self, partition)
+
+
+_TERMINAL_STATES = frozenset(
+    {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NOT_FOUND"}
+)
+
+
+def poll_until_terminal(
+    job_id: str,
+    get_status: Callable[[str], str | None],
+    *,
+    poll_interval: float | None = None,
+    timeout: float | None = -1.0,
+    control: RunControl | None = None,
+) -> str:
+    """Poll *get_status* until *job_id* reaches a terminal SLURM state.
+
+    Returns the raw SLURM state string (e.g. ``"COMPLETED"``).
+    *get_status* returning ``None`` means "no answer this round" (the
+    pooled executor could not get a client in time); the loop then waits
+    for the next poll instead of failing the still-running job.
+
+    ``poll_interval`` defaults to :data:`MONITOR_POLL_INTERVAL`.
+    ``timeout`` caps the total wait (wall-clock seconds); on expiry
+    raises :class:`SSHMonitorTimeoutError` so the sweep orchestrator's
+    cell-failure path records the cell as failed without tearing down
+    the pooled client's SSH session. ``None`` waits indefinitely.
+    The ``-1.0`` default is a sentinel meaning "unspecified" — in that
+    case we fall back to ``SRUNX_SSH_MONITOR_TIMEOUT`` (seconds,
+    ``""`` or unset means no timeout) so ops can bound hung jobs
+    cluster-wide without a code change.
+
+    With a ``control``, a cancel wakes the poll sleep at once and raises
+    :class:`~srunx.runtime.workflow.control.WorkflowCancelled`, so the
+    run releases its locks instead of waiting for the job.
+    """
+    import time as _time
+
+    if poll_interval is None:
+        poll_interval = MONITOR_POLL_INTERVAL
+    effective_timeout: float | None
+    if timeout is not None and timeout < 0:
+        # Sentinel — caller did not specify a timeout. Pick up the env
+        # var default (which may itself be None to preserve the
+        # pre-Phase-3 "wait forever" semantics).
+        effective_timeout = _resolve_monitor_timeout_default()
+    else:
+        effective_timeout = timeout
+
+    start = _time.monotonic()
+    while True:
+        status = get_status(job_id)
+        if status is not None and status in _TERMINAL_STATES:
+            return status
+        if (
+            effective_timeout is not None
+            and (_time.monotonic() - start) >= effective_timeout
+        ):
+            raise SSHMonitorTimeoutError(
+                f"Timed out after {effective_timeout:.1f}s waiting for "
+                f"job {job_id} to reach a terminal state (last status: "
+                f"{status!r})"
+            )
+        if control is None:
+            _time.sleep(poll_interval)
+        elif control.wait(poll_interval):
+            from srunx.runtime.workflow.control import WorkflowCancelled
+
+            raise WorkflowCancelled(
+                f"stopped monitoring job {job_id}: the run was cancelled"
+            )

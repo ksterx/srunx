@@ -2185,3 +2185,229 @@ def test_job_thread_sees_active_config(
         runner.run()
 
     assert seen == [config]
+
+
+class TestRunnerOwnsTheRowItCreates:
+    """A run whose row the runner creates (``srunx flow run``) is lock-owned."""
+
+    @pytest.fixture(autouse=True)
+    def _db(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        from srunx.observability.storage.connection import init_db
+
+        init_db()
+
+    @staticmethod
+    def _runner(behaviour: Any) -> WorkflowRunner:
+        from contextlib import contextmanager
+
+        class _Executor:
+            def run(self, job: Any, **_kw: Any) -> Any:
+                return behaviour(job)
+
+            def get_job_output_detailed(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                return {"found_files": [], "output": "", "error": ""}
+
+        @contextmanager
+        def factory() -> Any:
+            yield _Executor()
+
+        job = Job(name="a", command=["echo"], environment=JobEnvironment(conda="env"))
+        return WorkflowRunner(
+            Workflow(name="owned", jobs=[job]), executor_factory=factory
+        )
+
+    @staticmethod
+    def _row() -> tuple[int, str]:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            row = conn.execute(
+                "SELECT id, status FROM workflow_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        return int(row[0]), str(row[1])
+
+    @staticmethod
+    def _orphaned(run_id: int) -> bool | None:
+        from srunx.mcp.tools.workflow_runs import _orphaned
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            return _orphaned(conn, "workflow", run_id)
+        finally:
+            conn.close()
+
+    def test_lock_is_held_while_running_and_freed_after_success(self) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        during: list[bool | None] = []
+
+        def complete(job: Any) -> Any:
+            run_id, _ = self._row()
+            during.append(is_run_lock_held("workflow", run_id))
+            during.append(self._orphaned(run_id))
+            job.status = JobStatus.COMPLETED
+            return job
+
+        self._runner(complete).run()
+
+        run_id, status = self._row()
+        assert during == [True, False]
+        assert status == "completed"
+        assert is_run_lock_held("workflow", run_id) is False
+        assert self._orphaned(run_id) is False
+
+    def test_exception_finalizes_failed_then_frees_the_lock(self) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        def explode(job: Any) -> Any:
+            raise RuntimeError("sbatch down")
+
+        with pytest.raises(RuntimeError, match="sbatch down"):
+            self._runner(explode).run()
+
+        run_id, status = self._row()
+        assert status == "failed"
+        assert is_run_lock_held("workflow", run_id) is False
+        assert self._orphaned(run_id) is False
+
+    def test_failed_job_ends_failed_with_the_lock_free(self) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        def fail(job: Any) -> Any:
+            job.status = JobStatus.FAILED
+            return job
+
+        with pytest.raises(RuntimeError):
+            self._runner(fail).run()
+
+        run_id, status = self._row()
+        assert status == "failed"
+        assert is_run_lock_held("workflow", run_id) is False
+
+    def test_cancel_finalizes_cancelled_then_frees_the_lock(self) -> None:
+        from srunx.runtime.workflow.control import WorkflowCancelled
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        def cancelled(job: Any) -> Any:
+            raise WorkflowCancelled("cancelled elsewhere")
+
+        with pytest.raises(WorkflowCancelled):
+            self._runner(cancelled).run()
+
+        run_id, status = self._row()
+        assert status == "cancelled"
+        assert is_run_lock_held("workflow", run_id) is False
+        assert self._orphaned(run_id) is False
+
+    def test_dead_owner_reads_as_orphaned(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The lock dropped while the run is still ``running`` = orphan."""
+        from srunx.runtime.workflow import ownership as runner_mod
+
+        taken: list[Any] = []
+        real_acquire = runner_mod.acquire_run_lock
+
+        def spy_acquire(*a: Any, **kw: Any) -> Any:
+            lock = real_acquire(*a, **kw)
+            taken.append(lock)
+            return lock
+
+        monkeypatch.setattr(runner_mod, "acquire_run_lock", spy_acquire)
+        seen: list[bool | None] = []
+
+        def die_midway(job: Any) -> Any:
+            run_id, _ = self._row()
+            taken[0].release()  # what the kernel does when the process dies
+            seen.append(self._orphaned(run_id))
+            job.status = JobStatus.COMPLETED
+            return job
+
+        self._runner(die_midway).run()
+        assert seen == [True]
+
+    def test_caller_supplied_row_takes_no_lock(self) -> None:
+        from srunx.observability.storage.cli_helpers import create_cli_workflow_run
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        run_id = create_cli_workflow_run(workflow_name="owned", triggered_by="mcp")
+        assert run_id is not None
+        during: list[bool | None] = []
+
+        def complete(job: Any) -> Any:
+            during.append(is_run_lock_held("workflow", run_id))
+            job.status = JobStatus.COMPLETED
+            return job
+
+        self._runner(complete).run(workflow_run_id=run_id)
+        assert during == [None]  # the caller owns locking
+
+    def test_invalid_job_selection_creates_no_row(self) -> None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.runtime.workflow.run_lock import run_lock_path
+
+        def never(job: Any) -> Any:
+            raise AssertionError("nothing may be submitted")
+
+        with pytest.raises(WorkflowValidationError, match="typo"):
+            self._runner(never).run(from_job="typo")
+
+        conn = open_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM workflow_runs").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+        assert not run_lock_path("workflow", 1).exists()
+
+    def test_lock_failure_fails_the_row_and_runs_without_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.runtime.workflow import ownership
+
+        def cannot_lock(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("cannot create lock file")
+
+        monkeypatch.setattr(ownership, "acquire_run_lock", cannot_lock)
+        seen: list[Any] = []
+
+        def complete(job: Any) -> Any:
+            job.status = JobStatus.COMPLETED
+            return job
+
+        def capture(job: Any, **kw: Any) -> Any:
+            seen.append(kw.get("workflow_run_id"))
+            return complete(job)
+
+        runner = self._runner(complete)
+        real_cm = runner._get_executor_cm
+
+        class _Spy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def run(self, job: Any, **kw: Any) -> Any:
+                return capture(job, **kw)
+
+            def get_job_output_detailed(self, *a: Any, **kw: Any) -> Any:
+                return self._inner.get_job_output_detailed(*a, **kw)
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def spy_cm() -> Any:
+            with real_cm() as inner:
+                yield _Spy(inner)
+
+        monkeypatch.setattr(runner, "_get_executor_cm", spy_cm)
+        runner.run()
+
+        _run_id, status = self._row()
+        assert status == "failed"  # never left pending for anyone to pick up
+        assert seen == [None]  # the jobs ran detached from that row

@@ -24,12 +24,15 @@ from fastapi import HTTPException, Request
 
 from srunx.common.exceptions import SweepExecutionError, WorkflowValidationError
 from srunx.common.logging import get_logger
+from srunx.runtime.workflow.ownership import create_owned_run, finalize_after
+from srunx.runtime.workflow.run_lock import RunLock
 from srunx.runtime.workflow.runner import WorkflowRunner, executor_pool_size
 from srunx.slurm.clients.ssh import SlurmSSHClient
 from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
 
 from ..schemas.workflows import WorkflowRunRequest
 from ._submission_common import (
+    MountSyncFailedError,
     build_submission_context,
     enforce_shell_script_roots,
     hold_workflow_mounts_web,
@@ -42,12 +45,18 @@ async def run_sweep_background(
     orchestrator: Any,
     sweep_run_id: int,
     pool: SlurmSSHExecutorPool | None = None,
+    run_lock: RunLock | None = None,
 ) -> None:
     """Background task body: drive already-materialized cells to completion.
 
     Exceptions are logged and swallowed — the sweep's status columns in
-    the DB are authoritative, and the aggregator will converge the sweep
-    to a terminal state even if this task crashes mid-flight.
+    the DB are authoritative.
+
+    ``run_lock`` is the sweep's run lock taken at materialize time. It is
+    released when this task ends, after the sweep is final: an exception
+    finalizes the sweep ``failed`` first. A cancellation (app shutdown)
+    releases it as is, so the sweep reads as orphaned and the reconciler
+    resumes it on the next start.
 
     When a ``pool`` is supplied, every pooled SSH adapter is torn down
     after the orchestrator returns (success or crash) so a completed
@@ -55,13 +64,20 @@ async def run_sweep_background(
     """
     try:
         await orchestrator.arun_from_materialized(sweep_run_id)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Background sweep task for sweep_run_id={} raised",
             sweep_run_id,
             exc_info=True,
         )
+        if run_lock is not None:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(
+                    finalize_after, "sweep", sweep_run_id, exc
+                )
     finally:
+        if run_lock is not None:
+            run_lock.release()
         if pool is not None:
             try:
                 await anyio.to_thread.run_sync(pool.close)
@@ -165,10 +181,21 @@ class SweepSubmissionService:
             # Workflow Phase 2 (#135 web parity): rsync each touched
             # mount **once** at dispatch time, even when the sweep
             # expands into many cells targeting the same mount.
-            async with hold_workflow_mounts_web(
-                runner_for_guard.workflow, runner_for_guard, sync_required=True
-            ):
-                pass
+            # No run row exists yet, so there is nothing to mark failed.
+            # Cells upload their scripts (``allow_in_place`` stays off), so a
+            # git-ignored script is sent and is not refused (#266).
+            try:
+                async with hold_workflow_mounts_web(
+                    runner_for_guard.workflow,
+                    runner_for_guard,
+                    sync_required=True,
+                    rejects_ignored_scripts=False,
+                ):
+                    pass
+            except MountSyncFailedError as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"Mount sync failed: {exc}"
+                ) from exc
 
         endpoint_id: int | None = None
         if body.notify and body.endpoint_id is not None:
@@ -182,7 +209,7 @@ class SweepSubmissionService:
         # lets tests patch
         # ``srunx.web.routers.workflows.SlurmSSHExecutorPool`` and have
         # that replacement reach this constructor call.
-        # One pooled client per job each running cell monitors at once.
+        # One session per job each running cell executes at once.
         pool_size = executor_pool_size(
             len(workflow_data.get("jobs") or []),
             parallel_runs=sweep_spec.max_parallel,
@@ -207,8 +234,12 @@ class SweepSubmissionService:
             submission_context=submission_context,
         )
 
+        # Ownership before visibility: the sweep's run lock is taken before
+        # the creation lock is released, and handed to the background task.
         try:
-            sweep_run_id = await anyio.to_thread.run_sync(orchestrator.materialize)
+            sweep_run_id, run_lock = await anyio.to_thread.run_sync(
+                create_owned_run, "sweep", orchestrator.materialize
+            )
         except WorkflowValidationError as exc:
             pool.close()
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -221,24 +252,30 @@ class SweepSubmissionService:
 
         # Spawn the execution loop on the app's lifespan task group so
         # the HTTP request can return 202 immediately.
-        task_group = getattr(request.app.state, "task_group", None)
-        if task_group is not None:
-            task_group.start_soon(
-                run_sweep_background, orchestrator, sweep_run_id, pool
-            )
-        else:
-            # Fallback for test harnesses that don't run lifespan.
-            import asyncio
+        try:
+            task_group = getattr(request.app.state, "task_group", None)
+            if task_group is not None:
+                task_group.start_soon(
+                    run_sweep_background, orchestrator, sweep_run_id, pool, run_lock
+                )
+            else:
+                # Fallback for test harnesses that don't run lifespan.
+                import asyncio
 
-            pending = getattr(request.app.state, "background_tasks", None)
-            if pending is None:
-                pending = set()
-                request.app.state.background_tasks = pending
-            task = asyncio.create_task(
-                run_sweep_background(orchestrator, sweep_run_id, pool)
-            )
-            pending.add(task)
-            task.add_done_callback(pending.discard)
+                pending = getattr(request.app.state, "background_tasks", None)
+                if pending is None:
+                    pending = set()
+                    request.app.state.background_tasks = pending
+                task = asyncio.create_task(
+                    run_sweep_background(orchestrator, sweep_run_id, pool, run_lock)
+                )
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+        except BaseException as exc:
+            pool.close()
+            finalize_after("sweep", sweep_run_id, exc)
+            run_lock.release()
+            raise
 
         # Read the freshly-materialized row so counters + status
         # reflect the DB state, not the orchestrator's pre-run view.

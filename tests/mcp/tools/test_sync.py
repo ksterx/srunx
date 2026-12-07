@@ -51,6 +51,7 @@ def _profile_with_mount(
     local: str = "/local/ml",
     remote: str = "/remote/ml",
     exclude_patterns: list[str] | None = None,
+    gitignore: bool = True,
 ) -> MagicMock:
     """Build a profile mock exposing a single named mount."""
     mount = MagicMock()
@@ -58,6 +59,7 @@ def _profile_with_mount(
     mount.local = local
     mount.remote = remote
     mount.exclude_patterns = exclude_patterns if exclude_patterns is not None else []
+    mount.gitignore = gitignore
 
     profile = MagicMock()
     profile.mounts = [mount]
@@ -69,6 +71,7 @@ def _rsync_returning(
     returncode: int = 0,
     stderr: str = "",
     exclude_patterns: list[str] | None = None,
+    gitignored: list[str] | None = None,
 ) -> MagicMock:
     rsync = MagicMock()
     rsync.push.return_value = MagicMock(
@@ -76,6 +79,7 @@ def _rsync_returning(
         returncode=returncode,
         stdout=stdout,
         stderr=stderr,
+        gitignored=gitignored if gitignored is not None else [],
     )
     rsync.exclude_patterns = (
         exclude_patterns if exclude_patterns is not None else [".git/"]
@@ -391,6 +395,7 @@ class TestSyncFilesTransfer:
             # No cap is passed when nothing can be deleted anyway.
             max_delete=None,
             exclude_patterns=["*.log"],
+            gitignore=True,
         )
 
     def test_delete_opt_in_preflights_then_pushes(self, mock_cm_cls, mock_build):
@@ -709,7 +714,9 @@ class TestInspectMount:
 
         inspect_mount(cluster="prod", project=PROJECT, mount="ml")
 
-        rsync.effective_excludes.assert_called_once_with(["data/raw/", "*.h5"])
+        rsync.effective_excludes.assert_called_once_with(
+            ["data/raw/", "*.h5"], gitignore=True
+        )
 
     def test_takes_no_lock(self, mock_cm_cls, mock_build):
         """Reading should not queue behind a running sync, or time out on one."""
@@ -997,6 +1004,7 @@ class TestSyncPull:
             itemize=True,
             max_delete=None,
             exclude_patterns=["*.log"],
+            gitignore=True,
         )
 
     def test_pull_never_needs_approval_or_writes_manifest(
@@ -1415,3 +1423,105 @@ class TestSyncHeldMount:
         assert failed["success"] is False, failed
         result = self._sync(holder)
         assert result["success"] is True, result
+
+
+@patch("srunx.sync.mount_helpers.build_rsync_client")
+@patch("srunx.ssh.core.config.ConfigManager")
+class TestSyncGitignore:
+    """REQ-1/REQ-8 (#266): pushes skip git-ignored paths and say how many."""
+
+    def test_push_passes_the_mount_setting_and_reports_skipped(
+        self, mock_cm_cls, mock_build
+    ):
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount()
+        mock_cm_cls.return_value = cm
+        skipped = [f"ignored{i}.log" for i in range(12)] + [".env"]
+        rsync = _rsync_returning(gitignored=skipped)
+        mock_build.return_value = rsync
+
+        result = sync_files(cluster="prod", project=PROJECT, mount="ml")
+
+        assert result["success"] is True
+        assert rsync.push.call_args.kwargs["gitignore"] is True
+        assert result["gitignored_skipped"] == 13
+        assert result["gitignored_sample"] == skipped[:10]
+
+    def test_opt_out_is_forwarded(self, mock_cm_cls, mock_build):
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount(gitignore=False)
+        mock_cm_cls.return_value = cm
+        rsync = _rsync_returning()
+        mock_build.return_value = rsync
+
+        result = sync_files(cluster="prod", project=PROJECT, mount="ml")
+
+        assert rsync.push.call_args.kwargs["gitignore"] is False
+        assert result["gitignored_skipped"] == 0
+        assert result["gitignored_sample"] == []
+
+    def test_mirror_preflight_uses_the_same_filter(self, mock_cm_cls, mock_build):
+        """Otherwise the preflight counts ignored remote files as deletions."""
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount()
+        mock_cm_cls.return_value = cm
+        rsync = _rsync_returning()
+        mock_build.return_value = rsync
+
+        sync_files(cluster="prod", project=PROJECT, mount="ml", delete=True)
+
+        assert [c.kwargs["gitignore"] for c in rsync.push.call_args_list] == [
+            True,
+            True,
+        ]
+
+    def test_pull_forwards_gitignore_without_report_fields(
+        self, mock_cm_cls, mock_build
+    ):
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount()
+        mock_cm_cls.return_value = cm
+        rsync = _pull_rsync()
+        mock_build.return_value = rsync
+
+        result = sync_files(
+            cluster="prod", project=PROJECT, mount="ml", direction="pull"
+        )
+
+        assert result["success"] is True
+        # Forwarded so a pull mirror protects local ignored paths.
+        assert rsync.pull.call_args.kwargs["gitignore"] is True
+        assert "gitignored_skipped" not in result
+
+    def test_git_failure_is_a_sync_failure(self, mock_cm_cls, mock_build):
+        from srunx.sync.gitignore import GitIgnoreError
+
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount()
+        mock_cm_cls.return_value = cm
+        rsync = _rsync_returning()
+        rsync.push.side_effect = GitIgnoreError("Could not list git-ignored files")
+        mock_build.return_value = rsync
+
+        result = sync_files(cluster="prod", project=PROJECT, mount="ml")
+
+        assert result["success"] is False
+        assert result["error_code"] == "sync_failed"
+        assert "git-ignored" in result["error"]
+
+    def test_inspect_uses_the_filter_for_push_and_stale_report(
+        self, mock_cm_cls, mock_build
+    ):
+        cm = MagicMock()
+        cm.get_profile.return_value = _profile_with_mount()
+        mock_cm_cls.return_value = cm
+        rsync = _rsync_returning()
+        rsync.read_remote_file.return_value = None  # no upload record yet
+        mock_build.return_value = rsync
+
+        inspect_mount(cluster="prod", project=PROJECT, mount="ml")
+
+        assert rsync.push.call_args.kwargs["gitignore"] is True
+        assert rsync.list_local_files.call_args.kwargs["gitignore"] is True
+        for call in rsync.effective_excludes.call_args_list:
+            assert call.kwargs["gitignore"] is True

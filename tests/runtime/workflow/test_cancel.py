@@ -499,3 +499,56 @@ class TestCancelJobsSchedulerFilter:
         calls: list[str] = []
         _cancel_jobs([("1", "a", "ssh:a"), ("2", "b", "ssh:b")], calls.append)
         assert calls == ["1", "2"]
+
+
+class TestCancelJobsPerScheduler:
+    def test_each_job_goes_to_the_canceller_of_its_scheduler(self) -> None:
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        calls: list[tuple[str, str]] = []
+
+        def cancel_for(key: str):
+            return lambda job_id: calls.append((key, job_id))
+
+        fallback: list[str] = []
+        cancelled, warnings = _cancel_jobs(
+            [("1", "a", "ssh:a"), ("2", "b", "ssh:b"), ("3", "c", "")],
+            fallback.append,
+            cancel_for=cancel_for,
+        )
+        assert calls == [("ssh:a", "1"), ("ssh:b", "2")]
+        assert fallback == ["3"]  # no recorded scheduler: the default canceller
+        assert cancelled == ["1", "2", "3"]
+        assert warnings == []
+
+    def test_an_unroutable_scheduler_is_a_warning(self) -> None:
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        def cancel_for(key: str):
+            raise RuntimeError(f"cluster for {key} is not configured")
+
+        cancelled, warnings = _cancel_jobs(
+            [("1", "a", "ssh:gone")], lambda _j: None, cancel_for=cancel_for
+        )
+        assert cancelled == []
+        assert len(warnings) == 1 and "ssh:gone" in warnings[0]
+
+    def test_an_unreachable_scheduler_is_tried_once(self) -> None:
+        from srunx.common.exceptions import TransportConnectionError
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        calls: list[str] = []
+
+        def down(job_id: str) -> None:
+            calls.append(job_id)
+            raise TransportConnectionError("connect timed out")
+
+        ok: list[str] = []
+        cancelled, warnings = _cancel_jobs(
+            [("1", "a", "ssh:down"), ("2", "b", "ssh:down"), ("3", "c", "ssh:up")],
+            lambda _j: None,
+            cancel_for=lambda key: down if key == "ssh:down" else ok.append,
+        )
+        assert calls == ["1"]
+        assert cancelled == ["3"] and ok == ["3"]
+        assert len(warnings) == 2 and "skipped" in warnings[1]

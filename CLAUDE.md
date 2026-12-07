@@ -165,7 +165,8 @@ canonical home in the mount.
 Mounts come from the project config: the project root maps to
 `[clusters.<c>] remote_dir` (default: the remote
 `$XDG_DATA_HOME/srunx/workspaces/<name>-<hash>`), plus any extra
-`[[clusters.<c>.mounts]]` (`name` / `local` / `remote` / `sync` / `exclude`).
+`[[clusters.<c>.mounts]]` (`name` / `local` / `remote` / `sync` / `exclude` /
+`gitignore`).
 
 Sync settings live under `[sync]` in the user (or system) config
 (`$XDG_CONFIG_HOME/srunx/config.toml`):
@@ -178,10 +179,68 @@ warn_dirty = true
 require_clean = false
 owner_check = true
 verify_remote_hash = false
+gitignore = true
 ```
 
 Per-invocation overrides: `srunx sbatch --sync` / `--no-sync` /
 `--force-sync`. (The old `SRUNX_SYNC_*` env vars no longer exist.)
+
+##### Git-ignored files are not pushed (#266)
+Every push of a configured mount (`cluster sync`, sbatch / `flow run`
+auto-sync, MCP `sync_files` / `inspect_mount`, Web sync routes) skips the
+untracked paths that `git -C <mount.local> ls-files --others --ignored
+--exclude-standard --directory` reports, when `mount.local` is in a git work
+tree (`.gitignore`, `.git/info/exclude` and `core.excludesFile` all apply;
+tracked files are still sent). They go to rsync as anchored, wildcard-escaped
+excludes via `--exclude-from`, each in both NFC and NFD form (macOS git
+reports names precomposed while the disk may hold them decomposed). Not a work
+tree, or no `git`: no filter. A git error inside a work tree, or an ignored
+name containing a line break, fails the push with nothing sent. See
+`src/srunx/sync/gitignore.py`.
+
+- **Mirrors never delete ignored paths.** `ls-files` only knows local paths,
+  so a `--delete` push first dry-runs, asks `git check-ignore` which deletion
+  candidates are ignored (remote-only `outputs/`, an old `.env`) and protects
+  them with `P` rules (`--filter=merge`, with their parent directories) for the
+  real run; previews (`--dry-run`, `inspect_mount`) and the `max_delete` count
+  show the protected result. A pull with `--delete` protects the local ignored
+  paths the same way (they never reach the cluster); ignored remote content is
+  still pulled. A protected directory is not descended into, so a parent kept
+  for an ignored file also keeps its other cluster-only contents (`logs/other.txt`
+  stays next to a protected `logs/run.env` when `logs/` is gone locally).
+- **Copies uploaded before this filter existed stay on the cluster** (an old
+  `.env`, a venv): they are excluded now, so no sync reports, overwrites or
+  mirrors them away. Delete them on the cluster by hand; the `cluster sync`
+  summary says so whenever something is skipped.
+- **A git-ignored job script is refused** (`sbatch` exit 2 incl. `--dry-run`,
+  `flow run` exit 2, MCP `usage_error`, Web workflow run HTTP 422 with the run
+  marked failed) when it would run in place from a
+  synced mount with the filter on: the sync never uploads it, so the cluster
+  would run a stale copy. Web sweep cells upload their scripts instead of
+  running them in place, so a Web sweep is not refused. Un-ignore it
+  (`git add -f`) or set `gitignore = false`
+  on the mount. A workflow ShellJob whose Jinja render changes the script is
+  uploaded as a rendered copy and is not refused. A run that does not sync
+  (`--no-sync` on `sbatch` / `flow run`, MCP `sync=False`) is not refused
+  either: nothing is pushed, so the cluster's copy is used as is, as for a
+  `sync = false` mount.
+- **A mount whose root is itself git-ignored** (e.g. an extra `data/` mount
+  when `data/` is in `.gitignore`) is not filtered — git only reports the root
+  as ignored, and excluding it would send nothing. `cluster sync` and the
+  auto-sync notice say so; use the mount's `exclude` for files that must stay
+  local. Its scripts are uploaded, so they are not refused, and a `--delete`
+  push mirrors it without protecting anything.
+
+Setting: mount `gitignore`, else the project's `[clusters.<c>] gitignore`
+(root mount only; also allowed in the user's `[projects.<name>.clusters.<c>]`),
+else `[sync] gitignore` (default `true`). `srunx cluster sync` (incl.
+`--dry-run`) prints the count and first few skipped paths; auto-sync prints it
+once per (cluster, remote mount), remembered in
+`<state_dir>/gitignore-notices.json`; MCP `sync_files` push returns
+`gitignored_skipped` / `gitignored_sample`. The upload manifest's inventory
+uses the same filter, and its exclude fingerprint carries a fixed
+`<git-ignored paths>` marker rather than the paths, so a new ignored file does
+not reset it.
 
 ##### Configuration (TOML, layered)
 Files (see `src/srunx/common/paths.py`; `srunx config paths` lists them):
@@ -460,16 +519,34 @@ context (`submit_in_context`), so they see the same active config.
   loops, and in sweep cells. A worker that stops on cancel scancels every job
   it submitted.
 - **Run locks** (`runtime/workflow/run_lock.py`): an `flock` on
-  `<state_dir>/locks/run-<kind>-<id>.lock` owned by the process running an MCP
-  run, taken under the creation lock before the rows are visible. A
-  non-terminal run whose lock is free is `orphaned: true` (process died; jobs
-  already submitted may still run; plain runs are not resumed). `orphaned:
-  null` means the run never had a lock (CLI / Web runs). A handled worker
-  failure marks the run `failed` before the lock is released, so it is not
-  reported as orphaned.
+  `<state_dir>/locks/run-<kind>-<id>.lock` (one file per run, kept after the
+  run ends) owned by the process running the run, taken under the creation
+  lock before the rows are visible; if it cannot be taken the new rows are
+  finalized `failed` before the creation lock is released. Every plain run and
+  sweep has one, whichever surface started it: the MCP worker, the CLI
+  (`WorkflowRunner.run` for a row it creates itself, after validating the job
+  selection; `SweepOrchestrator.run` / `materialize_owned`), the Web sweep
+  task, and for a Web plain run the Web process's `RUN_LOCK_KEEPER`
+  (`web/run_ownership.py`), which releases it once the poller has finalized
+  the row. A Web process that runs no active-watch poller
+  (`SRUNX_DISABLE_POLLER=1`, `SRUNX_DISABLE_ACTIVE_WATCH_POLLER=1`,
+  `uvicorn --reload`) releases a Web plain run's lock right after submission
+  instead; at startup a Web process whose poller runs adopts unfinished Web
+  plain runs with an open watch. Helpers: `runtime/workflow/ownership.py`. An
+  owner finalizes the row before it releases the lock (an exception ends the
+  run `failed`, a cancel `cancelled`; a failed status write is retried 3
+  times), so a non-terminal run whose lock is free is `orphaned: true`: its
+  process died, was interrupted with Ctrl+C, or the Web server stopped, and
+  jobs already submitted may still run. A CLI / MCP plain run is then not
+  resumed; a sweep may be resumed by the reconciler. For a Web plain run it
+  means no Web process holds the run: a polling Web process may still
+  finalize it through its open watch. `orphaned: null` means the run never
+  had a lock (created before run locks, or a sweep cell, which is owned
+  through its sweep).
 - **Reconciler rule:** `SweepReconciler` resumes a sweep only if it wins the
   sweep's run lock (non-blocking, under the creation lock) and holds it for
-  the resumed run's lifetime; a live MCP sweep is never resumed.
+  the resumed run's lifetime; a live sweep (CLI, Web or MCP) is never resumed,
+  and one whose process died is.
 - **Held mounts:** the registry records mounts held by background runs from
   lock acquisition to release; `submit_job` / `sync_files` / another
   `run_workflow` on a held mount return `mount_busy` with `held_by` at once
@@ -763,8 +840,13 @@ Constraints:
 - Cell count capped at 1000 (safety valve; SLURM MaxSubmitJobs is typically ~4096).
 - `fail_fast` defaults to false; one cell failing does not abort peers.
 - Web UI + MCP sweep submissions can route through the configured SSH adapter
-  via a per-sweep `SlurmSSHExecutorPool` (capped at `min(max_parallel, 8)`
-  pooled connections); the pool is closed when the orchestrator returns.
+  via a per-sweep `SlurmSSHExecutorPool` (sized by `executor_pool_size`,
+  at most 32 sessions); the pool is closed when the orchestrator returns.
+  A job holds a pooled session only for each remote operation (`sbatch`,
+  one status poll, `scancel`, a log read), not while it waits between
+  polls, so a sweep with more running jobs than sessions only queues
+  briefly (#269). A poll that finds no free session within the 30 s lease
+  timeout is skipped (the job keeps running and is polled again).
   MCP tools always take an explicit `cluster` argument — MCP never reads
   `$SRUNX_CLUSTER`, the project's `cluster`, or `default_cluster`. The
   orchestrator's default `executor_factory=None` preserves local-SLURM

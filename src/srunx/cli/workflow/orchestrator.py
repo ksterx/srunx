@@ -31,6 +31,7 @@ from srunx.common.config import get_config
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import configure_workflow_logging, get_logger
 from srunx.domain import Job, ShellJob
+from srunx.runtime.submission_plan import GitIgnoredScriptError
 from srunx.runtime.sweep.expand import parse_arg_flags, parse_sweep_flags
 from srunx.runtime.workflow.mounts import (
     in_place_context,
@@ -179,7 +180,7 @@ def _execute_workflow(
         # manager closes any SSH pool on exit. Validation / dry-run /
         # sweep / single-run all branch inside this scope so every path
         # sees the same executor_factory + submission_context.
-        # Every job a run (or sweep cell) monitors holds a pooled SSH client.
+        # A session per job each running run (or sweep cell) executes at once.
         pool_size = executor_pool_size(
             len(workflow_data.get("jobs") or []),
             parallel_runs=sweep_spec.max_parallel if sweep_spec is not None else 1,
@@ -240,7 +241,12 @@ def _execute_workflow(
                 # second N-cell render pass and guarantees the two
                 # views can never disagree.
                 sweep_locked_mounts = (
-                    _resolve_sweep_locked_mounts(rt, cell_args_overrides, yaml_file)
+                    _resolve_sweep_locked_mounts(
+                        rt,
+                        cell_args_overrides,
+                        yaml_file,
+                        sync_required=resolve_sync_flag(sync),
+                    )
                     if rt.transport_type == "ssh"
                     else []
                 )
@@ -379,6 +385,10 @@ def _execute_workflow(
                 else:
                     logger.info(f"  {task_name}: {job_result}")
 
+    except GitIgnoredScriptError as e:
+        # A usage error, like ``srunx sbatch`` on the same script (exit 2).
+        logger.error(f"❌ {e}")
+        sys.exit(2)
     except WorkflowValidationError as e:
         logger.error(f"❌ Workflow validation error: {e}")
         sys.exit(1)

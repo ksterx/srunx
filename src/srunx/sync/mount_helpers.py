@@ -127,6 +127,7 @@ def sync_mount_by_name(
         itemize=dry_run,
         verbose=verbose,
         exclude_patterns=mount.exclude_patterns or None,
+        gitignore=mount.gitignore,
     )
     if result.returncode != 0:
         raise RuntimeError(
@@ -189,8 +190,12 @@ def snapshot_local(client: RsyncClient, mount: MountConfig) -> list[str] | None:
     ends with a job's output named for deletion.
     """
     try:
+        # Same git-ignore filter as the push, or the record lists files that
+        # were never sent.
         return client.list_local_files(
-            mount.local, exclude_patterns=mount.exclude_patterns or None
+            mount.local,
+            exclude_patterns=mount.exclude_patterns or None,
+            gitignore=mount.gitignore,
         )
     except Exception as exc:  # noqa: BLE001 — tracking must not fail a sync
         logger.debug("Pre-transfer scan of '{}' failed: {}", mount.name, exc)
@@ -289,7 +294,12 @@ def record_upload(
                     "Replacing unusable manifest for '{}': {}", mount.name, exc
                 )
 
-        excludes = client.effective_excludes(mount.exclude_patterns or None)
+        # With the git-ignore filter on this carries a stable marker rather
+        # than the ignored paths, so a new ignored file does not count as a
+        # filter change and reset the record.
+        excludes = client.effective_excludes(
+            mount.exclude_patterns or None, gitignore=mount.gitignore
+        )
         # The before-scan *is* the record — see ``snapshot_local`` for why
         # scanning afterwards is wrong in both directions, and why there is no
         # after-scan fallback.

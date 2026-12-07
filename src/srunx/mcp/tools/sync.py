@@ -87,6 +87,9 @@ DEFAULT_MAX_DELETE = 100
 # absent one.
 _MAX_REPORTED_DELETIONS = 1000
 
+# How many git-ignored paths a push result names; the count is always exact.
+_GITIGNORED_SAMPLE = 10
+
 # rsync exits 25 (RERR_DEL_LIMIT) when --max-delete is exceeded.
 _RERR_DEL_LIMIT = 25
 
@@ -252,7 +255,10 @@ def _stale_report(rsync: Any, mount_cfg: Any) -> Any:
 
     try:
         current = manifest_mod.local_inventory(
-            rsync, mount_cfg.local, exclude_patterns=mount_cfg.exclude_patterns or None
+            rsync,
+            mount_cfg.local,
+            exclude_patterns=mount_cfg.exclude_patterns or None,
+            gitignore=mount_cfg.gitignore,
         )
     except Exception as exc:  # noqa: BLE001
         return manifest_mod.StaleReport(
@@ -262,8 +268,22 @@ def _stale_report(rsync: Any, mount_cfg: Any) -> Any:
     return manifest_mod.find_stale(
         recorded,
         current,
-        rsync.effective_excludes(mount_cfg.exclude_patterns or None),
+        rsync.effective_excludes(
+            mount_cfg.exclude_patterns or None, gitignore=mount_cfg.gitignore
+        ),
     )
+
+
+def _gitignore_report(skipped: list[str]) -> dict[str, Any]:
+    """``gitignored_skipped`` / ``gitignored_sample`` for a push result.
+
+    The paths come from git (``-z``), not from rsync's escaped output, so they
+    are reported as they are rather than passed through :func:`_display`.
+    """
+    return {
+        "gitignored_skipped": len(skipped),
+        "gitignored_sample": list(skipped[:_GITIGNORED_SAMPLE]),
+    }
 
 
 def _check_excludes(exclude: list[str] | None) -> list[str]:
@@ -365,6 +385,10 @@ def inspect_mount(
             dry_run=True,
             itemize=True,
             exclude_patterns=mount_cfg.exclude_patterns,
+            # Same filter as sync_files, so the preview describes what a sync
+            # would actually do: git-ignored paths are neither transfers nor
+            # mirror candidates.
+            gitignore=mount_cfg.gitignore,
         )
         if not result.success:
             return err(
@@ -426,7 +450,7 @@ def inspect_mount(
             # attribute omits exactly the mount-level patterns the user
             # configured — the ones most likely to explain a missing candidate.
             effective_exclude_patterns=rsync.effective_excludes(
-                mount_cfg.exclude_patterns
+                mount_cfg.exclude_patterns, gitignore=mount_cfg.gitignore
             ),
         )
     except Exception as e:
@@ -505,6 +529,12 @@ def sync_files(
         is omitted and ``deleted_paths_omitted`` is set — the count stays
         exact, and no list is ever silently shortened.
 
+        A push also returns ``gitignored_skipped`` (count) and
+        ``gitignored_sample`` (the first few paths): untracked files git
+        ignores in the mount (env files, virtualenvs, build output) are not
+        sent, and remote copies at those paths are never deleted. The mount's
+        ``gitignore = false`` setting turns this off.
+
         The two counts use different units on purpose, because that is what
         rsync reports: ``entries_deleted`` includes removed directories, while
         ``files_transferred`` counts only regular files whose data actually
@@ -578,6 +608,9 @@ def sync_files(
                     itemize=True,
                     max_delete=cap,
                     exclude_patterns=excludes,
+                    # A mirror must not delete local ignored files (.env,
+                    # data) that the cluster never had.
+                    gitignore=mount_cfg.gitignore,
                 )
             return rsync.push(
                 mount_cfg.local,
@@ -587,6 +620,7 @@ def sync_files(
                 itemize=True,
                 max_delete=cap,
                 exclude_patterns=excludes,
+                gitignore=mount_cfg.gitignore,
             )
 
         # Hold the per-(profile, mount) lock that every srunx writer of a mount
@@ -730,6 +764,7 @@ def sync_files(
             # all, so entries_deleted=0 must not be read as "nothing is stale
             # on the cluster" — that question is what inspect_mount answers.
             mirror_candidates_inspected=delete,
+            **({} if pull else _gitignore_report(result.gitignored)),
         )
 
     except Exception as e:

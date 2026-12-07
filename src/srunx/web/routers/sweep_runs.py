@@ -23,7 +23,7 @@ from srunx.runtime.workflow.cancel import (
 )
 from srunx.slurm.clients.ssh import SlurmSSHClient
 
-from ..deps import get_adapter_or_none, get_db_conn
+from ..deps import get_adapter_or_none, get_db_conn, job_canceller
 
 router = APIRouter(prefix="/api/sweep_runs", tags=["sweep_runs"])
 
@@ -150,9 +150,8 @@ async def cancel_sweep_run(
 
     Pending cells are drained and running cells stopped (their jobs
     ``scancel``led), whether the sweep runs in this process or another one.
-    Only jobs recorded on the selected cluster are ``scancel``led there; any
-    other job (or every job, with no cluster selected) is reported in
-    ``warnings``.
+    Each job is cancelled on the cluster it was recorded on; one that cannot
+    be cancelled is reported in ``warnings``.
     """
 
     def _cancel_job(job_id: str) -> None:
@@ -167,7 +166,7 @@ async def cancel_sweep_run(
                 sweep_run_id,
                 cancel_job=_cancel_job,
                 conn=conn,
-                scheduler_key=adapter.scheduler_key if adapter else None,
+                cancel_for=job_canceller(adapter),
             )
         )
     except RunNotFoundError as exc:
