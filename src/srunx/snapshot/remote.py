@@ -65,6 +65,7 @@ from srunx.snapshot._shell import (
     repo_vars as _repo_vars,
 )
 from srunx.snapshot.errors import (
+    SnapshotError,
     SnapshotLockTimeoutError,
     SnapshotNotFoundError,
     SnapshotRemoteError,
@@ -687,9 +688,7 @@ _EXIT_MESSAGES: dict[RemoteExit, str] = {
     RemoteExit.ROOT_MISMATCH: "the snapshot path is not under this cluster's snapshot root",
 }
 # Exits that are the caller's mistake or a missing object, not a remote failure.
-_EXIT_ERRORS: dict[
-    RemoteExit, type[SnapshotRemoteError] | type[SnapshotValidationError]
-] = {
+_EXIT_ERRORS: dict[RemoteExit, type[SnapshotError]] = {
     RemoteExit.SNAPSHOT_MISSING: SnapshotNotFoundError,
     RemoteExit.ROOT_MISMATCH: SnapshotValidationError,
 }
@@ -789,11 +788,9 @@ class RemoteSnapshotStore:
             msg = f"remote {what} failed (exit {code})"
         if stderr:
             msg += f": {stderr}"
-        error = (
-            _EXIT_ERRORS.get(RemoteExit(code), SnapshotRemoteError)
-            if code in _KNOWN_EXITS
-            else SnapshotRemoteError
-        )
+        error: type[SnapshotError] = SnapshotRemoteError
+        if code in _KNOWN_EXITS:
+            error = _EXIT_ERRORS.get(RemoteExit(code), SnapshotRemoteError)
         raise error(msg)
 
     @staticmethod
