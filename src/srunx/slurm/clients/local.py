@@ -483,7 +483,9 @@ class LocalClient:
             job_id: SLURM job ID to cancel.
 
         Raises:
-            subprocess.CalledProcessError: If job cancellation fails.
+            JobNotFoundError: ``scancel`` does not know the job id.
+            subprocess.CalledProcessError: If job cancellation fails otherwise
+                (``stderr`` carries scancel's reason).
         """
         logger.info(f"Cancelling job {job_id}")
 
@@ -491,10 +493,18 @@ class LocalClient:
             subprocess.run(
                 ["scancel", normalize_job_id(job_id)],
                 check=True,
+                capture_output=True,
+                text=True,
             )
             logger.info(f"Successfully cancelled job {job_id}")
         except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to cancel job {job_id}: {e}")
+            from srunx.common.exceptions import JobNotFoundError
+            from srunx.slurm.parsing import is_invalid_job_id_error
+
+            reason = (e.stderr or "").strip()
+            logger.error(f"Failed to cancel job {job_id}: {e} {reason}")
+            if is_invalid_job_id_error(e.stderr):
+                raise JobNotFoundError(f"Job {job_id} not found") from e
             raise
 
     def queue(self, user: str | None = None, me: bool = False) -> list[BaseJob]:

@@ -557,6 +557,12 @@ def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
         with mcp_transport(cluster) as rt:
             rt.job_ops.cancel(job_id)
             return ok(job_id=job_id, message="Job cancelled")
+    except subprocess.CalledProcessError as e:
+        # scancel answered and refused: the same code the SSH path gives
+        # (its refusal is a TransportError), not ``unavailable``.
+        reason = (e.stderr or "").strip().splitlines()
+        detail = reason[0] if reason else f"exit {e.returncode}"
+        return err(f"scancel refused job {job_id}: {detail}", code="submit_failed")
     except Exception as e:
         return error_from_exception(e)
 

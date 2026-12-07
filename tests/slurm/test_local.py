@@ -229,7 +229,9 @@ class TestSlurm:
         client = Slurm()
         client.cancel(12345)
 
-        mock_run.assert_called_once_with(["scancel", "12345"], check=True)
+        mock_run.assert_called_once_with(
+            ["scancel", "12345"], check=True, capture_output=True, text=True
+        )
 
     @patch("subprocess.run")
     def test_cancel_job_failure(self, mock_run):

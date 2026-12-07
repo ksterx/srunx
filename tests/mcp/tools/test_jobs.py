@@ -953,6 +953,30 @@ class TestCancelJob:
         assert result["success"] is False
         assert "permission denied" in result["error"]
 
+    def test_local_scancel_refusal_is_not_unavailable(self):
+        """scancel answered (it refused): not ``unavailable``, which means
+        the scheduler could not be asked and invites a retry."""
+        import subprocess
+
+        rt = _make_rt("local")
+        rt.job_ops.cancel.side_effect = subprocess.CalledProcessError(
+            1, ["scancel", "5"], stderr="scancel: error: Access/permission denied\n"
+        )
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="local")
+        assert result["success"] is False
+        assert result["error_code"] == "submit_failed"
+        assert "permission denied" in result["error"]
+
+    def test_local_cancel_unknown_job_is_not_found(self):
+        from srunx.common.exceptions import JobNotFoundError
+
+        rt = _make_rt("local")
+        rt.job_ops.cancel.side_effect = JobNotFoundError("Job 99999 not found")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="99999", cluster="local")
+        assert result["error_code"] == "not_found"
+
 
 def _real_runner_with(fake):
     """Runner answering ``fake(argv)`` when it returns a result, else really running argv."""

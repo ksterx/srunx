@@ -395,7 +395,35 @@ class TestArrayJobIds:
     def test_cancel_passes_array_task_id_to_scancel(self) -> None:
         with patch("srunx.slurm.clients.local.subprocess.run") as run:
             LocalClient().cancel("123_4")
-        run.assert_called_once_with(["scancel", "123_4"], check=True)
+        run.assert_called_once_with(
+            ["scancel", "123_4"], check=True, capture_output=True, text=True
+        )
+
+    def test_cancel_unknown_job_raises_job_not_found(self) -> None:
+        import subprocess
+
+        from srunx.common.exceptions import JobNotFoundError
+
+        exc = subprocess.CalledProcessError(
+            1, ["scancel", "99999"], stderr="scancel: error: Invalid job id specified\n"
+        )
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
+            pytest.raises(JobNotFoundError),
+        ):
+            LocalClient().cancel("99999")
+
+    def test_cancel_other_refusal_keeps_called_process_error(self) -> None:
+        import subprocess
+
+        exc = subprocess.CalledProcessError(
+            1, ["scancel", "5"], stderr="scancel: error: Access/permission denied\n"
+        )
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            LocalClient().cancel("5")
 
     def test_submit_parses_parsable_output_as_string(self) -> None:
         job = Job(
