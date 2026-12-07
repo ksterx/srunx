@@ -105,6 +105,19 @@ class TestStringJobIds:
         assert _cluster_for_job("123_4", None) == "dgx"
         assert _cluster_for_job("1234", None) == "foo"
 
+    def test_array_task_and_range_resolve_through_the_parent(self):
+        # sbatch --array records the parent id; tasks are never recorded.
+        TestClusterForJob()._record("700", "ssh:dgx")
+        assert _cluster_for_job("700_4", None) == "dgx"
+        assert _cluster_for_job("700_[1-3]", None) == "dgx"
+
+    def test_array_task_recorded_on_two_clusters_is_ambiguous(self):
+        helper = TestClusterForJob()
+        helper._record("701", "ssh:dgx")
+        helper._record("701_2", "ssh:foo")
+        with pytest.raises(typer.BadParameter, match="several clusters"):
+            _cluster_for_job("701_2", None)
+
     def test_unknown_array_task_needs_cluster(self):
         TestClusterForJob()._record("1234", "ssh:foo")
         with pytest.raises(typer.BadParameter, match="not in srunx history"):

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from srunx.common.exceptions import TransportSelectionError
+from srunx.domain.job_ids import base_job_id
 from srunx.transport import registry
 from srunx.transport.registry import (
     DEFAULT_POLICY,
@@ -176,7 +177,9 @@ def _cluster_from_history(job_id: str) -> str:
     An explicit ``--cluster`` always wins. Otherwise the job is looked up
     in srunx's history: exactly one match selects that cluster; zero or
     several matches are an error asking for ``--cluster`` (a job ID alone
-    is not unique across clusters).
+    is not unique across clusters). An array task or range (``123_4``,
+    ``123_[1-3]``) also matches its parent ``123``, which is the id
+    ``sbatch --array`` printed and srunx recorded.
     """
     from srunx.common.config import ConfigError, load_settings
     from srunx.observability.storage.connection import initialized_connection
@@ -184,8 +187,8 @@ def _cluster_from_history(job_id: str) -> str:
     try:
         with initialized_connection() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT scheduler_key FROM jobs WHERE job_id = ?",
-                (job_id,),
+                "SELECT DISTINCT scheduler_key FROM jobs WHERE job_id IN (?, ?)",
+                (job_id, base_job_id(str(job_id))),
             ).fetchall()
     except Exception:  # noqa: BLE001 — an unreadable history is "no match"
         rows = []
