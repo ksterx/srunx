@@ -39,6 +39,7 @@ srunx-specific commands that don't map to a SLURM binary:
 - `uv run srunx sinfo --partition gpu --format json` - Partition rows as JSON
 - `uv run srunx gpus` - GPU aggregate summary (what the old `srunx sinfo` showed)
 - `uv run srunx gpus --cluster <name> --partition gpu` - GPU summary scoped to one partition on a remote cluster
+- Where a cluster denies `sinfo` to the user (`Permission denied` / exit 126), `sinfo`, `gpus`, `watch resources` and `watch cluster`'s resources section exit 1 naming the command and cluster, MCP resource tools return `unavailable`, and the Web snapshotter warns once. There is deliberately no `squeue`-based fallback (it sees only visible jobs). See `SchedulerCommandDeniedError` in `src/srunx/common/exceptions.py`
 - `uv run srunx history` - DB-backed submission history (srunx's own SQLite). Only jobs submitted via srunx are listed
 - `uv run srunx history -j <job_id>` - Filter history to a specific job (replaces `srunx status` for finished jobs)
 - `uv run srunx history --cluster <name>` - Scope history to a single cluster's jobs (`scheduler_key` filter: `local` / `ssh:<cluster>`)
