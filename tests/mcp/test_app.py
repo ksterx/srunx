@@ -78,15 +78,15 @@ class TestToolsDoNotBlock:
 
         wait_rt = MagicMock()
         wait_rt.transport_type = "ssh"
-        wait_rt.job_ops.queue_by_ids.side_effect = lambda ids: {
+        wait_rt.job_ops.queue_by_ids.side_effect = lambda ids, **_kw: {
             ids[0]: JobSnapshot(status="RUNNING")
         }
         polls = {"n": 0}
         orig = wait_rt.job_ops.queue_by_ids.side_effect
 
-        def counting(ids):
+        def counting(ids, **kw):
             polls["n"] += 1
-            return orig(ids)
+            return orig(ids, **kw)
 
         wait_rt.job_ops.queue_by_ids.side_effect = counting
 

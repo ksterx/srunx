@@ -435,8 +435,10 @@ class SlurmSSHClient:
     def list_jobs(self, user: str | None = None) -> list[dict[str, Any]]:
         return _list_jobs_impl(self, user)
 
-    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
-        return _queue_by_ids_impl(self, job_ids)
+    def queue_by_ids(
+        self, job_ids: list[str], *, strict: bool = False
+    ) -> dict[str, JobSnapshot]:
+        return _queue_by_ids_impl(self, job_ids, strict=strict)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return _get_job(self, job_id)

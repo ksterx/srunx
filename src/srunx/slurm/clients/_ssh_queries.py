@@ -239,7 +239,9 @@ def list_jobs(client: SlurmSSHClient, user: str | None = None) -> list[dict[str,
     return jobs
 
 
-def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSnapshot]:
+def queue_by_ids(
+    client: SlurmSSHClient, job_ids: list[str], *, strict: bool = False
+) -> dict[str, JobSnapshot]:
     """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
     Implements :class:`Client`. Active jobs are queried via
@@ -253,8 +255,15 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
     only by its own row: a range row (``123_[1-5]``) never stands in for it.
     An array's parent id is answered by aggregating its task / range rows
     (see :mod:`srunx.slurm.array_state`).
+
+    With ``strict=True``, a ``squeue`` that failed (other than "Invalid job
+    id") together with an unavailable ``sacct`` raises
+    :class:`~srunx.common.exceptions.SchedulerUnavailableError` instead of
+    answering "no rows".
     """
+    from srunx.common.exceptions import SchedulerUnavailableError
     from srunx.slurm.array_state import resolve_queue_by_ids
+    from srunx.slurm.parsing import is_invalid_job_id_error
     from srunx.ssh.core.utils import parse_scontrol_job_state
 
     if not job_ids:
@@ -263,16 +272,19 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
     ids = [normalize_job_id(j) for j in job_ids]
 
     # --- squeue: active jobs ---
+    squeue_failure: str | None = None
     try:
         squeue_out = _run_slurm_cmd(
             client,
             f"squeue --jobs {shlex.quote(','.join(ids))} "
             f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
         )
-    except RuntimeError:
+    except RuntimeError as exc:
         # squeue may fail if NO job IDs are currently in the queue;
         # this is normal when all queried jobs have already completed.
         squeue_out = ""
+        if not is_invalid_job_id_error(str(exc)):
+            squeue_failure = str(exc)
 
     squeue_rows: list[tuple[str, JobSnapshot]] = []
     for line in squeue_out.strip().splitlines():
@@ -284,6 +296,8 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
             continue
         squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
 
+    accounting_down: list[str] = []
+
     def fetch_accounting(missing: list[str]) -> list[tuple[str, JobSnapshot]] | None:
         # sacct: terminal jobs. ``None`` means accounting is unavailable.
         try:
@@ -293,7 +307,8 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
                 f"--format={SACCT_STATUS_FORMAT} "
                 f"--noheader --parsable2",
             )
-        except RuntimeError:
+        except RuntimeError as exc:
+            accounting_down.append(str(exc))
             return None
 
         rows: list[tuple[str, JobSnapshot]] = []
@@ -341,13 +356,20 @@ def queue_by_ids(client: SlurmSSHClient, job_ids: list[str]) -> dict[str, JobSna
             [j for j in ids if array_task(j) is None], scheduler_key=scheduler_key
         )
 
-    return resolve_queue_by_ids(
+    result = resolve_queue_by_ids(
         ids,
         squeue_rows,
         fetch_accounting=fetch_accounting,
         probe=probe,
         recorded_arrays=recorded,
     )
+    # Neither source could be asked (and scontrol found nothing either).
+    if strict and squeue_failure is not None and accounting_down and not result:
+        raise SchedulerUnavailableError(
+            "the scheduler could not be queried",
+            detail=f"{squeue_failure}; {accounting_down[0]}",
+        )
+    return result
 
 
 _STATE_RE = re.compile(r"^[A-Z_]+$")

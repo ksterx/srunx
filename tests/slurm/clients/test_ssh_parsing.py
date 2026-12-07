@@ -779,6 +779,35 @@ class TestArrayJobIds:
         assert result["123_4"].status == "RUNNING"
         assert "--jobs 123_4 " in commands[0]
 
+    def test_strict_unanswerable_squeue_and_sacct_raise_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        def fake(_a: object, cmd: str) -> str:
+            raise RuntimeError("Remote command failed (1): controller down")
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        assert adapter.queue_by_ids(["7"]) == {}  # default: no rows
+        with pytest.raises(SchedulerUnavailableError) as raised:
+            adapter.queue_by_ids(["7"], strict=True)
+        assert "controller down" in raised.value.detail
+
+    def test_strict_invalid_job_id_is_no_rows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake(_a: object, cmd: str) -> str:
+            if cmd.startswith("squeue"):
+                raise RuntimeError(
+                    "Remote command failed (1): slurm_load_jobs error: Invalid job id"
+                )
+            return ""
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        assert adapter.queue_by_ids(["7"], strict=True) == {}
+
     def test_range_row_never_answers_for_task_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

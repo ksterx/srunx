@@ -596,7 +596,9 @@ class LocalClient:
 
         return jobs
 
-    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
+    def queue_by_ids(
+        self, job_ids: list[str], *, strict: bool = False
+    ) -> dict[str, JobSnapshot]:
         """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
         Active jobs are read from ``squeue``. Jobs that have already left
@@ -610,15 +612,20 @@ class LocalClient:
 
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
+            strict: Raise :class:`~srunx.common.exceptions.SchedulerUnavailableError`
+                when neither ``squeue`` nor ``sacct`` could be run, instead of
+                reporting "no rows". Off by default (pollers rely on that).
 
         Returns:
             Dict keyed by the requested ids. Missing jobs are absent.
         """
+        from srunx.common.exceptions import SchedulerUnavailableError
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.parsing import (
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
+            is_invalid_job_id_error,
             sacct_status_snapshot,
             squeue_status_snapshot,
         )
@@ -637,12 +644,21 @@ class LocalClient:
             SQUEUE_STATUS_FORMAT,
             "--noheader",
         ]
+        squeue_failure: str | None = None
+        squeue_res: subprocess.CompletedProcess[str] | None
         try:
             squeue_res = subprocess.run(
                 squeue_cmd, capture_output=True, text=True, check=False
             )
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             squeue_res = None
+            squeue_failure = f"squeue not found: {exc}"
+        if squeue_res is not None and squeue_res.returncode != 0:
+            if not is_invalid_job_id_error(squeue_res.stderr):
+                squeue_failure = (
+                    f"squeue exit {squeue_res.returncode}: "
+                    f"{(squeue_res.stderr or '').strip()}"
+                )
 
         squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
@@ -654,6 +670,8 @@ class LocalClient:
                 if jid is None:
                     continue
                 squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
+
+        accounting_down: list[str] = []
 
         def fetch_accounting(
             missing: list[str],
@@ -672,8 +690,13 @@ class LocalClient:
                     sacct_cmd, capture_output=True, text=True, check=False
                 )
             except FileNotFoundError:
+                accounting_down.append("sacct not found")
                 return None
             if sacct_res.returncode != 0:
+                accounting_down.append(
+                    f"sacct exit {sacct_res.returncode}: "
+                    f"{(sacct_res.stderr or '').strip()}"
+                )
                 return None
 
             rows: list[tuple[str, JobSnapshot]] = []
@@ -694,12 +717,19 @@ class LocalClient:
         recorded = recorded_array_ids(
             [j for j in ids if array_task(j) is None], scheduler_key="local"
         )
-        return resolve_queue_by_ids(
+        result = resolve_queue_by_ids(
             ids,
             squeue_rows,
             fetch_accounting=fetch_accounting,
             recorded_arrays=recorded,
         )
+        # Neither source could be asked: "no rows" would be a guess.
+        if strict and squeue_failure is not None and accounting_down:
+            detail = f"{squeue_failure}; {accounting_down[0]}"
+            raise SchedulerUnavailableError(
+                "the scheduler could not be queried", detail=detail
+            )
+        return result
 
     def monitor(
         self,

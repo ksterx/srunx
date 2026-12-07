@@ -66,3 +66,11 @@ __all__ = [
     "sacct_status_snapshot",
     "squeue_status_snapshot",
 ]
+
+
+def is_invalid_job_id_error(stderr: str | None) -> bool:
+    """``squeue`` answers ``Invalid job id`` for ids it no longer remembers.
+
+    That is an answer ("not in the queue"), not a failure to ask.
+    """
+    return bool(stderr) and "invalid job id" in str(stderr).lower()

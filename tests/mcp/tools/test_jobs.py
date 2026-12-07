@@ -1484,7 +1484,7 @@ class TestWaitForJob:
         it = iter(statuses)
         last = {"v": statuses[-1]}
 
-        def query_by_ids(ids):
+        def query_by_ids(ids, **_kw):
             try:
                 last["v"] = next(it)
             except StopIteration:
@@ -1518,7 +1518,7 @@ class TestWaitForJob:
         assert result["success"] is True
         assert (result["job_id"], result["status"]) == ("123_4", "COMPLETED")
         assert result["terminal"] is True and result["timed_out"] is False
-        rt.job_ops.queue_by_ids.assert_called_with(["123_4"])
+        rt.job_ops.queue_by_ids.assert_called_with(["123_4"], strict=True)
         assert closed == ["prod"]
 
     def test_timeout_returns_last_state(self):
@@ -1537,6 +1537,43 @@ class TestWaitForJob:
             )
         assert result["status"] == "COMPLETED"
         assert rt.job_ops.queue_by_ids.call_count == 2
+
+    def test_unqueryable_scheduler_is_unavailable_not_a_timeout(self):
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        closed: list = []
+        rt, open_ = self._open(["RUNNING"], closed)
+        rt.job_ops.queue_by_ids.side_effect = SchedulerUnavailableError(
+            "squeue is not available", detail="no squeue"
+        )
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(job_id="9", cluster="prod", timeout_seconds=30)
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
+        assert result["detail"] == "no squeue"
+        assert closed == ["prod"]
+
+    def test_later_scheduler_failures_are_tolerated(self):
+        from srunx.common.exceptions import SchedulerUnavailableError
+        from srunx.slurm.protocols import JobSnapshot
+
+        rt, open_ = self._open(["RUNNING"])
+        answers = iter(
+            [JobSnapshot(status="RUNNING"), None, JobSnapshot(status="COMPLETED")]
+        )
+
+        def query(ids, **_kw):
+            nxt = next(answers)
+            if nxt is None:
+                raise SchedulerUnavailableError("blip", detail="blip")
+            return {ids[0]: nxt}
+
+        rt.job_ops.queue_by_ids.side_effect = query
+        with patch("srunx.mcp.tools.jobs.open_mcp_transport", open_):
+            result = self._call(
+                job_id="9", cluster="prod", timeout_seconds=30, interval_seconds=1
+            )
+        assert result["success"] is True and result["status"] == "COMPLETED"
 
     @pytest.mark.parametrize(
         "kw",

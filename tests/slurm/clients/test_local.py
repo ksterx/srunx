@@ -268,9 +268,10 @@ class TestExtraSbatchArgs:
         assert mock_logger.warning.called
 
 
-def _completed(stdout: str, returncode: int = 0) -> MagicMock:
+def _completed(stdout: str, returncode: int = 0, stderr: str = "") -> MagicMock:
     res = MagicMock()
     res.stdout = stdout
+    res.stderr = stderr
     res.returncode = returncode
     return res
 
@@ -309,6 +310,49 @@ class TestArrayJobIds:
         assert list(result) == ["123_4"]
         assert result["123_4"].status == "RUNNING"
         assert calls[0][calls[0].index("--jobs") + 1] == "123_4"
+
+    def test_strict_missing_scheduler_binaries_raise_unavailable(self) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            assert LocalClient().queue_by_ids(["5"]) == {}  # default: no rows
+            with pytest.raises(SchedulerUnavailableError):
+                LocalClient().queue_by_ids(["5"], strict=True)
+
+    def test_strict_failing_squeue_and_sacct_raise_with_detail(self) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            return _completed("", returncode=1, stderr="Unable to contact slurm ctld")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            with pytest.raises(SchedulerUnavailableError) as raised:
+                LocalClient().queue_by_ids(["5"], strict=True)
+        assert "Unable to contact" in raised.value.detail
+
+    def test_strict_invalid_job_id_is_just_no_rows(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed(
+                    "", returncode=1, stderr="slurm_load_jobs error: Invalid job id"
+                )
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            assert LocalClient().queue_by_ids(["5"], strict=True) == {}
+
+    def test_strict_failing_squeue_is_fine_when_accounting_answers(self) -> None:
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                return _completed("", returncode=1, stderr="boom")
+            return _completed("5|COMPLETED|N/A|N/A|0:10|n1\n")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            result = LocalClient().queue_by_ids(["5"], strict=True)
+        assert result["5"].status == "COMPLETED"
 
     def test_range_row_never_answers_for_task_id(self) -> None:
         def fake(cmd: list[str], **_kw: object) -> MagicMock:

@@ -532,7 +532,7 @@ async def wait_for_job(
             job_ops: Any = rt.job_ops  # queue_by_ids is on Client, not the Protocol
 
             def query() -> JobSnapshot | None:
-                snap = job_ops.queue_by_ids([job_id]).get(job_id)
+                snap = job_ops.queue_by_ids([job_id], strict=True).get(job_id)
                 return snap if isinstance(snap, JobSnapshot) else None
 
             outcome = await wait_for_terminal(

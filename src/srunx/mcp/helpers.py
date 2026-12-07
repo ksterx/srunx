@@ -102,6 +102,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     from srunx.common.exceptions import (
         JobNotFoundError,
         SbatchSubmitError,
+        SchedulerUnavailableError,
         SubmissionError,
         TransportError,
         WorkflowValidationError,
@@ -167,6 +168,8 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
             expected=exc.expected,
             recorded=exc.recorded,
         )
+    if isinstance(exc, SchedulerUnavailableError):
+        return unavailable(message, exc.detail or message)
     if isinstance(exc, subprocess.CalledProcessError):
         return unavailable(
             f"{_command_name(exc.cmd)} failed (exit {exc.returncode})",

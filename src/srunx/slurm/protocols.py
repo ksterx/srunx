@@ -200,13 +200,19 @@ class Client(Protocol):
     notification poller wraps invocations in ``anyio.to_thread.run_sync``).
     """
 
-    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
+    def queue_by_ids(
+        self, job_ids: list[str], *, strict: bool = False
+    ) -> dict[str, JobSnapshot]:
         """Return a mapping of ``job_id`` to :class:`JobSnapshot`.
 
         Active jobs are looked up via ``squeue``; jobs that are no longer
         in the queue fall back to ``sacct``. Jobs that cannot be found in
         either source are omitted from the returned dict. An empty
         ``job_ids`` list yields an empty dict.
+
+        ``strict=True`` raises
+        :class:`~srunx.common.exceptions.SchedulerUnavailableError` when the
+        scheduler could not be asked at all, instead of omitting every job.
         """
         ...
 
