@@ -425,6 +425,56 @@ class TestArrayJobIds:
         ):
             LocalClient().cancel("5")
 
+    def test_cancel_many_runs_one_scancel_for_every_id(self) -> None:
+        from srunx.slurm.scancel import CancelOutcome
+
+        stderr = (
+            "scancel: error: Kill job error on job id 2: Invalid job id specified\n"
+        )
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed("", returncode=1, stderr=stderr),
+        ) as run:
+            result = LocalClient().cancel_many(["1", "2", "3_[1-3]"])
+        run.assert_called_once_with(
+            ["scancel", "1", "2", "3_[1-3]"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert result.outcomes == [
+            CancelOutcome("1", "cancelled"),
+            CancelOutcome("2", "not_found", "Invalid job id specified"),
+            CancelOutcome("3_[1-3]", "cancelled"),
+        ]
+
+    def test_cancel_many_with_filters_only(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run", return_value=_completed("")
+        ) as run:
+            result = LocalClient().cancel_many([], name="train", state="pending")
+        assert run.call_args.args[0] == ["scancel", "--name=train", "--state=PENDING"]
+        assert result.outcomes == []
+        assert result.returncode == 0
+
+    def test_cancel_many_without_scancel_binary_fails_every_id(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            side_effect=FileNotFoundError("scancel"),
+        ):
+            result = LocalClient().cancel_many(["1", "2"])
+        assert result.returncode == 127
+        assert [o.status for o in result.outcomes] == ["failed", "failed"]
+
+    def test_cancel_many_rejects_malformed_id_before_running(self) -> None:
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            pytest.raises(ValueError),
+        ):
+            LocalClient().cancel_many(["1", "1; ls"])
+        run.assert_not_called()
+
     def test_submit_parses_parsable_output_as_string(self) -> None:
         job = Job(
             name="t",

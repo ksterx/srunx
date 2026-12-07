@@ -32,6 +32,7 @@ from srunx.domain.job_ids import (
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
 from srunx.slurm.parsing import GPU_TRES_RE
+from srunx.slurm.scancel import ScancelResult, classify_scancel, scancel_argv
 from srunx.utils import get_job_status, job_status_msg
 
 if TYPE_CHECKING:
@@ -506,6 +507,30 @@ class LocalClient:
             if is_invalid_job_id_error(e.stderr):
                 raise JobNotFoundError(f"Job {job_id} not found") from e
             raise
+
+    def cancel_many(
+        self,
+        job_ids: Sequence[str],
+        *,
+        name: str | None = None,
+        state: str | None = None,
+    ) -> ScancelResult:
+        """Cancel *job_ids* (and/or jobs matching the filters) with one ``scancel``.
+
+        Never raises for scancel's answer: each id's outcome is in the result.
+        Raises ``ValueError`` for a malformed id or state before running anything.
+        """
+        argv = scancel_argv(job_ids, name=name, state=state)
+        ids = [normalize_job_id(j) for j in job_ids]
+        logger.info(f"Running {' '.join(argv)}")
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+            returncode, stderr = proc.returncode, proc.stderr or ""
+        except OSError as exc:
+            returncode, stderr = 127, str(exc)
+        return ScancelResult(
+            classify_scancel(ids, returncode, stderr), returncode, stderr
+        )
 
     def queue(self, user: str | None = None, me: bool = False) -> list[BaseJob]:
         """List active jobs.

@@ -76,6 +76,7 @@ from srunx.slurm.clients._ssh_types import (
     SSHMonitorTimeoutError,
     _resolve_monitor_timeout_default,
 )
+from srunx.slurm.scancel import ScancelResult, classify_scancel, scancel_argv
 from srunx.ssh.core.client import SSHSlurmClient
 from srunx.ssh.core.config import (
     ConfigManager,
@@ -878,6 +879,39 @@ class SlurmSSHClient:
                     f"Job {job_id} not found on remote cluster"
                 ) from exc
             raise RemoteCommandError(str(exc)) from exc
+
+    def cancel_many(
+        self,
+        job_ids: Sequence[str],
+        *,
+        name: str | None = None,
+        state: str | None = None,
+    ) -> ScancelResult:
+        """Cancel *job_ids* (and/or jobs matching the filters) with one remote ``scancel``.
+
+        scancel's answer never raises: each id's outcome is in the result.
+        SSH-layer failures raise :class:`TransportError` subclasses, like
+        :meth:`cancel`.
+        """
+        import paramiko
+
+        from srunx.common.exceptions import (
+            TransportAuthError,
+            TransportConnectionError,
+            TransportTimeoutError,
+        )
+
+        argv = scancel_argv(job_ids, name=name, state=state)
+        ids = [normalize_job_id(j) for j in job_ids]
+        try:
+            _stdout, stderr, code = self.run_slurm_command(shlex.join(argv))
+        except paramiko.AuthenticationException as exc:
+            raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
+        except TimeoutError as exc:
+            raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
+        except paramiko.SSHException as exc:
+            raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
+        return ScancelResult(classify_scancel(ids, code, stderr), code, stderr)
 
     def status(self, job_id: str) -> BaseJob:
         """Return a snapshot :class:`BaseJob` for *job_id*.

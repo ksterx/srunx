@@ -7,7 +7,7 @@ downstream consumers can target either transparently.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from srunx.domain import BaseJob, RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
     from srunx.runtime.workflow.control import RunControl
+    from srunx.slurm.scancel import ScancelResult
 
 
 class JobSnapshot(BaseModel):
@@ -146,6 +147,23 @@ class JobOperations(Protocol):
 
     def cancel(self, job_id: str) -> None:
         """Cancel *job_id*. Raises :class:`JobNotFoundError` if unknown."""
+        ...
+
+    def cancel_many(
+        self,
+        job_ids: Sequence[str],
+        *,
+        name: str | None = None,
+        state: str | None = None,
+    ) -> ScancelResult:
+        """Cancel *job_ids* and/or jobs matching ``--name`` / ``--state``.
+
+        One native ``scancel`` call; the result holds one outcome per id
+        (``cancelled`` / ``not_found`` / ``refused`` / ``failed``) and never
+        raises for scancel's own answer. Filters are passed to scancel as is,
+        so it cancels exactly what native ``scancel`` would. Transport failures
+        raise :class:`~srunx.common.exceptions.TransportError` subclasses.
+        """
         ...
 
     def status(self, job_id: str) -> BaseJob:

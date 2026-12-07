@@ -185,3 +185,56 @@ def test_cancel_service_tries_an_unreachable_cluster_once(monkeypatch):
     assert cancelled == []
     assert len(attempts) == 1
     assert "skipped" in warnings[1]
+
+
+class TestCancelMany:
+    @staticmethod
+    def _adapter(answer):
+        commands: list[str] = []
+        adapter = object.__new__(SlurmSSHClient)
+
+        def run(cmd: str):
+            commands.append(cmd)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        adapter.run_slurm_command = run  # type: ignore[method-assign]
+        return adapter, commands
+
+    def test_one_quoted_scancel_for_every_id(self):
+        from srunx.slurm.scancel import CancelOutcome
+
+        stderr = (
+            "scancel: error: Kill job error on job id 2: "
+            "Job/step already completing or completed\n"
+        )
+        adapter, commands = self._adapter(("", stderr, 1))
+        result = adapter.cancel_many(["1", "2", "3_[1-3]"])
+        assert commands == ["scancel 1 2 '3_[1-3]'"]
+        assert result.outcomes == [
+            CancelOutcome("1", "cancelled"),
+            CancelOutcome("2", "refused", "Job/step already completing or completed"),
+            CancelOutcome("3_[1-3]", "cancelled"),
+        ]
+
+    def test_filters_are_quoted(self):
+        adapter, commands = self._adapter(("", "", 0))
+        adapter.cancel_many([], name="my job", state="R")
+        assert commands == ["scancel '--name=my job' --state=R"]
+
+    def test_ssh_failure_is_a_transport_error(self):
+        import paramiko
+
+        from srunx.common.exceptions import TransportConnectionError
+
+        adapter, _ = self._adapter(paramiko.SSHException("reset"))
+        with pytest.raises(TransportConnectionError):
+            adapter.cancel_many(["1"])
+
+    def test_connect_failure_stays_a_connection_error(self, monkeypatch):
+        from srunx.common.exceptions import TransportConnectionError
+
+        client, _ = _unreachable_client(monkeypatch)
+        with pytest.raises(TransportConnectionError):
+            client.cancel_many(["1", "2"])
