@@ -30,6 +30,8 @@ from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
 
 from ..schemas.workflows import WorkflowRunRequest
 from ._submission_common import (
+    MountScriptRejectedError,
+    MountSyncFailedError,
     build_submission_context,
     enforce_shell_script_roots,
     hold_workflow_mounts_web,
@@ -165,10 +167,18 @@ class SweepSubmissionService:
             # Workflow Phase 2 (#135 web parity): rsync each touched
             # mount **once** at dispatch time, even when the sweep
             # expands into many cells targeting the same mount.
-            async with hold_workflow_mounts_web(
-                runner_for_guard.workflow, runner_for_guard, sync_required=True
-            ):
-                pass
+            # No run row exists yet, so there is nothing to mark failed.
+            try:
+                async with hold_workflow_mounts_web(
+                    runner_for_guard.workflow, runner_for_guard, sync_required=True
+                ):
+                    pass
+            except MountScriptRejectedError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except MountSyncFailedError as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"Mount sync failed: {exc}"
+                ) from exc
 
         endpoint_id: int | None = None
         if body.notify and body.endpoint_id is not None:

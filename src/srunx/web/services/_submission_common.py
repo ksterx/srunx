@@ -41,6 +41,16 @@ class MountSyncFailedError(Exception):
     """
 
 
+class MountScriptRejectedError(Exception):
+    """Raised by ``hold_workflow_mounts_web`` before any sync when a job
+    script would run in place but the mount's sync skips it (git-ignored,
+    #266).
+
+    A request error rather than a sync failure: callers return
+    ``HTTPException(422)`` (the non-sweep handler also marks the run failed).
+    """
+
+
 # ── Path resolution ────────────────────────────────────────────────
 
 
@@ -234,8 +244,10 @@ async def hold_workflow_mounts_web(
     it for path translation / submission-context construction. Yields
     ``None`` when no SSH profile is configured (legacy local path).
 
-    Lock acquisition + rsync errors surface as
-    :class:`MountSyncFailedError`. Exceptions raised from the body
+    Lock acquisition + rsync errors, and a git failure while checking for
+    git-ignored scripts, surface as :class:`MountSyncFailedError`; a
+    git-ignored in-place script as :class:`MountScriptRejectedError`.
+    Exceptions raised from the body
     (sbatch failures, render errors) propagate **unchanged** so the
     caller can route them through the existing per-phase ``_fail``
     bookkeeping. Mirrors the CLI exception-scoping rationale (Codex
@@ -246,8 +258,12 @@ async def hold_workflow_mounts_web(
     that opted out of the transfer.
     """
     from srunx.common.config import get_config
-    from srunx.runtime.submission_plan import collect_touched_mounts
+    from srunx.runtime.submission_plan import (
+        GitIgnoredScriptError,
+        collect_touched_mounts,
+    )
     from srunx.ssh.core.config import ConfigManager
+    from srunx.sync.gitignore import GitIgnoreError
     from srunx.sync.lock import SyncLockTimeoutError
     from srunx.sync.service import SyncAbortedError, mount_sync_session
 
@@ -273,7 +289,19 @@ async def hold_workflow_mounts_web(
             return
         profile_name = profile_name or runner.default_project or ""
 
-    mounts = collect_touched_mounts(workflow, profile)
+    # Off the event loop: it renders ShellJobs and asks git which scripts the
+    # sync would skip.
+    resolved_profile = profile
+    try:
+        mounts = await anyio.to_thread.run_sync(
+            lambda: collect_touched_mounts(
+                workflow, resolved_profile, reject_ignored=sync_required
+            )
+        )
+    except GitIgnoredScriptError as exc:
+        raise MountScriptRejectedError(str(exc)) from exc
+    except GitIgnoreError as exc:
+        raise MountSyncFailedError(str(exc)) from exc
     if not mounts:
         yield profile
         return

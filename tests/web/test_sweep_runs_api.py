@@ -551,6 +551,71 @@ class TestDispatchSweepShellJobGuard:
         assert resp.status_code == 202, resp.text
         orch_cls.assert_called_once()
 
+    def _post_sweep_with_mount_hold(
+        self, client: TestClient, tmp_path: Path, name: str, push_skips: Any
+    ) -> tuple[Any, MagicMock, list[str]]:
+        """Run the sweep with the mount hold active (a profile bound) and
+        ``push_skips`` patched; nothing reaches the orchestrator."""
+        from contextlib import contextmanager
+
+        from srunx.web.services import _submission_common
+
+        script = tmp_path / "project" / "train.sh"
+        script.write_text("#!/bin/bash\necho hi\n")
+        self._write_sweep_yaml(tmp_path, name=name, script_path=str(script))
+        profile = _submission_common.get_current_profile()
+        sessions: list[str] = []
+
+        @contextmanager
+        def fake_session(**kwargs: Any) -> Iterator[MagicMock]:
+            sessions.append(kwargs["mount"].name)
+            yield MagicMock(performed=True, warnings=())
+
+        with (
+            patch("srunx.web.sync_utils.get_current_profile", return_value=profile),
+            patch("srunx.sync.service.mount_sync_session", fake_session),
+            patch("srunx.sync.gitignore.push_skips", push_skips),
+            patch("srunx.web.routers.workflows.SweepOrchestrator") as orch_cls,
+        ):
+            resp = client.post(
+                f"/api/workflows/{name}/run",
+                params={"mount": MOUNT},
+                json={"sweep": {"matrix": {"lr": [0.01, 0.1]}, "max_parallel": 2}},
+            )
+        return resp, orch_cls, sessions
+
+    def test_gitignored_script_is_a_422(self, client: TestClient, tmp_path: Path):
+        """#266: the sweep's one sync would never upload the script."""
+        resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
+            client, tmp_path, "ignored-sweep", lambda *a: True
+        )
+        assert resp.status_code == 422, resp.text
+        assert "git-ignored" in resp.json()["detail"]
+        assert sessions == []
+        orch_cls.assert_not_called()
+
+    def test_git_failure_is_a_502(self, client: TestClient, tmp_path: Path):
+        from srunx.sync.gitignore import GitIgnoreError
+
+        def boom(*_a: object) -> bool:
+            raise GitIgnoreError("git ls-files failed")
+
+        resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
+            client, tmp_path, "git-fail-sweep", boom
+        )
+        assert resp.status_code == 502, resp.text
+        assert "Mount sync failed" in resp.json()["detail"]
+        assert sessions == []
+        orch_cls.assert_not_called()
+
+    def test_hold_runs_when_nothing_is_ignored(self, client: TestClient, tmp_path):
+        """Control: the same setup reaches the sync and the orchestrator."""
+        resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
+            client, tmp_path, "clean-sweep", lambda *a: False
+        )
+        assert sessions == [MOUNT]
+        orch_cls.assert_called_once()
+
 
 class TestSweepRunsReadAPI:
     def _seed_sweep(self, *, name: str = "wf") -> int:
