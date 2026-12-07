@@ -151,6 +151,7 @@ def scancel(
                 "Job IDs to cancel: 123 (a whole array), array task 123_4, "
                 "range 123_[1-3]. Several are sent to one scancel per cluster."
             ),
+            metavar="JOB_IDS",
             show_default=False,
         ),
     ] = None,
