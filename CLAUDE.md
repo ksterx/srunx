@@ -205,22 +205,29 @@ name containing a line break, fails the push with nothing sent. See
   real run; previews (`--dry-run`, `inspect_mount`) and the `max_delete` count
   show the protected result. A pull with `--delete` protects the local ignored
   paths the same way (they never reach the cluster); ignored remote content is
-  still pulled.
+  still pulled. A protected directory is not descended into, so a parent kept
+  for an ignored file also keeps its other cluster-only contents (`logs/other.txt`
+  stays next to a protected `logs/run.env` when `logs/` is gone locally).
 - **Copies uploaded before this filter existed stay on the cluster** (an old
   `.env`, a venv): they are excluded now, so no sync reports, overwrites or
   mirrors them away. Delete them on the cluster by hand; the `cluster sync`
   summary says so whenever something is skipped.
 - **A git-ignored job script is refused** (`sbatch` exit 2 incl. `--dry-run`,
-  `flow run` exit 2, MCP `usage_error`) when it would run in place from a
+  `flow run` exit 2, MCP `usage_error`, Web workflow and sweep runs HTTP 422
+  with the run marked failed) when it would run in place from a
   synced mount with the filter on: the sync never uploads it, so the cluster
   would run a stale copy. Un-ignore it (`git add -f`) or set `gitignore = false`
   on the mount. A workflow ShellJob whose Jinja render changes the script is
-  uploaded as a rendered copy and is not refused.
+  uploaded as a rendered copy and is not refused. A run that does not sync
+  (`--no-sync` on `sbatch` / `flow run`, MCP `sync=False`) is not refused
+  either: nothing is pushed, so the cluster's copy is used as is, as for a
+  `sync = false` mount.
 - **A mount whose root is itself git-ignored** (e.g. an extra `data/` mount
   when `data/` is in `.gitignore`) is not filtered — git only reports the root
   as ignored, and excluding it would send nothing. `cluster sync` and the
   auto-sync notice say so; use the mount's `exclude` for files that must stay
-  local.
+  local. Its scripts are uploaded, so they are not refused, and a `--delete`
+  push mirrors it without protecting anything.
 
 Setting: mount `gitignore`, else the project's `[clusters.<c>] gitignore`
 (root mount only; also allowed in the user's `[projects.<name>.clusters.<c>]`),
