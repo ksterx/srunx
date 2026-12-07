@@ -187,6 +187,33 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     return err(message, code="internal_error")
 
 
+def require_approved(
+    cluster: str, local: str, remote: str, *, approve_new_target: bool
+) -> None:
+    """Refuse a first sync to an unapproved target; never prompts.
+
+    MCP has no terminal to ask on, so unlike :func:`srunx.sync.approval.
+    ensure_approved` this never reaches ``typer.confirm``: an unapproved target
+    raises :class:`~srunx.sync.approval.SyncNotApprovedError` (``needs_approval``)
+    unless the caller passed ``approve_new_target``, in which case the target is
+    recorded as approved. Call it before anything is transferred.
+    """
+    from srunx.sync import approval
+
+    if approval.is_approved(cluster, remote):
+        return
+    if approve_new_target:
+        approval.approve(cluster, remote)
+        return
+    raise approval.SyncNotApprovedError(
+        f"First sync to {cluster}:{remote} needs approval. "
+        "Ask the user, then call again with approve_new_target=True.",
+        cluster=cluster,
+        local=local,
+        remote=remote,
+    )
+
+
 def mount_busy(profile: str, mount: str) -> dict[str, Any] | None:
     """``mount_busy`` error when a background run in this server holds the mount.
 

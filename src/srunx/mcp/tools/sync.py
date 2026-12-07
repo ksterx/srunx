@@ -39,7 +39,13 @@ from dataclasses import replace
 from typing import Any
 
 from srunx.mcp.app import blocking_tool
-from srunx.mcp.helpers import err, error_from_exception, mount_busy, ok
+from srunx.mcp.helpers import (
+    err,
+    error_from_exception,
+    mount_busy,
+    ok,
+    require_approved,
+)
 from srunx.sync.rsync import unescape_rsync_path
 
 # rsync's ``--itemize-changes`` marks a removal with the literal pseudo-flag
@@ -542,14 +548,11 @@ def sync_files(
         if busy is not None:
             return busy
         if not dry_run and not pull:
-            from srunx.sync.approval import ensure_approved
-
-            # Non-interactive: raises unless already approved or approved now.
-            ensure_approved(
+            require_approved(
                 pname,
                 mount_cfg.local,
                 mount_cfg.remote,
-                assume_yes=approve_new_target,
+                approve_new_target=approve_new_target,
             )
         rsync = build_rsync_client(profile)
         timeout = get_config().sync.lock_timeout_seconds

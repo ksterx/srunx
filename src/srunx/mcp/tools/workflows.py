@@ -28,6 +28,7 @@ from srunx.mcp.helpers import (
     ok,
     reject_python_in_workflow,
     reject_python_prefix,
+    require_approved,
 )
 from srunx.runtime.workflow.background import BackgroundRun
 from srunx.runtime.workflow.control import RunControl, RunKind
@@ -558,22 +559,17 @@ def _require_workflow_sync_approval(
     ``mount_sync_session`` would otherwise ask interactively when stdin is a
     terminal; checking first keeps that branch unreachable from MCP.
     """
-    from srunx.sync import approval
-    from srunx.sync.errors import SyncNotApprovedError
-
-    if not sync_required or approve_new_target:
+    if not sync_required:
         return
     for mount in mounts:
         if not mount.sync:  # shared storage: translated, never rsynced
             continue
-        if not approval.is_approved(rt.profile_name, mount.remote):
-            raise SyncNotApprovedError(
-                f"First sync to {rt.profile_name}:{mount.remote} needs approval. "
-                "Ask the user, then call again with approve_new_target=True.",
-                cluster=rt.profile_name,
-                local=mount.local,
-                remote=mount.remote,
-            )
+        require_approved(
+            rt.profile_name,
+            mount.local,
+            mount.remote,
+            approve_new_target=approve_new_target,
+        )
 
 
 def _close_transport(rt: Any, close: Any) -> None:

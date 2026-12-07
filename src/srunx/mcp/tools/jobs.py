@@ -26,6 +26,7 @@ from srunx.mcp.helpers import (
     job_to_dict,
     mount_busy,
     ok,
+    require_approved,
     validate_job_id,
 )
 from srunx.mcp.transport import mcp_transport, open_mcp_transport
@@ -42,7 +43,6 @@ from srunx.slurm.queue_filters import (
 )
 from srunx.slurm.waits import MAX_WAIT_SECONDS, wait_for_terminal
 from srunx.sync import approval
-from srunx.sync.errors import SyncNotApprovedError
 from srunx.transport import slurm_runner_for
 
 logger = get_logger(__name__)
@@ -248,15 +248,11 @@ def _require_sync_approval(
     mount = plan.in_place_mount
     if mount is None or not plan.sync_required:
         return
-    profile_name = rt.profile_name or plan.cluster_name
-    if approval.is_approved(profile_name, mount.remote) or approve_new_target:
-        return
-    raise SyncNotApprovedError(
-        f"First sync to {profile_name}:{mount.remote} needs approval. "
-        "Ask the user, then call again with approve_new_target=True.",
-        cluster=profile_name,
-        local=mount.local,
-        remote=mount.remote,
+    require_approved(
+        rt.profile_name or plan.cluster_name,
+        mount.local,
+        mount.remote,
+        approve_new_target=approve_new_target,
     )
 
 

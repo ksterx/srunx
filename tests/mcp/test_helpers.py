@@ -342,3 +342,41 @@ class TestRejectPythonInWorkflow:
         r = error_from_exception(PythonPrefixError("m", path="x[1]"))
         assert r["error_code"] == "usage_error"
         assert r["path"] == "x[1]"
+
+
+class TestRequireApproved:
+    """One non-interactive approval check shared by every MCP sync path."""
+
+    def test_unapproved_raises_with_mcp_wording_and_never_prompts(self, monkeypatch):
+        from srunx.mcp.helpers import require_approved
+        from srunx.sync.approval import SyncNotApprovedError
+
+        confirm = MagicMock(return_value=True)
+        monkeypatch.setattr("typer.confirm", confirm)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        with pytest.raises(SyncNotApprovedError) as raised:
+            require_approved("c1", "/l", "/r", approve_new_target=False)
+        message = str(raised.value)
+        assert "approve_new_target=True" in message
+        assert "--yes" not in message and "interactively" not in message
+        assert (raised.value.cluster, raised.value.local, raised.value.remote) == (
+            "c1",
+            "/l",
+            "/r",
+        )
+        confirm.assert_not_called()
+
+    def test_flag_approves_and_records_the_target(self):
+        from srunx.mcp.helpers import require_approved
+        from srunx.sync import approval
+
+        require_approved("c1", "/l", "/r", approve_new_target=True)
+        assert approval.is_approved("c1", "/r")
+        require_approved("c1", "/l", "/r", approve_new_target=False)
+
+    def test_already_approved_passes_without_the_flag(self):
+        from srunx.mcp.helpers import require_approved
+        from srunx.sync import approval
+
+        approval.approve("c2", "/r2")
+        require_approved("c2", "/l", "/r2", approve_new_target=False)
