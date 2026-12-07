@@ -120,3 +120,95 @@ class TestWatchResourcesSsh:
         result, _ = self._invoke(rt)
         assert result.exit_code == 1
         assert "ssh down" in result.output
+
+
+class TestWatchSinfoDenied:
+    """#256: watch commands on a cluster that denies sinfo."""
+
+    WEBHOOK = "https://hooks.slack.com/services/T000/B000/XXXX"
+
+    @staticmethod
+    def _denied(cluster: str | None = "dgx"):
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        return SchedulerCommandDeniedError(
+            "sinfo", cluster=cluster, detail="/usr/bin/sinfo: Permission denied"
+        )
+
+    def test_watch_resources_ssh_denied_exits_1(self) -> None:
+        rt = TestWatchResourcesSsh._rt(gpus_available=0)
+        rt.label = "dgx"
+        rt.job_ops.get_cluster_snapshot.side_effect = self._denied()
+        result, _ = TestWatchResourcesSsh()._invoke(rt)
+        assert result.exit_code == 1
+        out = " ".join(result.output.split())
+        assert "'sinfo' is denied to your user on cluster 'dgx'" in out
+
+    def test_watch_resources_local_denied_names_cluster(self) -> None:
+        with patch(
+            "subprocess.run",
+            side_effect=PermissionError(13, "Permission denied", "sinfo"),
+        ):
+            result = CliRunner().invoke(
+                app, ["watch", "resources", "--min-gpus", "1", "--cluster", "local"]
+            )
+        assert result.exit_code == 1
+        out = " ".join(result.output.split())
+        assert "'sinfo' is denied to your user on cluster 'local'" in out
+
+    def test_watch_cluster_denied_exits_1_with_include_hint(self) -> None:
+        from contextlib import contextmanager
+
+        rt = MagicMock()
+        rt.transport_type = "local"
+        rt.label = "local"
+
+        @contextmanager
+        def fake_resolve(**kwargs):
+            yield rt
+
+        with (
+            patch("srunx.cli.watch.resolve_transport", fake_resolve),
+            patch("srunx.cli.watch.ScheduledReporter") as reporter_cls,
+        ):
+            reporter_cls.return_value.run.side_effect = self._denied(cluster=None)
+            result = CliRunner().invoke(
+                app,
+                ["watch", "cluster", "--schedule", "1h", "--notify", self.WEBHOOK],
+            )
+        assert result.exit_code == 1
+        out = " ".join(result.output.split())
+        assert "'sinfo' is denied to your user on cluster 'local'" in out
+        assert "--include jobs,user,running" in out
+        assert "resource_source" in reporter_cls.call_args.kwargs
+
+    def test_watch_cluster_passes_ssh_resource_source(self) -> None:
+        from contextlib import contextmanager
+
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        rt.label = "dgx"
+
+        @contextmanager
+        def fake_resolve(**kwargs):
+            yield rt
+
+        with (
+            patch("srunx.cli.watch.resolve_transport", fake_resolve),
+            patch("srunx.cli.watch.ScheduledReporter") as reporter_cls,
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "watch",
+                    "cluster",
+                    "--schedule",
+                    "1h",
+                    "--notify",
+                    self.WEBHOOK,
+                    "--cluster",
+                    "dgx",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert reporter_cls.call_args.kwargs["resource_source"] is not None

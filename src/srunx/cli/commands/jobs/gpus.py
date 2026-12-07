@@ -46,6 +46,7 @@ def gpus(
     from typing import cast
 
     from srunx.cli._helpers.transport import resolve_transport
+    from srunx.common.exceptions import SchedulerCommandDeniedError
     from srunx.observability.monitoring.resource_monitor import ResourceMonitor
     from srunx.observability.monitoring.resource_source import (
         ResourceSource,
@@ -62,7 +63,11 @@ def gpus(
                 source = SSHAdapterResourceSource(lambda: adapter)
 
             monitor = ResourceMonitor(min_gpus=0, partition=partition, source=source)
-            snapshot = monitor.get_partition_resources()
+            try:
+                snapshot = monitor.get_partition_resources()
+            except SchedulerCommandDeniedError as e:
+                e.cluster = e.cluster or rt.label
+                raise
 
         if format == "json":
             data = {

@@ -14,6 +14,7 @@ from srunx.cli._helpers.transport import (
     resolve_transport_source,
 )
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.observability.monitoring.job_monitor import JobMonitor
 from srunx.observability.monitoring.resource_monitor import ResourceMonitor
 from srunx.observability.monitoring.resource_source import (
@@ -307,7 +308,7 @@ def watch_resources(
         notify_on_change=continuous or bool(notify),
     )
 
-    def run(source: ResourceSource | None) -> None:
+    def run(source: ResourceSource | None, label: str) -> None:
         resource_monitor = ResourceMonitor(
             min_gpus=min_gpus,
             partition=partition,
@@ -336,12 +337,14 @@ def watch_resources(
             console.print("\n[yellow]Watching stopped by user[/yellow]")
             sys.exit(0)
         except Exception as e:
+            if isinstance(e, SchedulerCommandDeniedError):
+                e.cluster = e.cluster or label
             console.print(f"[red]Error: {e}[/red]")
             sys.exit(1)
 
     if transport == "ssh":
         with resolve_transport(cluster=cluster, quiet=quiet) as rt:
-            run(resource_source_for(rt))
+            run(resource_source_for(rt), rt.label)
         return
 
     emit_transport_banner(
@@ -350,7 +353,7 @@ def watch_resources(
         quiet=quiet,
         transport="local",
     )
-    run(None)
+    run(None, cluster or "local")
 
 
 @watch_app.command("cluster")
@@ -440,8 +443,14 @@ def watch_cluster(
                 console.print(f"[red]Invalid webhook URL: {e}[/red]")
                 sys.exit(1)
 
-            # Create and run reporter
-            reporter = ScheduledReporter(cast(Slurm, rt.job_ops), callback, config)
+            # Create and run reporter. SSH clusters read the resources
+            # section through their adapter, not the local ``sinfo``.
+            reporter = ScheduledReporter(
+                cast(Slurm, rt.job_ops),
+                callback,
+                config,
+                resource_source=resource_source_for(rt),
+            )
 
             # Display startup info
             info_table = Table(show_header=False, box=None, padding=(0, 2))
@@ -465,8 +474,19 @@ def watch_cluster(
             console.print()
 
             # Run reporter (blocking)
-            reporter.run()
+            try:
+                reporter.run()
+            except SchedulerCommandDeniedError as e:
+                e.cluster = e.cluster or rt.label
+                raise
 
+    except SchedulerCommandDeniedError as e:
+        console.print(f"[red]❌ Error: {e}[/red]")
+        if e.command == "sinfo" and "resources" in include_list:
+            console.print(
+                "Leave out the resources section, e.g. --include jobs,user,running"
+            )
+        sys.exit(1)
     except ValueError as e:
         console.print(f"[red]❌ Configuration error: {e}[/red]")
         sys.exit(1)

@@ -245,3 +245,60 @@ class TestParseTimeframeToDelta:
     def test_rejects_invalid(self, bad):
         with pytest.raises(ValueError):
             ScheduledReporter._parse_timeframe_to_delta(bad)
+
+
+class TestResourcesSectionSinfoDenied:
+    """#256: the resources section on a cluster that denies sinfo."""
+
+    @staticmethod
+    def _reporter(source=None) -> ScheduledReporter:
+        config = ReportConfig(schedule="1h", include=["resources"])
+        return ScheduledReporter(
+            client=MagicMock(),
+            callback=MagicMock(),
+            config=config,
+            resource_source=source,
+        )
+
+    @staticmethod
+    def _denied_source() -> MagicMock:
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        source = MagicMock()
+        source.get_snapshot.side_effect = SchedulerCommandDeniedError(
+            "sinfo", cluster="prod"
+        )
+        return source
+
+    def test_resource_source_is_used(self) -> None:
+        from srunx.observability.monitoring.types import ResourceSnapshot
+
+        source = MagicMock()
+        source.get_snapshot.return_value = ResourceSnapshot(
+            partition=None,
+            total_gpus=8,
+            gpus_in_use=2,
+            gpus_available=6,
+            jobs_running=1,
+            nodes_total=2,
+            nodes_idle=1,
+            nodes_down=0,
+        )
+        with patch("subprocess.run", side_effect=AssertionError("no local sinfo")):
+            stats = self._reporter(source)._get_resource_stats()
+        assert stats.gpus_available == 6
+        source.get_snapshot.assert_called_once_with(None)
+
+    def test_scheduled_report_logs_and_continues(self) -> None:
+        reporter = self._reporter(self._denied_source())
+        assert reporter._generate_and_send_report() is False
+        reporter.callback.on_scheduled_report.assert_not_called()  # type: ignore[attr-defined]
+
+    def test_initial_report_raises_before_scheduling(self) -> None:
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        reporter = self._reporter(self._denied_source())
+        reporter.scheduler = MagicMock()
+        with pytest.raises(SchedulerCommandDeniedError):
+            reporter.run()
+        reporter.scheduler.start.assert_not_called()
