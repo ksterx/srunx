@@ -242,6 +242,9 @@ def record_refreshed_states(
     the poller's own older observation, and a transition stored here would
     stop the poller from emitting the watch's notification.
 
+    When the status is unchanged a stored duration is never made smaller
+    (two refreshes that read the same row can finish in either order).
+
     A write updates the ``jobs`` row (status, start / end, duration) and
     appends a ``poller`` transition when the status changed: the refresh is a
     one-shot poll of the scheduler, the same kind of observation the
@@ -292,6 +295,17 @@ def record_refreshed_states(
                             "duration_seconds": row["duration_secs"],
                         }
                         continue
+                    duration = snap.duration_secs
+                    stored_duration = row["duration_secs"]
+                    if (
+                        snap.status == stored
+                        and duration is not None
+                        and stored_duration is not None
+                        and duration < stored_duration
+                    ):
+                        # Same status, smaller duration: an older answer
+                        # written after a newer one. Keep the larger value.
+                        duration = None
                     latest = transitions.latest_for_job(
                         job_id, scheduler_key=scheduler_key
                     )
@@ -310,7 +324,7 @@ def record_refreshed_states(
                         scheduler_key=scheduler_key,
                         started_at=utc_iso(snap.started_at),
                         completed_at=utc_iso(snap.completed_at),
-                        duration_secs=snap.duration_secs,
+                        duration_secs=duration,
                     )
         return kept
     except Exception as exc:  # noqa: BLE001 — best-effort

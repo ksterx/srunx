@@ -369,6 +369,45 @@ class TestRecordRefreshedStates:
         latest = self._latest("900")
         assert latest is not None and latest.to_status == newer
 
+    def test_same_status_never_moves_duration_backwards(self, _isolated_db):
+        """Two refreshes both read RUNNING; the stale one writes last."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 902))
+        record_refreshed_states(
+            "local", {"902": ("PENDING", JobSnapshot(status="RUNNING"))}
+        )
+        record_refreshed_states(
+            "local",
+            {"902": ("RUNNING", JobSnapshot(status="RUNNING", duration_secs=300))},
+        )
+        record_refreshed_states(
+            "local",
+            {"902": ("RUNNING", JobSnapshot(status="RUNNING", duration_secs=120))},
+        )
+
+        row = list_recent_jobs(job_ids=["902"])[0]
+        assert (row["status"], row["duration_seconds"]) == ("RUNNING", 300)
+
+    def test_status_change_still_writes_its_duration(self, _isolated_db):
+        """A new status (e.g. requeued and running again) is a new observation."""
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 903))
+        record_refreshed_states(
+            "local",
+            {"903": ("PENDING", JobSnapshot(status="RUNNING", duration_secs=300))},
+        )
+        record_refreshed_states(
+            "local",
+            {"903": ("RUNNING", JobSnapshot(status="REQUEUED", duration_secs=0))},
+        )
+
+        row = list_recent_jobs(job_ids=["903"])[0]
+        assert (row["status"], row["duration_seconds"]) == ("REQUEUED", 0)
+
     def test_terminal_row_is_never_overwritten(self, _isolated_db):
         from srunx.observability.storage.cli_helpers import record_refreshed_states
         from srunx.observability.storage.connection import initialized_connection

@@ -86,10 +86,18 @@ def aggregate_parent_state(
     worst = min(rows, key=lambda r: _severity_index(r.status))
     starts = [r.started_at for r in rows if r.started_at is not None]
     ends = [r.completed_at for r in rows if r.completed_at is not None]
+    # First task start to last task end, only when every task has both times
+    # (a task cancelled before it started has no start, so the span would be
+    # a guess). A parent still active gets no duration at all above: an
+    # elapsed-so-far would need the cluster's clock.
+    duration: int | None = None
+    if starts and len(starts) == len(rows) and len(ends) == len(rows):
+        duration = int((max(ends) - min(starts)).total_seconds())
     return JobSnapshot(
         status=worst.status,
         started_at=min(starts) if starts else None,
         completed_at=max(ends) if ends else None,
+        duration_secs=duration,
     )
 
 

@@ -95,6 +95,8 @@ class TestQueryJobStates:
         )
         result = query_job_states(run, ["50"])
         assert result["50"].status == "FAILED"
+        # First task start to last task end.
+        assert result["50"].duration_secs == 20
 
     def test_array_parent_with_pending_range_is_pending(self) -> None:
         from srunx.slurm.accounting import query_job_states
