@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import yaml
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -19,6 +20,7 @@ from srunx.runtime.sweep.reconciler import (
     ExecutorFactoryBundle,
     ExecutorFactoryProvider,
 )
+from srunx.runtime.workflow.runner import executor_pool_size
 from srunx.slurm.clients.ssh import SlurmSSHClient
 from srunx.slurm.ssh_executor import SlurmSSHExecutorPool
 from srunx.ssh.core.config import MountConfig
@@ -101,6 +103,22 @@ def _print_ui_banner(
     )
 
 
+def _workflow_job_count(sweep: SweepRun) -> int:
+    """Jobs in the sweep's workflow file (the per-run cap when it is unreadable)."""
+    from srunx.runtime.workflow.runner import MAX_PARALLEL_JOBS
+
+    if sweep.workflow_yaml_path:
+        try:
+            with open(sweep.workflow_yaml_path, encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+            jobs = data.get("jobs") if isinstance(data, dict) else None
+            if isinstance(jobs, list):
+                return len(jobs)
+        except (OSError, yaml.YAMLError):
+            pass
+    return MAX_PARALLEL_JOBS
+
+
 def _build_web_executor_factory_provider() -> ExecutorFactoryProvider:
     """Return a :data:`ExecutorFactoryProvider` for Web/MCP-originated sweeps.
 
@@ -111,11 +129,6 @@ def _build_web_executor_factory_provider() -> ExecutorFactoryProvider:
     than being sent to a default cluster. CLI-originated sweeps return
     ``None`` (local :class:`Slurm` executor, as ``srunx flow`` does).
     """
-    try:
-        pool_size = max(1, int(os.environ.get("SRUNX_SSH_POOL_SIZE", "4")))
-    except ValueError:
-        pool_size = 4
-    pool_size = min(pool_size, 8)
 
     def provider(sweep: SweepRun) -> ExecutorFactoryBundle | None:
         if sweep.submission_source == "cli":
@@ -135,7 +148,15 @@ def _build_web_executor_factory_provider() -> ExecutorFactoryProvider:
         except (ValueError, ConfigError) as exc:
             raise SweepRecoveryRefused(str(exc)) from exc
         mounts: tuple[MountConfig, ...] = tuple(spec.mounts)
-        pool = SlurmSSHExecutorPool(spec, callbacks=[], size=pool_size)
+        # Same sizing as a new sweep: one pooled client per job each running
+        # cell monitors at once.
+        pool = SlurmSSHExecutorPool(
+            spec,
+            callbacks=[],
+            size=executor_pool_size(
+                _workflow_job_count(sweep), parallel_runs=sweep.max_parallel
+            ),
+        )
         context = SubmissionRenderContext(
             mount_name=None,
             mounts=mounts,
