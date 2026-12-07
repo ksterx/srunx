@@ -91,6 +91,65 @@ class SchedulerUnavailableError(RuntimeError):
         self.detail = detail
 
 
+# Commands whose denial makes every capacity view (GPU / partition / node
+# state) impossible: srunx reads cluster capacity only through ``sinfo``.
+_CAPACITY_COMMANDS = frozenset({"sinfo"})
+
+
+class SchedulerCommandDeniedError(SchedulerUnavailableError):
+    """The cluster refuses to run a SLURM command for this user.
+
+    For example ``/usr/bin/sinfo: Permission denied`` (the shell exits 126)
+    or SLURM's own ``Access/permission denied``. Unlike a controller outage,
+    retrying does not help. ``cluster`` may be filled in by the caller that
+    knows the cluster name; the message is built from the current fields.
+    """
+
+    def __init__(
+        self, command: str, *, cluster: str | None = None, detail: str = ""
+    ) -> None:
+        super().__init__(command, detail=detail)
+        self.command = command
+        self.cluster = cluster
+
+    def __str__(self) -> str:
+        where = f"cluster '{self.cluster}'" if self.cluster else "this cluster"
+        message = f"'{self.command}' is denied to your user on {where}"
+        if self.detail:
+            message += f" ({self.detail})"
+        message += "."
+        if self.command in _CAPACITY_COMMANDS:
+            message += (
+                " GPU and partition views (gpus, sinfo, resource watches and"
+                " reports) cannot work on this cluster;"
+                " squeue- and sacct-based commands still work."
+            )
+        return message
+
+
+def denied_reason(command: str, output: str, exit_code: int | None) -> str | None:
+    """The line saying *command* was refused to the user, or ``None``.
+
+    A denial is exit 126 (the shell found the file but cannot execute it),
+    SLURM's ``Access/permission denied``, or a ``Permission denied`` line that
+    names *command*. Other ``Permission denied`` lines (e.g. a login profile
+    sourcing an unreadable file) do not count: the command itself may have
+    failed for another reason.
+    """
+    if exit_code == 0:
+        return None
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in lines:
+        lowered = line.lower()
+        if "access/permission denied" in lowered or (
+            "permission denied" in lowered and command.lower() in lowered
+        ):
+            return line[:300]
+    if exit_code == 126:
+        return lines[-1][:300] if lines else "exit 126 (command not executable)"
+    return None
+
+
 class JobNotFoundError(Exception):
     """Job ID does not exist on the target SLURM cluster.
 

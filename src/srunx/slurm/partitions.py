@@ -17,6 +17,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from srunx.common.exceptions import SchedulerCommandDeniedError, denied_reason
+
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
 
@@ -95,27 +97,48 @@ def parse_sinfo_partition_rows(stdout: str) -> list[PartitionRow]:
     return rows
 
 
+def run_sinfo_local(args: list[str], *, timeout: float = 30.0) -> str:
+    """Run local ``sinfo`` with *args* and return its stdout.
+
+    Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
+    when this user may not run ``sinfo`` (the binary is not executable, or
+    a site wrapper refuses it). Other failures propagate unchanged
+    (:class:`subprocess.CalledProcessError` / :class:`FileNotFoundError` /
+    :class:`subprocess.TimeoutExpired`).
+    """
+    try:
+        result = subprocess.run(
+            ["sinfo", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+        )
+    except PermissionError as exc:
+        raise SchedulerCommandDeniedError(
+            "sinfo", detail=f"{exc.filename or 'sinfo'}: {exc.strerror}"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        reason = denied_reason("sinfo", exc.stderr or "", exc.returncode)
+        if reason is None:
+            raise
+        raise SchedulerCommandDeniedError("sinfo", detail=reason) from exc
+    return result.stdout
+
+
 def fetch_sinfo_rows_local(
     partition: str | None = None, *, timeout: float = 30.0
 ) -> list[PartitionRow]:
     """Run local ``sinfo`` and return parsed partition rows.
 
-    Raises the underlying :class:`subprocess.CalledProcessError` /
-    :class:`FileNotFoundError` / :class:`subprocess.TimeoutExpired`
-    so the CLI layer can render a transport-appropriate error message
-    (consistent with the rest of ``srunx.cli.commands.jobs``).
+    Raises what :func:`run_sinfo_local` raises so the CLI layer can render
+    a transport-appropriate error message (consistent with the rest of
+    ``srunx.cli.commands.jobs``).
     """
-    cmd = ["sinfo", *_SINFO_ARGS]
+    args = list(_SINFO_ARGS)
     if partition:
-        cmd += ["-p", partition]
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=True,
-    )
-    return parse_sinfo_partition_rows(result.stdout)
+        args += ["-p", partition]
+    return parse_sinfo_partition_rows(run_sinfo_local(args, timeout=timeout))
 
 
 def fetch_sinfo_rows_ssh(

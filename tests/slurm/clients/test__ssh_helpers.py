@@ -1,0 +1,51 @@
+"""Tests for ``srunx.slurm.clients._ssh_helpers._run_slurm_cmd``.
+
+The fake client returns what a cluster that denies ``sinfo`` returns over
+SSH: the shell's ``Permission denied`` line and exit 126.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from srunx.common.exceptions import SchedulerCommandDeniedError
+from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd
+
+DENIED_STDERR = "bash: line 1: /usr/bin/sinfo: Permission denied\n"
+
+
+def fake_client(
+    stdout: str = "", stderr: str = "", exit_code: int = 0, profile: str = "gmo"
+) -> MagicMock:
+    client = MagicMock()
+    client._profile_name = profile
+    client._client.slurm.execute_slurm_command.return_value = (
+        stdout,
+        stderr,
+        exit_code,
+    )
+    return client
+
+
+class TestRunSlurmCmd:
+    def test_returns_stdout(self) -> None:
+        assert _run_slurm_cmd(fake_client(stdout="ok\n"), "squeue") == "ok\n"
+
+    def test_denied_command_raises_typed_error(self) -> None:
+        client = fake_client(stderr=DENIED_STDERR, exit_code=126)
+        with pytest.raises(SchedulerCommandDeniedError) as info:
+            _run_slurm_cmd(client, "sinfo -o '%P' --noheader")
+        exc = info.value
+        assert exc.command == "sinfo"
+        assert exc.cluster == "gmo"
+        assert exc.detail == DENIED_STDERR.strip()
+        assert "'sinfo' is denied to your user on cluster 'gmo'" in str(exc)
+
+    def test_other_failure_stays_runtime_error(self) -> None:
+        client = fake_client(stderr="sinfo: error: timeout\n", exit_code=1)
+        with pytest.raises(RuntimeError) as info:
+            _run_slurm_cmd(client, "sinfo -o '%P' --noheader")
+        assert not isinstance(info.value, SchedulerCommandDeniedError)
+        assert "Remote command failed (1)" in str(info.value)

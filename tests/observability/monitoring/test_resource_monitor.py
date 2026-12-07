@@ -465,6 +465,39 @@ class TestResourceMonitor:
         assert total_gpus == 0
 
 
+class TestResourceMonitorSinfoDenied:
+    """#256: a denied ``sinfo`` raises even when the monitor is tolerant.
+
+    Reporting zeros would read as "this cluster has no GPUs" on every poll.
+    """
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_unexecutable_sinfo_raises(self, strict):
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        with (
+            patch(
+                "subprocess.run",
+                side_effect=PermissionError(13, "Permission denied", "sinfo"),
+            ),
+            pytest.raises(SchedulerCommandDeniedError) as info,
+        ):
+            ResourceMonitor(min_gpus=1, strict=strict).get_partition_resources()
+        assert info.value.command == "sinfo"
+
+    def test_wrapper_refusal_raises_when_not_strict(self):
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        err = subprocess.CalledProcessError(
+            1, ["sinfo"], stderr="sinfo: Permission denied\n"
+        )
+        with (
+            patch("subprocess.run", side_effect=err),
+            pytest.raises(SchedulerCommandDeniedError),
+        ):
+            ResourceMonitor(min_gpus=1)._get_node_stats()
+
+
 class TestResourceMonitorSourceInjection:
     """Regression: injecting a ``ResourceSource`` bypasses subprocess.
 
