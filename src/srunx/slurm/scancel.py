@@ -14,9 +14,19 @@ printed through ``src/common/log.c``:
 
 * ``not_found`` / ``refused`` - an error line names the id (``Invalid job id``
   / any other reason, e.g. already finished or not your job);
-* ``cancelled`` - a ``Terminating`` line names the id and no error line does;
+* ``cancelled`` - a ``Terminating`` line names the id, no error line does, and
+  scancel ran to completion;
 * ``unknown`` - scancel confirmed nothing for the id (controller unreachable,
-  ``scancel`` missing, an id it never reported).
+  ``scancel`` missing, an id it never reported, or scancel did not finish).
+
+The exit status does not tell whether scancel finished: scancel exits with the
+low 8 bits of the worst Slurm errno it met (``Access/permission denied``, 2002,
+gives 210), so any value is possible after a normal run. Completion is decided
+separately: locally a negative return code (killed by a signal) means it did
+not finish; over SSH the remote shell prints :data:`SCANCEL_EXIT_MARKER` after
+scancel returns, and a missing marker means it did not finish. A scancel
+killed while its shell survives (exit 128+n) still looks finished; that gap
+is accepted.
 
 A line naming an array task (``5_2``, as ``scancel --ctld`` reports them)
 belongs to the only requested id with the same base (``5`` or ``5_[1-3]``).
@@ -29,6 +39,7 @@ needs Slurm 22.05; ``--user`` with a numeric uid is what ``--me`` sends).
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -60,27 +71,16 @@ _UID_RE = re.compile(r"\d+")
 # ``SLURM_CLUSTERS`` picks the clusters scancel acts on (opt.c ``_opt_env``),
 # so an inherited ``a,b`` would cancel on ``b`` too; ``SCANCEL_*`` add filters
 # (NAME, USER, STATE, ...) or change behaviour (INTERACTIVE prompts, BATCH,
-# FULL, CTLD, ...). Every name read by opt.c from 20.11 through master:
-SCANCEL_ENV_VARS = (
-    "SLURM_CLUSTERS",
-    "SCANCEL_ACCOUNT",
-    "SCANCEL_BATCH",
-    "SCANCEL_CRON",
-    "SCANCEL_CTLD",
-    "SCANCEL_FULL",
-    "SCANCEL_HURRY",
-    "SCANCEL_INTERACTIVE",
-    "SCANCEL_NAME",
-    "SCANCEL_PARTITION",
-    "SCANCEL_QOS",
-    "SCANCEL_STATE",
-    "SCANCEL_USER",
-    "SCANCEL_VERBOSE",
-    "SCANCEL_WCKEY",
+# FULL, CTLD, ...). Both are removed for scancel, by prefix.
+# Remote form (bash, as commands run under ``bash -l -c``): runs after srunx's
+# environment setup (secrets file, login profile), so nothing exported there
+# reaches scancel either.
+SCANCEL_UNSET_PREFIX = (
+    'for v in $(compgen -e); do case $v in SCANCEL_*) unset "$v";; esac; '
+    "done; unset SLURM_CLUSTERS; "
 )
-# Remote form: runs after srunx's environment setup (secrets file, login
-# profile), so nothing exported there reaches scancel either.
-SCANCEL_UNSET_PREFIX = f"unset {' '.join(SCANCEL_ENV_VARS)}; "
+SCANCEL_EXIT_MARKER = "srunx-scancel-exit"
+_EXIT_LINE_RE = re.compile(rf"{SCANCEL_EXIT_MARKER}=(\d+)")
 
 # ``id -u`` behind a marker: ``bash -l`` may print profile output to stdout.
 UID_COMMAND = "printf 'srunx-uid=%s\\n' \"$(id -u)\""
@@ -105,11 +105,16 @@ class CancelOutcome:
 
 @dataclass(frozen=True)
 class ScancelResult:
-    """``outcomes`` has one entry per requested id (empty for a filter-only call)."""
+    """``outcomes`` has one entry per requested id (empty for a filter-only call).
+
+    ``completed`` is False when scancel may have stopped before sending its
+    kill requests (see the module docstring).
+    """
 
     outcomes: list[CancelOutcome]
     returncode: int
     stderr: str
+    completed: bool
 
 
 def validate_scancel_job_id(value: str) -> str:
@@ -182,6 +187,26 @@ def parse_uid(stdout: str) -> str:
     return uids[0]
 
 
+def remote_scancel_command(argv: Sequence[str]) -> str:
+    """Shell command for *argv* on the cluster: scancel's environment cleaned,
+    then :data:`SCANCEL_EXIT_MARKER` with scancel's exit status on stdout."""
+    return (
+        SCANCEL_UNSET_PREFIX
+        + shlex.join(argv)
+        + f"; printf '{SCANCEL_EXIT_MARKER}=%s\\n' \"$?\""
+    )
+
+
+def parse_scancel_exit(stdout: str) -> int | None:
+    """scancel's exit status from the marker; ``None`` unless exactly one marker."""
+    codes = [
+        match[1]
+        for line in stdout.splitlines()
+        if (match := _EXIT_LINE_RE.fullmatch(line.strip()))
+    ]
+    return int(codes[0]) if len(codes) == 1 else None
+
+
 @dataclass
 class _Parsed:
     terminating: list[str]
@@ -213,9 +238,13 @@ def _owner(reported_id: str, job_ids: Sequence[str]) -> str | None:
 
 
 def classify_scancel(
-    job_ids: Sequence[str], returncode: int, stderr: str
+    job_ids: Sequence[str], returncode: int, stderr: str, *, completed: bool
 ) -> list[CancelOutcome]:
-    """One outcome per id in *job_ids* from a ``scancel -v`` exit code and stderr."""
+    """One outcome per id in *job_ids* from a ``scancel -v`` run.
+
+    *completed* says whether scancel ran to completion; when it did not, a
+    ``Terminating`` line confirms nothing (it precedes the kill request).
+    """
     parsed = _parse(stderr)
     confirmed: set[str] = set()
     for reported in parsed.terminating:
@@ -230,13 +259,11 @@ def classify_scancel(
         prefix = "" if owner == reported else f"{reported}: "
         reasons.setdefault(owner, []).extend(prefix + r for r in own)
 
-    # scancel itself exits 0 or 1. Anything else (killed, timed out, SSH
-    # failure) may have stopped it after "Terminating" but before the kill
-    # request, so a Terminating line confirms nothing then.
-    abnormal = returncode not in (0, 1)
-    if abnormal:
+    if not completed:
         confirmed.clear()
-        unconfirmed = "; ".join([*parsed.other_errors, f"scancel exited {returncode}"])
+        unconfirmed = "; ".join(
+            [*parsed.other_errors, f"scancel did not finish ({returncode})"]
+        )
     elif parsed.other_errors:
         unconfirmed = "; ".join(parsed.other_errors)
     elif returncode != 0:

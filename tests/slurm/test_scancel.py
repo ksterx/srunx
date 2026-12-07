@@ -19,7 +19,9 @@ from srunx.slurm.scancel import (
     kill_errors,
     normalize_state_filter,
     other_errors,
+    parse_scancel_exit,
     parse_uid,
+    remote_scancel_command,
     scancel_argv,
     scancel_env,
     terminated_job_ids,
@@ -123,7 +125,7 @@ def _ok(job_id: str) -> CancelOutcome:
 class TestClassifyScancel:
     def test_confirmed_ids_are_cancelled(self) -> None:
         stderr = _term("1") + _term("2_3") + _term("4_[1-3]")
-        assert classify_scancel(["1", "2_3", "4_[1-3]"], 0, stderr) == [
+        assert classify_scancel(["1", "2_3", "4_[1-3]"], 0, stderr, completed=True) == [
             _ok("1"),
             _ok("2_3"),
             _ok("4_[1-3]"),
@@ -138,7 +140,7 @@ class TestClassifyScancel:
             + _err("2", INVALID)
             + _err("3_4", DONE)
         )
-        assert classify_scancel(["1", "2", "3_4"], 0, stderr) == [
+        assert classify_scancel(["1", "2", "3_4"], 0, stderr, completed=True) == [
             _ok("1"),
             CancelOutcome("2", "not_found", INVALID),
             CancelOutcome("3_4", "refused", DONE),
@@ -146,20 +148,20 @@ class TestClassifyScancel:
 
     def test_permission_denied_is_refused(self) -> None:
         stderr = _term("5") + _err("5", DENIED)
-        assert classify_scancel(["5"], 1, stderr) == [
+        assert classify_scancel(["5"], 1, stderr, completed=True) == [
             CancelOutcome("5", "refused", DENIED)
         ]
 
     def test_task_lines_belong_to_their_array_request(self) -> None:
         # ``scancel --ctld`` answers per job record, e.g. per array task.
         stderr = _term("5_1") + _term("5_2") + _err("5_2", DENIED) + _term("6")
-        assert classify_scancel(["5_[1-3]", "6"], 1, stderr) == [
+        assert classify_scancel(["5_[1-3]", "6"], 1, stderr, completed=True) == [
             CancelOutcome("5_[1-3]", "refused", f"5_2: {DENIED}"),
             _ok("6"),
         ]
 
     def test_unconfirmed_id_is_unknown_even_on_clean_exit(self) -> None:
-        got = classify_scancel(["1", "2"], 0, _term("1"))
+        got = classify_scancel(["1", "2"], 0, _term("1"), completed=True)
         assert got[0] == _ok("1")
         assert got[1].status == "unknown"
         assert "did not confirm" in got[1].detail
@@ -169,37 +171,41 @@ class TestClassifyScancel:
             "scancel: Consumable Resources (CR) Node Selection plugin loaded\n"
             + _term("9")
         )
-        assert classify_scancel(["9"], 0, stderr) == [_ok("9")]
+        assert classify_scancel(["9"], 0, stderr, completed=True) == [_ok("9")]
 
     def test_unattributed_error_explains_the_unconfirmed_ids(self) -> None:
         stderr = "scancel: error: Unable to contact slurm controller\n"
-        got = classify_scancel(["1", "2"], 1, stderr)
+        got = classify_scancel(["1", "2"], 1, stderr, completed=True)
         assert [o.status for o in got] == ["unknown", "unknown"]
         assert got[0].detail == "error: Unable to contact slurm controller"
 
     def test_missing_scancel_binary(self) -> None:
-        got = classify_scancel(["9"], 127, "bash: scancel: command not found\n")
+        got = classify_scancel(
+            ["9"], 127, "bash: scancel: command not found\n", completed=True
+        )
         assert got == [
-            CancelOutcome(
-                "9", "unknown", "bash: scancel: command not found; scancel exited 127"
-            )
+            CancelOutcome("9", "unknown", "bash: scancel: command not found")
         ]
 
-    @pytest.mark.parametrize("returncode", [-9, 2, 124, 137, 255])
-    def test_abnormal_exit_unconfirms_terminating_ids(self, returncode: int) -> None:
-        # scancel itself only exits 0 or 1; "Terminating" precedes the kill
-        # request, so a scancel killed mid-run confirmed nothing.
+    def test_errno_exit_keeps_confirmed_ids(self) -> None:
+        # scancel exits with the low 8 bits of the Slurm errno, e.g.
+        # ESLURM_ACCESS_DENIED (2002) -> 210, after cancelling the others.
+        stderr = _term("1") + _term("2") + _err("2", DENIED)
+        assert classify_scancel(["1", "2"], 210, stderr, completed=True) == [
+            _ok("1"),
+            CancelOutcome("2", "refused", DENIED),
+        ]
+
+    def test_unfinished_scancel_confirms_nothing(self) -> None:
+        # "Terminating" precedes the kill request: a scancel that did not run
+        # to completion may have stopped right after it.
         stderr = _term("1") + _term("2") + _err("2", INVALID)
-        got = classify_scancel(["1", "2"], returncode, stderr)
-        assert got[0] == CancelOutcome("1", "unknown", f"scancel exited {returncode}")
+        got = classify_scancel(["1", "2"], -9, stderr, completed=False)
+        assert got[0] == CancelOutcome("1", "unknown", "scancel did not finish (-9)")
         assert got[1] == CancelOutcome("2", "not_found", INVALID)
 
-    def test_exit_1_keeps_confirmed_ids(self) -> None:
-        stderr = _term("1") + _term("2") + _err("2", DENIED)
-        assert classify_scancel(["1", "2"], 1, stderr)[0] == _ok("1")
-
     def test_silent_nonzero_exit(self) -> None:
-        got = classify_scancel(["1"], 2, "")
+        got = classify_scancel(["1"], 2, "", completed=True)
         assert got == [CancelOutcome("1", "unknown", "scancel exited 2")]
 
 
@@ -218,12 +224,29 @@ class TestEnvironment:
             "SLURM_CONF": "/etc/slurm/slurm.conf",
         }
 
-    def test_shell_prefix_unsets_every_variable_scancel_reads(self) -> None:
-        prefix = SCANCEL_UNSET_PREFIX
-        assert prefix.startswith("unset SLURM_CLUSTERS ")
-        assert prefix.endswith("; ")
-        for name in ("SCANCEL_NAME", "SCANCEL_USER", "SCANCEL_INTERACTIVE"):
-            assert f" {name}" in prefix
+    def test_shell_prefix_unsets_by_prefix(self) -> None:
+        assert SCANCEL_UNSET_PREFIX == (
+            'for v in $(compgen -e); do case $v in SCANCEL_*) unset "$v";; esac; '
+            "done; unset SLURM_CLUSTERS; "
+        )
+
+
+class TestScancelExitMarker:
+    def test_command_appends_the_marker(self) -> None:
+        assert remote_scancel_command(["scancel", "-v", "1_[1-3]"]) == (
+            SCANCEL_UNSET_PREFIX
+            + "scancel -v '1_[1-3]'; printf 'srunx-scancel-exit=%s\\n' \"$?\""
+        )
+
+    def test_marker_gives_scancel_own_exit(self) -> None:
+        assert parse_scancel_exit("motd\nsrunx-scancel-exit=210\n") == 210
+
+    @pytest.mark.parametrize(
+        "out",
+        ["", "srunx-scancel-exit=\n", "srunx-scancel-exit=1\nsrunx-scancel-exit=0\n"],
+    )
+    def test_missing_or_ambiguous_marker(self, out: str) -> None:
+        assert parse_scancel_exit(out) is None
 
 
 class TestParseUid:

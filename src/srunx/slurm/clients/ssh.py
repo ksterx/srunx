@@ -77,11 +77,12 @@ from srunx.slurm.clients._ssh_types import (
     _resolve_monitor_timeout_default,
 )
 from srunx.slurm.scancel import (
-    SCANCEL_UNSET_PREFIX,
     UID_COMMAND,
     ScancelResult,
     classify_scancel,
+    parse_scancel_exit,
     parse_uid,
+    remote_scancel_command,
     scancel_argv,
     validate_scancel_job_id,
 )
@@ -898,7 +899,8 @@ class SlurmSSHClient:
         """Cancel *job_ids* (and/or the remote user's jobs matching the filters).
 
         One remote ``scancel -v`` with ``SLURM_CLUSTERS`` and ``SCANCEL_*``
-        unset; filters carry ``--user=<uid>`` where the uid is read with
+        unset, followed by a completion marker
+        (:func:`~srunx.slurm.scancel.remote_scancel_command`); filters carry ``--user=<uid>`` where the uid is read with
         ``id -u`` first (a failure there cancels nothing and raises
         :class:`RemoteCommandError`). scancel's answer never raises:
         each id's outcome is in the result. SSH-layer failures raise
@@ -927,16 +929,20 @@ class SlurmSSHClient:
                         f"Could not read the remote uid: {exc}"
                     ) from exc
             argv = scancel_argv(ids, name=name, state=state, user=user)
-            _stdout, stderr, code = self.run_slurm_command(
-                SCANCEL_UNSET_PREFIX + shlex.join(argv)
-            )
+            stdout, stderr, code = self.run_slurm_command(remote_scancel_command(argv))
         except paramiko.AuthenticationException as exc:
             raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
         except TimeoutError as exc:
             raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
         except paramiko.SSHException as exc:
             raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
-        return ScancelResult(classify_scancel(ids, code, stderr), code, stderr)
+        # The marker is printed only once scancel has returned; without it the
+        # remote side may have stopped between "Terminating" and the kill.
+        scancel_exit = parse_scancel_exit(stdout)
+        completed = scancel_exit is not None
+        returncode = scancel_exit if scancel_exit is not None else code
+        outcomes = classify_scancel(ids, returncode, stderr, completed=completed)
+        return ScancelResult(outcomes, returncode, stderr, completed=completed)
 
     def status(self, job_id: str) -> BaseJob:
         """Return a snapshot :class:`BaseJob` for *job_id*.

@@ -41,10 +41,13 @@ def _handle(job_ops: MagicMock, name: str = "dgx") -> TransportHandle:
     )
 
 
-def _answering(returncode: int = 0, stderr: str | None = None) -> MagicMock:
+def _answering(
+    returncode: int = 0, stderr: str | None = None, *, completed: bool = True
+) -> MagicMock:
     """A ``job_ops`` whose ``cancel_many`` answers like ``scancel -v`` would.
 
-    ``stderr=None`` confirms every requested id with a ``Terminating`` line.
+    ``stderr=None`` confirms every requested id with a ``Terminating`` line;
+    ``completed=False`` is a scancel that did not run to completion.
     """
     job_ops = MagicMock()
 
@@ -53,7 +56,8 @@ def _answering(returncode: int = 0, stderr: str | None = None) -> MagicMock:
     ) -> ScancelResult:
         ids = list(job_ids)
         text = "".join(_term(j) for j in ids) if stderr is None else stderr
-        return ScancelResult(classify_scancel(ids, returncode, text), returncode, text)
+        outcomes = classify_scancel(ids, returncode, text, completed=completed)
+        return ScancelResult(outcomes, returncode, text, completed=completed)
 
     job_ops.cancel_many.side_effect = cancel_many
     return job_ops
@@ -153,12 +157,23 @@ class TestMultipleIds:
         assert "Job 2 not found" in result.stderr
         assert f"Job 3_4 not cancelled: {DONE}" in result.stderr
 
-    def test_interrupted_scancel_confirms_nothing(self) -> None:
-        with _ssh(("dgx", _answering(137, _term("1") + _term("2")))):
+    def test_unfinished_scancel_confirms_nothing(self) -> None:
+        answer = _answering(137, _term("1") + _term("2"), completed=False)
+        with _ssh(("dgx", answer)):
             result = _invoke("--cluster", "dgx", "1", "2")
         assert result.exit_code == 1
         assert "cancelled successfully" not in result.stdout
-        assert "Job 1 may not be cancelled: scancel exited 137" in result.stderr
+        assert "Job 1 may not be cancelled: scancel did not finish (137)" in (
+            result.stderr
+        )
+
+    def test_one_refused_id_leaves_the_others_cancelled(self) -> None:
+        stderr = _term("1") + _term("2") + _err("2", "Access/permission denied")
+        with _ssh(("dgx", _answering(210, stderr))):
+            result = _invoke("--cluster", "dgx", "1", "2")
+        assert result.exit_code == 1
+        assert "Job 1 cancelled successfully" in result.stdout
+        assert "Job 2 not cancelled: Access/permission denied" in result.stderr
 
     def test_unconfirmed_id_fails(self) -> None:
         with _ssh(("dgx", _answering(0, _term("1")))):
@@ -279,13 +294,22 @@ class TestFilters:
         assert "Cancelled 1 of your jobs: 7" in result.stdout
         assert f"Job 8 not cancelled: {DONE}" in result.stderr
 
-    def test_interrupted_filter_run_claims_nothing(self) -> None:
-        with _ssh(("dgx", _answering(124, _term("7") + _term("8")))):
+    def test_unfinished_filter_run_claims_nothing(self) -> None:
+        answer = _answering(124, _term("7") + _term("8"), completed=False)
+        with _ssh(("dgx", answer)):
             result = _invoke("-n", "train", "--cluster", "dgx")
         assert result.exit_code == 1
         assert "Cancelled" not in result.stdout
-        assert "scancel exited 124" in result.stderr
+        assert "scancel did not finish (124)" in result.stderr
         assert "7, 8 may not be cancelled" in result.stderr
+
+    def test_filter_run_with_an_errno_exit_still_reports_its_cancels(self) -> None:
+        stderr = _term("7") + _term("8") + _err("8", "Access/permission denied")
+        with _ssh(("dgx", _answering(210, stderr))):
+            result = _invoke("-n", "train", "--cluster", "dgx")
+        assert result.exit_code == 1
+        assert "Cancelled 1 of your jobs: 7" in result.stdout
+        assert "Job 8 not cancelled: Access/permission denied" in result.stderr
 
     def test_scancel_failure_exits_1_with_its_message(self) -> None:
         stderr = "scancel: error: Unable to contact slurm controller\n"

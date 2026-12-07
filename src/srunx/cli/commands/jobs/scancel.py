@@ -6,7 +6,8 @@ recorded parent) and the ids are cancelled per cluster; an id with no single
 cluster in history stops the whole command (exit 2) before anything is
 cancelled. Each id is reported as cancelled (scancel confirmed it), not found,
 not cancelled (scancel refused it) or "may not be cancelled" (scancel confirmed
-nothing), and the exit code is 1 when any id was not confirmed cancelled.
+nothing, e.g. it did not finish), and the exit code is 1 when any id was not
+confirmed cancelled.
 
 ``--name`` / ``--state`` need an explicit ``--cluster`` and only reach the
 caller's own jobs there (``--user=<uid>`` is always added; native scancel
@@ -109,12 +110,12 @@ def _cancel_by_filter(
         if value is not None
     )
     cancelled = terminated_job_ids(result.stderr)
-    if result.returncode not in (0, 1):
-        # Killed or cut off: "Terminating" lines precede the kill requests,
-        # so they confirm nothing (see srunx.slurm.scancel).
+    if not result.completed:
+        # "Terminating" lines precede the kill requests, so a scancel that did
+        # not finish confirms nothing (see srunx.slurm.scancel).
         for line in other_errors(result.stderr):
             typer.secho(line, err=True, fg=typer.colors.RED)
-        message = f"scancel exited {result.returncode}"
+        message = f"scancel did not finish ({result.returncode})"
         if cancelled:
             message += f"; jobs {', '.join(cancelled)} may not be cancelled"
         typer.secho(message, err=True, fg=typer.colors.RED)

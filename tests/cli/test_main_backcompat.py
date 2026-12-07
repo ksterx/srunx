@@ -92,7 +92,7 @@ class TestSSHHappyPath:
 
         handle, pool, job_ops = self._fake_handle()
         job_ops.cancel_many.return_value = ScancelResult(
-            [CancelOutcome("12345", "cancelled")], 0, ""
+            [CancelOutcome("12345", "cancelled")], 0, "", completed=True
         )
         runner = CliRunner()
         with patch(

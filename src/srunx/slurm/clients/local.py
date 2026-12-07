@@ -542,11 +542,13 @@ class LocalClient:
                 env=scancel_env(os.environ),
             )
             returncode, stderr = proc.returncode, proc.stderr or ""
+            # A negative return code is death by signal: scancel may have
+            # stopped between "Terminating" and the kill request.
+            completed = returncode >= 0
         except OSError as exc:
-            returncode, stderr = 127, str(exc)
-        return ScancelResult(
-            classify_scancel(ids, returncode, stderr), returncode, stderr
-        )
+            returncode, stderr, completed = 127, str(exc), False
+        outcomes = classify_scancel(ids, returncode, stderr, completed=completed)
+        return ScancelResult(outcomes, returncode, stderr, completed=completed)
 
     def queue(self, user: str | None = None, me: bool = False) -> list[BaseJob]:
         """List active jobs.

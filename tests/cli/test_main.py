@@ -289,7 +289,7 @@ class TestTyperCLI:
 
         mock_slurm = Mock()
         mock_slurm.cancel_many.return_value = ScancelResult(
-            [CancelOutcome("12345", "cancelled")], 0, ""
+            [CancelOutcome("12345", "cancelled")], 0, "", completed=True
         )
         mock_slurm_class.return_value = mock_slurm
 

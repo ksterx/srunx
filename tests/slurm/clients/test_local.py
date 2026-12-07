@@ -483,6 +483,31 @@ class TestArrayJobIds:
         assert "SCANCEL_NAME" not in env
         assert env["SRUNX_KEEP"] == "1"
 
+    def test_cancel_many_scancel_killed_by_signal_confirms_nothing(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed(
+                "", returncode=-9, stderr="scancel: Terminating job 1\n"
+            ),
+        ):
+            result = LocalClient().cancel_many(["1"])
+        assert result.completed is False
+        assert [o.status for o in result.outcomes] == ["unknown"]
+
+    def test_cancel_many_errno_exit_keeps_confirmed_ids(self) -> None:
+        stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: error: Kill job error on job id 2: Access/permission denied\n"
+        )
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed("", returncode=210, stderr=stderr),
+        ):
+            result = LocalClient().cancel_many(["1", "2"])
+        assert result.completed is True
+        assert [o.status for o in result.outcomes] == ["cancelled", "refused"]
+
     def test_cancel_many_without_scancel_binary_leaves_ids_unknown(self) -> None:
         with patch(
             "srunx.slurm.clients.local.subprocess.run",
