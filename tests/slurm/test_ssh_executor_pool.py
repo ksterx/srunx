@@ -363,9 +363,10 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch) -> _FakeCluster:
 
     def build(self: SlurmSSHExecutorPool) -> SlurmSSHClient:
         adapter = _bare_adapter()
-        adapter._client.slurm.submit_sbatch_job = cluster.submit
-        adapter._client.slurm.get_job_status = cluster.status
-        adapter._client.slurm.execute_slurm_command = cluster.command
+        slurm = adapter._client.slurm  # a MagicMock in _bare_adapter
+        slurm.submit_sbatch_job = cluster.submit  # type: ignore[method-assign,assignment]
+        slurm.get_job_status = cluster.status  # type: ignore[method-assign]
+        slurm.execute_slurm_command = cluster.command  # type: ignore[method-assign,assignment]
         return adapter
 
     monkeypatch.setattr(SlurmSSHExecutorPool, "_build_client", build)
@@ -454,6 +455,7 @@ class TestPoolStarvation:
             time.sleep(0.05)  # the job is now in its monitor loop
 
             with pool.lease() as executor:
+                assert isinstance(executor, SSHWorkflowJobExecutor)
                 executor.cancel(fake_cluster.submitted[0])
             t.join(timeout=5.0)
         finally:
