@@ -179,10 +179,12 @@ class SweepReconciler:
         without a lock, as before: their running cells finish and the
         aggregator finalizes them.
 
-        The caller releases each lock when that sweep's resume ends. A lock
-        file created for the claim (a CLI / Web sweep never had one) is
-        removed on release, so a sweep this pass does not resume, or once
-        its resume ends, is never left looking orphaned.
+        Every sweep is lock-owned from creation (CLI, Web and MCP alike), so
+        a live sweep in any process is skipped and a sweep whose process
+        died is claimed. The caller releases each lock when that sweep's
+        resume ends. A lock file created for the claim (a sweep created
+        before run locks never had one) is removed on release, so such a
+        sweep is never left looking orphaned.
         """
         claimed: list[tuple[SweepRun, RunLock]] = []
         try:

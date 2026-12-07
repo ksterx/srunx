@@ -813,3 +813,95 @@ class TestSweepRunsReadAPI:
     def test_cancel_404(self, client: TestClient) -> None:
         resp = client.post("/api/sweep_runs/424242/cancel")
         assert resp.status_code == 404
+
+
+class TestSweepDispatchRunLock:
+    """The Web sweep is lock-owned from materialize until it is final (#271)."""
+
+    def test_dispatch_owns_the_sweep_until_it_is_final(
+        self,
+        client: TestClient,
+        mock_adapter: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import threading
+        import time
+
+        import anyio
+
+        from srunx.mcp.tools.workflow_runs import _orphaned
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.sweep_runs import (
+            SweepRunRepository,
+        )
+        from srunx.runtime.sweep import SweepSpec as _RealSweepSpec
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        def orphaned(sweep_id: int) -> bool | None:
+            conn = open_connection()
+            try:
+                return _orphaned(conn, "sweep", sweep_id)
+            finally:
+                conn.close()
+
+        monkeypatch.setenv("SRUNX_DISABLE_POLLER", "1")
+        _create_workflow(client, name="owned-sweep")
+        finish = threading.Event()
+
+        conn = open_connection()
+        try:
+            seeded_id = SweepRunRepository(conn).create(
+                name="owned-sweep",
+                matrix={"lr": [0.01, 0.1]},
+                args=None,
+                fail_fast=False,
+                max_parallel=2,
+                cell_count=2,
+                submission_source="web",
+                status="pending",
+            )
+        finally:
+            conn.close()
+
+        async def arun(sweep_run_id: int) -> _FakeSweepRun:
+            await anyio.to_thread.run_sync(finish.wait, 10)
+            db = open_connection()
+            try:
+                db.execute(
+                    "UPDATE sweep_runs SET status = 'completed' WHERE id = ?",
+                    (sweep_run_id,),
+                )
+            finally:
+                db.close()
+            return _FakeSweepRun(sweep_id=sweep_run_id)
+
+        with (
+            patch("srunx.web.routers.workflows.SweepOrchestrator") as orch_cls,
+            patch("srunx.web.routers.workflows.SweepSpec") as spec_cls,
+        ):
+            spec_cls.side_effect = _RealSweepSpec
+            mock_orch = MagicMock()
+            mock_orch.materialize.return_value = seeded_id
+            mock_orch.arun_from_materialized = arun
+            orch_cls.return_value = mock_orch
+
+            # Lifespan: the background task runs on the app's task group.
+            with client as live:
+                resp = live.post(
+                    "/api/workflows/owned-sweep/run",
+                    params={"mount": MOUNT},
+                    json={"sweep": {"matrix": {"lr": [0.01, 0.1]}, "max_parallel": 2}},
+                )
+                assert resp.status_code == 202, resp.text
+                assert is_run_lock_held("sweep", seeded_id) is True
+                assert orphaned(seeded_id) is False
+
+                finish.set()
+                deadline = time.monotonic() + 5
+                while (
+                    is_run_lock_held("sweep", seeded_id) and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+
+        assert is_run_lock_held("sweep", seeded_id) is False
+        assert orphaned(seeded_id) is False
