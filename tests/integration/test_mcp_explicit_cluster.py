@@ -115,5 +115,8 @@ def test_no_ambient_cluster_fallback(
             result = _call(name, **kwargs)
             assert result["success"] is False
             assert "cluster" in result["error"].lower()
+            assert result["error_code"] == "usage_error"
+            assert result.get("param") in (None, "cluster")
+            assert "--cluster" not in result["error"]
     ssh.assert_not_called()
     local.assert_not_called()

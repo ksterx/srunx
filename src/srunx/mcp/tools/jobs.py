@@ -11,6 +11,7 @@ shell calls.
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -205,6 +206,15 @@ def submit_job(
                     scheduler_key=rt.scheduler_key,
                 )
             return response
+    except subprocess.CalledProcessError as e:
+        # sbatch ran and refused the job: a rejected submission, not a
+        # scheduler that cannot be asked.
+        detail = e.stderr.strip() if isinstance(e.stderr, str) else ""
+        return err(
+            f"sbatch rejected the job (exit {e.returncode})",
+            code="submit_failed",
+            detail=detail[:500] or None,
+        )
     except Exception as e:
         return error_from_exception(e)
 
@@ -559,7 +569,7 @@ def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
             rt.job_ops.cancel(job_id)
             return ok(job_id=job_id, message="Job cancelled")
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 _LOG_STREAMS = ("stdout", "stderr", "both")

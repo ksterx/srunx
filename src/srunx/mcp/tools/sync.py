@@ -39,7 +39,7 @@ from dataclasses import replace
 from typing import Any
 
 from srunx.mcp.app import blocking_tool
-from srunx.mcp.helpers import err, mount_busy, ok
+from srunx.mcp.helpers import err, error_from_exception, mount_busy, ok
 from srunx.sync.rsync import unescape_rsync_path
 
 # rsync's ``--itemize-changes`` marks a removal with the literal pseudo-flag
@@ -366,7 +366,8 @@ def inspect_mount(
                 f"{result.stderr[:500] if result.stderr else 'unknown error'}. "
                 f"If '{mount_cfg.remote}' does not exist on the cluster yet, "
                 f"there is nothing to inspect — sync once with "
-                f"sync_files(delete=False) to create it."
+                f"sync_files(delete=False) to create it.",
+                code="sync_failed",
             )
 
         paths, candidates, transferred = _parse_itemized(
@@ -423,7 +424,7 @@ def inspect_mount(
             ),
         )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @blocking_tool()
@@ -522,7 +523,9 @@ def sync_files(
             return err(
                 f"max_delete must be >= 1, got {max_delete}. To sync without "
                 "deleting anything, leave delete=False (the default) instead "
-                "of capping deletions at zero."
+                "of capping deletions at zero.",
+                code="usage_error",
+                param="max_delete",
             )
 
         if direction not in ("push", "pull"):
@@ -616,7 +619,8 @@ def sync_files(
                             f"(the max_delete cap; entries count directories "
                             f"as well as files). Nothing was changed. Re-run "
                             f"with dry_run=True to see the deletions, and only "
-                            f"raise max_delete if they are expected."
+                            f"raise max_delete if they are expected.",
+                            code="delete_cap_exceeded",
                         )
                     if not preview.success:
                         return err(
@@ -632,7 +636,8 @@ def sync_files(
                                 f"to create it — a preview cannot create the "
                                 f"destination, because a dry run is not allowed "
                                 f"to modify the remote."
-                            )
+                            ),
+                            code="sync_failed",
                         )
                     # Count only: the preflight compares against the cap and
                     # never reports paths, so retaining none keeps this bounded
@@ -648,7 +653,8 @@ def sync_files(
                             f"max_delete cap of {max_delete}. Nothing was "
                             f"changed. Re-run with dry_run=True to see the full "
                             f"list, and only raise max_delete if those "
-                            f"deletions are expected."
+                            f"deletions are expected.",
+                            code="delete_cap_exceeded",
                         )
 
                 from srunx.sync.mount_helpers import record_upload, snapshot_local
@@ -677,7 +683,7 @@ def sync_files(
                     # the manifest describing neither tree.
                     record_upload(rsync, mount_cfg, mirrored=delete, before=before)
         except SyncLockTimeoutError as exc:
-            return err(str(exc))
+            return error_from_exception(exc)
 
         if not result.success:
             if result.returncode == _RERR_DEL_LIMIT:
@@ -686,11 +692,13 @@ def sync_files(
                     f"the preflight check passed, so the remote changed in "
                     f"between. Files may already have been deleted or "
                     f"transferred — re-run with dry_run=True to see the "
-                    f"current difference before retrying."
+                    f"current difference before retrying.",
+                    code="delete_cap_exceeded",
                 )
             return err(
                 f"rsync failed (exit {result.returncode}): "
-                f"{result.stderr[:500] if result.stderr else 'unknown error'}"
+                f"{result.stderr[:500] if result.stderr else 'unknown error'}",
+                code="sync_failed",
             )
 
         # Retain one path beyond the reporting limit: that is all it takes to
@@ -722,4 +730,4 @@ def sync_files(
         )
 
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)

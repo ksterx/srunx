@@ -160,7 +160,7 @@ def create_workflow(
             try:
                 reject_python_prefix(args, source="args")
             except ValueError as exc:
-                return err(str(exc))
+                return error_from_exception(exc)
 
         # Validate the workflow structure before writing.
         # Skip job parsing validation when args are present (Jinja templates
@@ -175,11 +175,17 @@ def create_workflow(
             # Basic structural validation only
             for job_data in jobs:
                 if "name" not in job_data:
-                    return err("Each job must have a 'name' field")
+                    return err(
+                        "Each job must have a 'name' field",
+                        code="usage_error",
+                        param="jobs",
+                    )
                 if "command" not in job_data and "script_path" not in job_data:
                     return err(
                         f"Job '{job_data.get('name', '?')}' must have "
-                        "'command' or 'script_path'"
+                        "'command' or 'script_path'",
+                        code="usage_error",
+                        param="jobs",
                     )
 
         # Build the YAML structure
@@ -203,7 +209,7 @@ def create_workflow(
             message=f"Workflow '{name}' created at {output_path}",
         )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @blocking_tool()
@@ -1102,13 +1108,19 @@ def get_workflow(
     try:
         path = Path(yaml_path)
         if not path.exists():
-            return err(f"File not found: {yaml_path}")
+            return err(
+                f"File not found: {yaml_path}", code="not_found", param="yaml_path"
+            )
 
         with open(path) as f:
             data = yaml.safe_load(f)
 
         if not isinstance(data, dict) or "jobs" not in data:
-            return err("File is not a valid srunx workflow (missing 'jobs' key)")
+            return err(
+                "File is not a valid srunx workflow (missing 'jobs' key)",
+                code="usage_error",
+                param="yaml_path",
+            )
 
         from srunx.runtime.workflow.runner import WorkflowRunner
 
@@ -1148,4 +1160,4 @@ def get_workflow(
             raw_yaml=path.read_text(),
         )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)

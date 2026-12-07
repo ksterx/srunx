@@ -23,7 +23,7 @@ from srunx.transport import (
 
 logger = get_logger(__name__)
 
-MCP_POLICY = TransportPolicy(allow_implicit=False)
+MCP_POLICY = TransportPolicy(allow_implicit=False, cluster_arg="cluster")
 
 
 @contextmanager

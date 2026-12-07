@@ -7,7 +7,6 @@ from typing import Any, cast
 
 from srunx.mcp.app import blocking_tool, mcp
 from srunx.mcp.helpers import (
-    err,
     error_from_exception,
     ok,
     unavailable,
@@ -66,7 +65,7 @@ def get_resources(
                 nodes_down=snapshot.nodes_down,
             )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @blocking_tool()

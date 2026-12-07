@@ -15,7 +15,9 @@ of the explicit ``transport`` argument.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from typing import Any
 
 from pydantic import ValidationError
@@ -54,6 +56,28 @@ def unavailable(message: str, detail: str) -> dict[str, Any]:
     not ask".
     """
     return err(message, code="unavailable", detail=detail)
+
+
+_SCHEDULER_BINARIES = frozenset(
+    {"squeue", "sbatch", "scancel", "sinfo", "sacct", "scontrol", "srun"}
+)
+
+
+def _command_name(cmd: Any) -> str:
+    """Executable name only: arguments could carry values worth keeping out."""
+    first = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else cmd
+    return os.path.basename(str(first)) if first else "scheduler command"
+
+
+def _first_line(text: Any) -> str:
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return str(text).strip()[:500] if text else ""
+
+
+def _is_scheduler_binary(exc: OSError) -> bool:
+    """A missing / unrunnable SLURM executable (not any file error)."""
+    return bool(exc.filename) and _command_name(exc.filename) in _SCHEDULER_BINARIES
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -142,6 +166,18 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
             code="target_mismatch",
             expected=exc.expected,
             recorded=exc.recorded,
+        )
+    if isinstance(exc, subprocess.CalledProcessError):
+        return unavailable(
+            f"{_command_name(exc.cmd)} failed (exit {exc.returncode})",
+            _first_line(exc.stderr) or f"exit {exc.returncode}",
+        )
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return unavailable(f"{_command_name(exc.cmd)} timed out", f"{exc.timeout}s")
+    if isinstance(exc, OSError) and _is_scheduler_binary(exc):
+        return unavailable(
+            f"{_command_name(exc.filename)} is not available",
+            exc.strerror or type(exc).__name__,
         )
     if isinstance(exc, ValueError):  # includes TransportSelectionError
         return err(message, code="usage_error", param=hint)

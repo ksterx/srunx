@@ -67,6 +67,9 @@ class TransportPolicy:
     """
 
     allow_implicit: bool = True
+    # How the caller spells the cluster argument in error messages and hints
+    # (``--cluster`` on the CLI, ``cluster`` for MCP tools).
+    cluster_arg: str = "--cluster"
 
 
 DEFAULT_POLICY = TransportPolicy()
@@ -333,7 +336,8 @@ def _resolve_source_and_cluster(
     cluster = cluster.strip() if cluster else cluster
     if cluster == "":
         raise TransportSelectionError(
-            "--cluster cannot be empty or whitespace.", param_hint="--cluster"
+            f"{policy.cluster_arg} cannot be empty or whitespace.",
+            param_hint=policy.cluster_arg,
         )
     try:
         settings = load_settings(reload=True)
@@ -361,7 +365,7 @@ def _resolve_source_and_cluster(
             )
         cfg = settings.cluster(name)
     except ConfigError as exc:
-        raise TransportSelectionError(str(exc), param_hint="--cluster") from exc
+        raise TransportSelectionError(str(exc), param_hint=policy.cluster_arg) from exc
     return source, name, cfg.transport
 
 

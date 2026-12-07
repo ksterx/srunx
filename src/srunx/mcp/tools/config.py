@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from srunx.mcp.app import blocking_tool
-from srunx.mcp.helpers import err, error_from_exception, ok
+from srunx.mcp.helpers import error_from_exception, ok
 
 
 @blocking_tool()
@@ -44,7 +44,7 @@ def get_config(
             sources=config.sources,
         )
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 @blocking_tool()
@@ -75,7 +75,7 @@ def list_clusters(project: str | None = None) -> dict[str, Any]:
                 result.append(entry)
         return ok(clusters=result, count=len(result))
     except Exception as e:
-        return err(str(e))
+        return error_from_exception(e)
 
 
 def _require_cluster(cluster: str | None) -> str:
