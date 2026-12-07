@@ -13,9 +13,12 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, ClassVar
+from typing import IO, TYPE_CHECKING, ClassVar
 
 from srunx.common.logging import get_logger
+
+if TYPE_CHECKING:
+    from srunx.ssh.core.ssh_config import KeyFilename
 
 logger = get_logger(__name__)
 
@@ -155,7 +158,7 @@ class RsyncClient:
         hostname: str,
         username: str,
         port: int = 22,
-        key_filename: str | None = None,
+        key_filename: KeyFilename = None,
         proxy_jump: str | None = None,
         ssh_config_path: str | None = None,
         exclude_patterns: Sequence[str] | None = None,
@@ -397,8 +400,15 @@ class RsyncClient:
 
         if self.port != 22:
             parts.extend(["-p", str(self.port)])
-        if self.key_filename:
-            parts.extend(["-i", os.path.expanduser(self.key_filename)])
+        keys = (
+            [self.key_filename]
+            if isinstance(self.key_filename, str)
+            else list(self.key_filename or ())
+        )
+        for key in keys:
+            if key:
+                # Several ``-i`` are tried in order, like IdentityFile lines.
+                parts.extend(["-i", os.path.expanduser(key)])
         if self.proxy_command:
             # Command-line ``-o`` wins over ~/.ssh/config, so the command
             # srunx resolved is the one used even when the destination is a

@@ -6,18 +6,11 @@ import pytest
 
 from srunx.slurm.clients import ssh as ssh_mod
 from srunx.slurm.clients.ssh import SlurmSSHClient
+from srunx.ssh.core import ssh_config
 from srunx.ssh.core.config import ServerProfile
 from srunx.ssh.core.ssh_config import SSHHost
 
 IAP = "gcloud compute start-iap-tunnel %h %p --listen-on-stdin --zone=z"
-
-
-class _Parser:
-    def __init__(self, hosts: dict[str, SSHHost]) -> None:
-        self._hosts = hosts
-
-    def get_host(self, name: str, *, alias: bool = False) -> SSHHost | None:
-        return self._hosts.get(name)
 
 
 class _CM:
@@ -31,13 +24,17 @@ class _CM:
 @pytest.fixture
 def iap_host() -> SSHHost:
     return SSHHost(
-        hostname="instance-1", user="me", identity_file="/k", proxy_command=IAP
+        hostname="instance-1", user="me", identity_files=("/k",), proxy_command=IAP
     )
 
 
 def _patch(monkeypatch, profile: ServerProfile, hosts: dict[str, SSHHost]) -> None:
     monkeypatch.setattr(ssh_mod, "ConfigManager", lambda: _CM(profile))
-    monkeypatch.setattr(ssh_mod, "SSHConfigParser", lambda: _Parser(hosts))
+    monkeypatch.setattr(
+        ssh_config,
+        "resolve_ssh_host",
+        lambda name, **_kw: hosts.get(name) or SSHHost(hostname=name),
+    )
 
 
 def test_ssh_host_profile_carries_proxy_command(monkeypatch, iap_host):
@@ -76,7 +73,9 @@ def test_from_spec_preserves_proxy_command(monkeypatch, iap_host):
 
 
 def test_proxy_jump_profile_unchanged(monkeypatch):
-    host = SSHHost(hostname="dgx", user="me", identity_file="/k", proxy_jump="bastion")
+    host = SSHHost(
+        hostname="dgx", user="me", identity_files=("/k",), proxy_jump="bastion"
+    )
     profile = ServerProfile(hostname="", username="", key_filename="", ssh_host="dgx")
     _patch(monkeypatch, profile, {"dgx": host})
 
@@ -103,7 +102,7 @@ def test_userless_host_resolves_local_user_and_clones(monkeypatch):
     import getpass
 
     host = SSHHost(
-        hostname="instance-1", user="", identity_file="/k", proxy_command=IAP
+        hostname="instance-1", user="", identity_files=("/k",), proxy_command=IAP
     )
     profile = ServerProfile(hostname="", username="", key_filename="", ssh_host="iap")
     _patch(monkeypatch, profile, {"iap": host})
@@ -116,10 +115,23 @@ def test_userless_host_resolves_local_user_and_clones(monkeypatch):
 
 
 def test_explicit_cluster_port_survives_userless_block(monkeypatch):
-    host = SSHHost(hostname="h.example.org", user="", identity_file="/k")
+    host = SSHHost(hostname="h.example.org", user="", identity_files=("/k",))
     profile = ServerProfile(
         hostname="h.example.org", username="me", key_filename="/k", port=2222
     )
     _patch(monkeypatch, profile, {"h.example.org": host})
 
     assert SlurmSSHClient(profile_name="c").connection_spec.port == 2222
+
+
+def test_alias_with_several_identity_files_keeps_all(monkeypatch):
+    host = SSHHost(hostname="h.example.org", user="me", identity_files=("/a", "/b"))
+    profile = ServerProfile(hostname="", username="", key_filename="", ssh_host="h")
+    _patch(monkeypatch, profile, {"h": host})
+
+    client = SlurmSSHClient(profile_name="c")
+
+    assert client.connection_spec.key_filename == ("/a", "/b")
+    assert client._client.connection.key_filename == ("/a", "/b")
+    clone = SlurmSSHClient.from_spec(client.connection_spec)
+    assert clone.connection_spec.key_filename == ("/a", "/b")

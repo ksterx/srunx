@@ -251,6 +251,7 @@ History is keyed by (cluster, job_id); the DB scheduler key is `local` or
 - `uv run srunx cluster show [NAME] [--project PATH]` - Connection, defaults, and the project's mounts on it
 - `uv run srunx cluster add NAME --local | --host ALIAS | --hostname H [--username U --key-file K --port P --proxy-jump J --description D --snapshot-root R] [--default]` - Add a cluster to the user config
 - `uv run srunx cluster update NAME ...` - Change connection settings
+- SSH settings come from OpenSSH: every connection runs `ssh -G <host>` (the OpenSSH client must be installed) and uses what it prints, so `~/.ssh/config` behaves as for `ssh` (multi-name `Host` lines, `Include`, `Match`, first value wins; `Match exec` runs). A mistyped `--host` alias is not detected until the connection fails. Only a single-hop `ProxyJump` is supported; see `src/srunx/ssh/core/ssh_config.py`
 - `uv run srunx cluster update NAME --snapshot-root <path>` - Set where `--snapshot` stores per-commit snapshots on the cluster (absolute or `~`-relative, charset `[A-Za-z0-9._/~+-]`, no `..`; empty string resets to the default `~/.local/share/srunx/snapshots`). Must lie outside every mount (`cluster sync --delete` mirrors mounts)
 - `uv run srunx cluster remove NAME` - Remove a cluster from the user config
 - `uv run srunx cluster test [NAME]` - Check reachability (and cache the remote `$HOME` / XDG dirs)

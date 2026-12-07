@@ -298,14 +298,14 @@ class TestProxyResolution:
 
         monkeypatch.setattr(
             ssh_config,
-            "get_ssh_config_host",
-            lambda name, _path=None, **_kw: hosts.get(name),
+            "resolve_ssh_host",
+            lambda name, **_kw: hosts.get(name) or ssh_config.SSHHost(hostname=name),
         )
 
     def _host(self, **kw):
         from srunx.ssh.core.ssh_config import SSHHost
 
-        base = {"hostname": "instance-1", "user": "me", "identity_file": "/k"}
+        base = {"hostname": "instance-1", "user": "me", "identity_files": ("/k",)}
         return SSHHost(**{**base, **kw})
 
     def test_ssh_host_alias_returns_proxy_command(self, monkeypatch):
@@ -388,3 +388,43 @@ class TestProxyResolution:
 
         assert select_proxy(None, self._host()) == ProxySettings()
         assert select_proxy(None, None) == ProxySettings()
+
+
+def test_direct_profile_with_own_key_skips_ssh_identities(monkeypatch):
+    from srunx.ssh.core import ssh_config
+    from srunx.ssh.core.config import connection_params
+
+    seen = {}
+
+    def fake(host, **kw):
+        seen.update(kw)
+        return ssh_config.SSHHost(hostname=host)
+
+    monkeypatch.setattr(ssh_config, "resolve_ssh_host", fake)
+    params = connection_params(
+        ServerProfile(hostname="h", username="me", key_filename="/explicit/key")
+    )
+    assert params["key_filename"] == "/explicit/key"
+    assert seen["with_identities"] is False
+    connection_params(ServerProfile(hostname="h", username="me", key_filename=""))
+    assert seen["with_identities"] is True
+
+
+def test_builtin_keys_are_used_only_for_proxy_jump(monkeypatch):
+    from srunx.ssh.core import ssh_config
+    from srunx.ssh.core.config import connection_params
+
+    defaults = ("/home/me/.ssh/id_rsa", "/home/me/.ssh/id_ed25519")
+    monkeypatch.setattr(
+        ssh_config,
+        "resolve_ssh_host",
+        lambda host, **_kw: ssh_config.SSHHost(
+            hostname=host, default_identity_files=defaults
+        ),
+    )
+    plain = ServerProfile(hostname="h", username="me", key_filename="")
+    assert connection_params(plain)["key_filename"] is None
+    jump = ServerProfile(
+        hostname="h", username="me", key_filename="", proxy_jump="bastion"
+    )
+    assert connection_params(jump)["key_filename"] == defaults

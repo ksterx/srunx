@@ -10,6 +10,7 @@ from __future__ import annotations
 import getpass
 import os
 import shlex
+from typing import TYPE_CHECKING
 
 import paramiko  # type: ignore
 
@@ -18,6 +19,9 @@ from srunx.common.logging import get_logger
 from .proxy_client import ProxySSHClient, create_proxy_aware_connection
 from .proxy_command import ManagedProxyCommand, expand_proxy_command
 from .utils import configure_host_key_verification
+
+if TYPE_CHECKING:
+    from srunx.ssh.core.ssh_config import KeyFilename
 
 _logger = get_logger(__name__)
 
@@ -30,7 +34,7 @@ class SSHConnection:
         hostname: str,
         username: str,
         password: str | None = None,
-        key_filename: str | None = None,
+        key_filename: KeyFilename = None,
         port: int = 22,
         proxy_jump: str | None = None,
         ssh_config_path: str | None = None,
@@ -141,7 +145,10 @@ class SSHConnection:
     def _known_hosts_override(self) -> list[str] | None:
         """``UserKnownHostsFile`` entries, used only on the ProxyCommand path."""
         if self.proxy_command and self.user_known_hosts_file:
-            return shlex.split(self.user_known_hosts_file)
+            files = shlex.split(self.user_known_hosts_file)
+            # ``none`` is OpenSSH's "no file": no keys are known, not a file
+            # named ``none`` in the working directory.
+            return [] if [f.lower() for f in files] == ["none"] else files
         return None
 
     def _apply_host_key_alias(self, connect_kwargs: dict[str, object]) -> None:

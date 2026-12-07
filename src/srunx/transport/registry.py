@@ -219,7 +219,7 @@ def _format_ssh_banner_body(*, profile_name: str, source_display: str) -> str:
     When the profile is an ``ssh_host`` alias (``username``/``hostname``
     blank because the real connection info lives in ``~/.ssh/config``),
     fall through the same resolution path the SSH connection layer
-    uses: parse ``~/.ssh/config`` via :func:`get_ssh_config_host` and
+    uses: resolve ``~/.ssh/config`` via :func:`resolve_ssh_host` and
     render the resolved ``user@host[:port]``. Without this fallback the
     banner emits ``@`` for alias-only profiles even though the
     underlying connection succeeds.
@@ -241,9 +241,9 @@ def _format_ssh_banner_body(*, profile_name: str, source_display: str) -> str:
     via = profile.proxy_jump
     if (not username or not hostname) and profile.ssh_host:
         try:
-            from srunx.ssh.core.ssh_config import get_ssh_config_host
+            from srunx.ssh.core.ssh_config import resolve_ssh_host
 
-            resolved = get_ssh_config_host(profile.ssh_host, alias=True)
+            resolved = resolve_ssh_host(profile.ssh_host)
         except Exception as exc:  # noqa: BLE001 — banner must never raise
             logger.debug(
                 "ssh_config lookup for alias {!r} failed: {}", profile.ssh_host, exc
