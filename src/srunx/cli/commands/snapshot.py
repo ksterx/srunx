@@ -16,7 +16,6 @@ from srunx.cli._helpers.transport import resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
-from srunx.domain.job_ids import array_task, base_job_id
 from srunx.snapshot import (
     InventoryStore,
     SnapshotError,
@@ -130,7 +129,7 @@ def snapshot_lease(
         list[str],
         typer.Argument(
             help="Jobs that use the snapshot: 123, or an array task 123_4 "
-            "(which leases its whole array).",
+            "(which leases its whole array; so does a task's raw id).",
             show_default=False,
         ),
     ],
@@ -142,8 +141,9 @@ def snapshot_lease(
     Writes one bound lease per job, like the lease `sbatch --snapshot` writes,
     so `snapshot prune` keeps the snapshot while the job is pending, running
     or requeue-able. The snapshot must exist and be complete, and every job
-    must be found on the cluster; otherwise nothing is written. Prints one
-    lease file path per job on stdout. SSH clusters only.
+    must be found on the cluster; otherwise nothing is written (exit 1, also
+    when squeue / sacct cannot answer). Prints one lease file path per leased
+    job on stdout (task ids of one array share one lease). SSH clusters only.
     """
     err = Console(stderr=True)
     try:
@@ -167,14 +167,8 @@ def snapshot_lease(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
-    for given in job_ids:
-        if array_task(given.strip()) is not None:
-            err.print(
-                f"note: {given.strip()} leases its whole array "
-                f"{base_job_id(given.strip())}",
-                markup=False,
-                highlight=False,
-            )
+    for note in result.notes:
+        err.print(f"note: {note}", markup=False, highlight=False)
     for lease, path in zip(result.leases, result.lease_paths, strict=True):
         err.print(
             f"Leased snapshot {result.sha[:12]} to job {lease.job_id} "

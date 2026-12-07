@@ -130,6 +130,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     from srunx.snapshot.errors import (
         SnapshotError,
         SnapshotNotFoundError,
+        SnapshotSchedulerUnavailableError,
         SnapshotValidationError,
     )
     from srunx.sync.approval import SyncNotApprovedError
@@ -164,6 +165,8 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return err(message, code="usage_error")
     if isinstance(exc, SnapshotNotFoundError):
         return err(message, code="not_found")
+    if isinstance(exc, SnapshotSchedulerUnavailableError):
+        return unavailable(message, exc.detail or message)
     if isinstance(exc, SnapshotError):
         return err(message, code="snapshot_failed")
     if isinstance(

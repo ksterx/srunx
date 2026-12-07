@@ -577,6 +577,7 @@ class _LeaseService:
             lease_paths=tuple(
                 f"/r/{LEASE_REPO}/leases/{x.lease_id}.json" for x in leases
             ),
+            notes=("123_4 leases its whole array 123",),
         )
 
 
@@ -673,3 +674,19 @@ def test_snapshot_lease_remote_failure_exits_1(lease_env: dict[str, Any]) -> Non
     result = _lease(LEASE_PATH, "5")
     assert result.exit_code == 1
     assert "could not acquire the lock" in result.stderr
+
+
+def test_snapshot_lease_scheduler_outage_exits_1_and_says_so(
+    lease_env: dict[str, Any],
+) -> None:
+    from srunx.snapshot.errors import SnapshotSchedulerUnavailableError
+
+    _LeaseService.error = SnapshotSchedulerUnavailableError(
+        "the scheduler could not confirm the jobs: job(s) 5 could not be "
+        "checked (sacct timed out); no lease was written",
+        detail="sacct timed out",
+    )
+    result = _lease(LEASE_PATH, "5")
+    assert result.exit_code == 1
+    assert "could not confirm" in result.stderr and "not found" not in result.stderr
+    assert result.stdout == ""

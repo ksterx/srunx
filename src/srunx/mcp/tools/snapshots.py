@@ -57,6 +57,9 @@ def _project_dir(project: str | None) -> Path:
     if not project or not project.strip():
         raise ValueError("project is required: a directory inside the git repository")
     repo_dir = Path(project).expanduser()
+    if not repo_dir.is_absolute():
+        # A relative path would resolve against the server's own cwd.
+        raise ValueError(f"project must be an absolute path, got {project!r}")
     if not repo_dir.is_dir():
         raise ValueError(f"project {project!r} is not an existing directory")
     return repo_dir.resolve()
@@ -86,8 +89,9 @@ def snapshot_create(
 
     Args:
         cluster: SSH cluster name (required; see ``list_clusters``).
-        project: Directory inside the git repository to snapshot (required).
-            The server's own working directory is never used.
+        project: Absolute path of a directory inside the git repository to
+            snapshot (required). The server's own working directory is never
+            used.
         rev: Git revision (default ``HEAD``). Tracked changes are refused when
             the revision is HEAD.
 
@@ -133,8 +137,9 @@ def snapshot_lease(
     hand-built dependency chain or array) that use a ``snapshot_create`` path.
 
     Nothing is written unless the snapshot exists and is complete and every
-    job is found on the cluster (``not_found`` otherwise). Refreshes the
-    snapshot's last-requested time.
+    job is found on the cluster: ``not_found`` when the scheduler does not
+    know a job, ``unavailable`` when squeue / sacct could not answer (retry
+    later). Refreshes the snapshot's last-requested time.
 
     Args:
         cluster: SSH cluster name (required; see ``list_clusters``).
@@ -144,13 +149,15 @@ def snapshot_lease(
         snapshot_path: Absolute snapshot path on the cluster, as returned by
             ``snapshot_create`` (``<snapshot_root>/<repo_id>/trees/<sha>``).
             Give either this or ``project``.
-        project: Directory inside the git repository whose snapshot to lease
-            (the server's own working directory is never used).
+        project: Absolute path of a directory inside the git repository whose
+            snapshot to lease (the server's own working directory is never used).
         rev: Git revision with ``project`` (default ``HEAD``).
 
     Returns:
-        ``path`` (the snapshot), ``repo_id``, ``sha`` and ``leases`` as
-        ``{lease_id, job_id, cluster, path}``.
+        ``path`` (the snapshot), ``repo_id``, ``sha``, ``leases`` as
+        ``{lease_id, job_id, cluster, path}`` (one per array base id; a raw
+        task id is leased as its array) and ``warnings`` (e.g. a job that has
+        already ended or belongs to another user).
     """
     try:
         if not cluster or not cluster.strip():
@@ -190,6 +197,7 @@ def snapshot_lease(
                 }
                 for lease, path in zip(result.leases, result.lease_paths, strict=True)
             ],
+            warnings=list(result.notes),
         )
     except Exception as e:
         return error_from_exception(e)
