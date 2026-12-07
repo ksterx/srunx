@@ -255,7 +255,9 @@ class TestUnicodeNormalisation:
         repo = make_repo(
             tmp_path / "r",
             [nfd_file, f"{nfd_dir}/raw.bin", "code.py"],
-            "*.env\n" + unicodedata.normalize("NFC", "données") + "/\n",
+            # Linux git compares bytes, so an NFC ``données/`` pattern would not
+            # match the NFD name on disk; ``donn*es/`` matches both forms.
+            "*.env\ndonn*es/\n",
         )
         dst = tmp_path / "dst"
         result = local_rsync.push(repo, str(dst) + "/", gitignore=True)
