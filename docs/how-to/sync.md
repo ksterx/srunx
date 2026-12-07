@@ -115,8 +115,8 @@ srunx snapshot prune --cluster myserver --dry-run
   Run `srunx snapshot lease <path-or-rev> <jobid>...` after submitting them so
   `snapshot prune` keeps the snapshot while they are pending, running, or
   requeue-able. The snapshot must exist and every job must be found on the
-  cluster, or nothing is written. An array task id (`123_4`) protects the
-  whole array.
+  cluster, or nothing is written. An array task id (`123_4`), or a task's raw
+  `$SLURM_JOB_ID`, protects the whole array.
 - `snapshot prune` removes only snapshots that no pending, running, or
   requeue-able job can use (default `--older-than 7d`, minimum `1h`). If the
   scheduler cannot be queried it deletes nothing and exits 1.
