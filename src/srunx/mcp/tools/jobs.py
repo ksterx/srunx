@@ -193,6 +193,7 @@ def submit_job(
                 name=result.name,
                 status=job_to_dict(result.job)["status"],
                 route=result.route,
+                synced_mount=result.synced_mount,
                 sbatch_args=list(plan.extra_sbatch_args),
                 warnings=[*plan.warnings, *result.warnings],
             )

@@ -477,6 +477,7 @@ class TestSubmitJobSync:
         result = ssh.call(approve_new_target=True)
         assert result["success"] is True, result
         assert result["route"] == "in_place"
+        assert result["synced_mount"] == "ml"
         assert result["job_id"] == "88"
         assert ssh.rsync == ["ml"]
         assert approval.is_approved("gold", "/r/proj")
@@ -493,6 +494,7 @@ class TestSubmitJobSync:
     def test_no_sync_needs_no_approval(self, ssh):
         result = ssh.call(sync=False)
         assert result["success"] is True, result
+        assert result["synced_mount"] is None
         assert ssh.rsync == []
         ssh.rt.job_ops.submit_remote_sbatch.assert_called_once()
 
@@ -519,6 +521,7 @@ class TestSubmitJobSync:
         result = _call(ssh.rt, cluster="gold", script_path=str(outside))
         assert result["success"] is True, result
         assert result["route"] == "temp_upload"
+        assert result["synced_mount"] is None
         assert ssh.rsync == []
 
 
