@@ -91,6 +91,7 @@ srunx sbatch --snapshot --cluster myserver train.sbatch          # snapshot of H
 srunx sbatch --snapshot-rev v1.2.0 --cluster myserver train.sbatch
 
 srunx snapshot create [REV] --cluster myserver   # build only; prints the snapshot path
+srunx snapshot lease <REV|PATH> <JOBID>... --cluster myserver   # protect it for jobs sbatch'ed by hand
 srunx snapshot list --cluster myserver [--size] [-f json]
 srunx snapshot prune --cluster myserver --dry-run
 ```
@@ -109,6 +110,13 @@ srunx snapshot prune --cluster myserver --dry-run
   filter, or tracked changes when the commit is HEAD is rejected (exit 2).
   `--wrap`, `--template`, a local cluster, `--sync`, and `--force-sync` are
   rejected with `--snapshot`.
+- Jobs you submit yourself with plain `sbatch` (a driver on the cluster, a
+  hand-built dependency chain or array) using a snapshot path have no lease.
+  Run `srunx snapshot lease <path-or-rev> <jobid>...` after submitting them so
+  `snapshot prune` keeps the snapshot while they are pending, running, or
+  requeue-able. The snapshot must exist and every job must be found on the
+  cluster, or nothing is written. An array task id (`123_4`), or a task's raw
+  `$SLURM_JOB_ID`, protects the whole array.
 - `snapshot prune` removes only snapshots that no pending, running, or
   requeue-able job can use (default `--older-than 7d`, minimum `1h`). If the
   scheduler cannot be queried it deletes nothing and exits 1.

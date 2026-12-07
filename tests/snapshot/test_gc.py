@@ -26,6 +26,8 @@ from tests.snapshot.test_prune import (
     SHA2,
     active,
     inv,
+    lrec,
+    make_lease,
     repo,
     report,
     row,
@@ -91,6 +93,15 @@ def test_list_as_json_keeps_every_field():
     data = list_as_json(inventory, report(queue=q))
     assert data["root"] == "/r/snap"
     assert data["repos"][0]["snapshots"][0]["referenced_by"] == [55]
+
+
+def test_list_as_json_shows_who_wrote_each_lease():
+    sbatch = make_lease(1)
+    external = make_lease(2).model_copy(update={"source": "lease"})
+    ids = (sbatch.lease_id, external.lease_id)
+    inventory = inv(repo([snap(SHA, lease_ids=ids)], [lrec(sbatch), lrec(external)]))
+    leases = list_as_json(inventory, report())["repos"][0]["snapshots"][0]["leases"]
+    assert [x["source"] for x in leases] == [None, "lease"]
 
 
 def _removable_plan(*snaps):
