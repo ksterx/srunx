@@ -93,6 +93,9 @@ __all__ = ["SlurmSSHClient", "SlurmSSHClientSpec", "SSHMonitorTimeoutError"]
 
 logger = get_logger(__name__)
 
+#: Seconds between two status polls of a job being monitored to completion.
+MONITOR_POLL_INTERVAL: float = 10
+
 
 class SlurmSSHClient:
     """SSH-transport SLURM client. Sibling of :class:`LocalClient`."""
@@ -1315,7 +1318,7 @@ class SlurmSSHClient:
     def _monitor_until_terminal(
         self,
         job_id: str,
-        poll_interval: int = 10,
+        poll_interval: float | None = None,
         *,
         timeout: float | None = -1.0,
         control: RunControl | None = None,
@@ -1341,6 +1344,8 @@ class SlurmSSHClient:
         """
         import time as _time
 
+        if poll_interval is None:
+            poll_interval = MONITOR_POLL_INTERVAL
         effective_timeout: float | None
         if timeout is not None and timeout < 0:
             # Sentinel — caller did not specify a timeout. Pick up the env

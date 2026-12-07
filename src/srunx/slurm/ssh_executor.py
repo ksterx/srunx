@@ -121,10 +121,12 @@ class SlurmSSHExecutorPool:
         callbacks: Sequence[Callback] | None = None,
         size: int = 8,
         submission_source: str = "web",
+        lease_timeout: float = 30.0,
     ) -> None:
         if size <= 0:
             raise ValueError(f"Pool size must be positive, got {size}")
         self._spec = spec
+        self._lease_timeout = lease_timeout
         self._callbacks: list[Callback] = list(callbacks) if callbacks else []
         self._size = size
         # Propagated into each cloned client's ``submission_source`` so
@@ -156,8 +158,11 @@ class SlurmSSHExecutorPool:
             submission_source=self._submission_source,
         )
 
-    def _acquire(self, timeout: float | None = 30.0) -> SlurmSSHClient:
-        """Pop a free client, build a new one, or block up to ``timeout``."""
+    def _acquire(self, timeout: float | None = None) -> SlurmSSHClient:
+        """Pop a free client, build a new one, or block up to ``timeout``
+        (default: the pool's ``lease_timeout``)."""
+        if timeout is None:
+            timeout = self._lease_timeout
         if self._closed:
             raise RuntimeError("SlurmSSHExecutorPool is closed")
 
