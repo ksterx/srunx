@@ -525,6 +525,25 @@ class TestSubmitJobSync:
         assert ssh.rsync == []
 
 
+class TestSubmitJobGitignoredScript:
+    def test_gitignored_in_place_script_is_a_usage_error(
+        self, ssh, git_config, monkeypatch
+    ):
+        """#266: the mount sync skips it, so the cluster would run a stale copy."""
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", str(ssh.mount)], check=True)
+        (ssh.mount / ".gitignore").write_text(ssh.script.name + "\n")
+
+        result = ssh.call(approve_new_target=True)
+
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+        assert "git-ignored" in result["error"]
+        assert ssh.rsync == []
+        ssh.rt.job_ops.submit_remote_sbatch.assert_not_called()
+
+
 class TestSubmitJobSnapshot:
     def test_snapshot_requires_project(self, ssh):
         result = ssh.call(snapshot=True)

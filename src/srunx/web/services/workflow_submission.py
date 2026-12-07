@@ -59,6 +59,7 @@ from srunx.slurm.clients.ssh import SlurmSSHClient
 from ..run_ownership import RUN_LOCK_KEEPER
 from ..schemas.workflows import WorkflowRunRequest
 from ._submission_common import (
+    MountScriptRejectedError,
     MountSyncFailedError,
     build_submission_context,
     enforce_shell_script_roots,
@@ -734,6 +735,11 @@ class WorkflowSubmissionService:
 
                     await anyio.to_thread.run_sync(functools.partial(_fail, reason))
                     raise
+        except MountScriptRejectedError as exc:
+            # A git-ignored in-place script (#266), found before any sync.
+            reason = str(exc)
+            await anyio.to_thread.run_sync(functools.partial(_fail, reason))
+            raise HTTPException(status_code=422, detail=reason) from exc
         except MountSyncFailedError as exc:
             # Lock-acquisition failures land here (raised from
             # ``hold_workflow_mounts_web`` before the body runs). Mark

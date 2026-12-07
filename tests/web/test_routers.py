@@ -2429,6 +2429,104 @@ class TestWorkflowsRouterInPlace:
         # Critical: must NOT be classified as a sync failure.
         assert "Mount sync failed" not in detail
 
+    @staticmethod
+    def _run_status(workflow_name: str) -> str | None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.workflow_runs import (
+            WorkflowRunRepository,
+        )
+
+        conn = open_connection()
+        try:
+            runs = [
+                r
+                for r in WorkflowRunRepository(conn).list_all()
+                if r.workflow_name == workflow_name
+            ]
+        finally:
+            conn.close()
+        assert len(runs) == 1
+        return runs[0].status
+
+    def test_gitignored_script_is_a_422_and_fails_the_run(
+        self,
+        client: TestClient,
+        mock_adapter: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#266: the sync never uploads a git-ignored in-place script. The run
+        row already exists, so it is marked failed (not left pending)."""
+        from unittest.mock import patch
+
+        mount_local = tmp_path / "project"
+        script = mount_local / "run.sh"
+        script.write_text("#!/bin/bash\necho ok\n")
+        profile = self._make_profile_with_mount(mount_local)
+        self._write_workflow_yaml(
+            tmp_path,
+            "ignored-wf",
+            f"name: ignored-wf\njobs:\n  - name: only\n    path: {script}\n",
+        )
+        sessions: list = []
+        with (
+            self._patch_profile(monkeypatch, profile),
+            patch("srunx.sync.gitignore.push_skips", lambda *a: True),
+            patch(
+                "srunx.sync.service.mount_sync_session",
+                self._fake_session_factory(sessions),
+            ),
+        ):
+            resp = client.post("/api/workflows/ignored-wf/run", params={"mount": MOUNT})
+
+        assert resp.status_code == 422, resp.text
+        assert "git-ignored" in resp.json()["detail"]
+        assert sessions == []
+        mock_adapter.submit_remote_sbatch.assert_not_called()
+        mock_adapter.submit_job.assert_not_called()
+        assert self._run_status("ignored-wf") == "failed"
+
+    def test_git_failure_is_a_mount_sync_failure(
+        self,
+        client: TestClient,
+        mock_adapter: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import patch
+
+        from srunx.sync.gitignore import GitIgnoreError
+
+        def boom(*_a: object) -> bool:
+            raise GitIgnoreError("git ls-files failed")
+
+        mount_local = tmp_path / "project"
+        script = mount_local / "run.sh"
+        script.write_text("#!/bin/bash\necho ok\n")
+        profile = self._make_profile_with_mount(mount_local)
+        self._write_workflow_yaml(
+            tmp_path,
+            "git-fail-wf",
+            f"name: git-fail-wf\njobs:\n  - name: only\n    path: {script}\n",
+        )
+        with (
+            self._patch_profile(monkeypatch, profile),
+            patch("srunx.sync.gitignore.push_skips", boom),
+            patch(
+                "srunx.sync.service.mount_sync_session",
+                self._fake_session_factory([]),
+            ),
+        ):
+            resp = client.post(
+                "/api/workflows/git-fail-wf/run", params={"mount": MOUNT}
+            )
+
+        assert resp.status_code == 502, resp.text
+        assert "Mount sync failed" in resp.json()["detail"]
+        assert "git ls-files failed" in resp.json()["detail"]
+        mock_adapter.submit_remote_sbatch.assert_not_called()
+        assert self._run_status("git-fail-wf") == "failed"
+
 
 class TestStringJobIds:
     """Array task ids (``123_4``) route end to end as strings (REQ-F1)."""

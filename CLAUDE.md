@@ -165,7 +165,8 @@ canonical home in the mount.
 Mounts come from the project config: the project root maps to
 `[clusters.<c>] remote_dir` (default: the remote
 `$XDG_DATA_HOME/srunx/workspaces/<name>-<hash>`), plus any extra
-`[[clusters.<c>.mounts]]` (`name` / `local` / `remote` / `sync` / `exclude`).
+`[[clusters.<c>.mounts]]` (`name` / `local` / `remote` / `sync` / `exclude` /
+`gitignore`).
 
 Sync settings live under `[sync]` in the user (or system) config
 (`$XDG_CONFIG_HOME/srunx/config.toml`):
@@ -178,10 +179,68 @@ warn_dirty = true
 require_clean = false
 owner_check = true
 verify_remote_hash = false
+gitignore = true
 ```
 
 Per-invocation overrides: `srunx sbatch --sync` / `--no-sync` /
 `--force-sync`. (The old `SRUNX_SYNC_*` env vars no longer exist.)
+
+##### Git-ignored files are not pushed (#266)
+Every push of a configured mount (`cluster sync`, sbatch / `flow run`
+auto-sync, MCP `sync_files` / `inspect_mount`, Web sync routes) skips the
+untracked paths that `git -C <mount.local> ls-files --others --ignored
+--exclude-standard --directory` reports, when `mount.local` is in a git work
+tree (`.gitignore`, `.git/info/exclude` and `core.excludesFile` all apply;
+tracked files are still sent). They go to rsync as anchored, wildcard-escaped
+excludes via `--exclude-from`, each in both NFC and NFD form (macOS git
+reports names precomposed while the disk may hold them decomposed). Not a work
+tree, or no `git`: no filter. A git error inside a work tree, or an ignored
+name containing a line break, fails the push with nothing sent. See
+`src/srunx/sync/gitignore.py`.
+
+- **Mirrors never delete ignored paths.** `ls-files` only knows local paths,
+  so a `--delete` push first dry-runs, asks `git check-ignore` which deletion
+  candidates are ignored (remote-only `outputs/`, an old `.env`) and protects
+  them with `P` rules (`--filter=merge`, with their parent directories) for the
+  real run; previews (`--dry-run`, `inspect_mount`) and the `max_delete` count
+  show the protected result. A pull with `--delete` protects the local ignored
+  paths the same way (they never reach the cluster); ignored remote content is
+  still pulled. A protected directory is not descended into, so a parent kept
+  for an ignored file also keeps its other cluster-only contents (`logs/other.txt`
+  stays next to a protected `logs/run.env` when `logs/` is gone locally).
+- **Copies uploaded before this filter existed stay on the cluster** (an old
+  `.env`, a venv): they are excluded now, so no sync reports, overwrites or
+  mirrors them away. Delete them on the cluster by hand; the `cluster sync`
+  summary says so whenever something is skipped.
+- **A git-ignored job script is refused** (`sbatch` exit 2 incl. `--dry-run`,
+  `flow run` exit 2, MCP `usage_error`, Web workflow run HTTP 422 with the run
+  marked failed) when it would run in place from a
+  synced mount with the filter on: the sync never uploads it, so the cluster
+  would run a stale copy. Web sweep cells upload their scripts instead of
+  running them in place, so a Web sweep is not refused. Un-ignore it
+  (`git add -f`) or set `gitignore = false`
+  on the mount. A workflow ShellJob whose Jinja render changes the script is
+  uploaded as a rendered copy and is not refused. A run that does not sync
+  (`--no-sync` on `sbatch` / `flow run`, MCP `sync=False`) is not refused
+  either: nothing is pushed, so the cluster's copy is used as is, as for a
+  `sync = false` mount.
+- **A mount whose root is itself git-ignored** (e.g. an extra `data/` mount
+  when `data/` is in `.gitignore`) is not filtered — git only reports the root
+  as ignored, and excluding it would send nothing. `cluster sync` and the
+  auto-sync notice say so; use the mount's `exclude` for files that must stay
+  local. Its scripts are uploaded, so they are not refused, and a `--delete`
+  push mirrors it without protecting anything.
+
+Setting: mount `gitignore`, else the project's `[clusters.<c>] gitignore`
+(root mount only; also allowed in the user's `[projects.<name>.clusters.<c>]`),
+else `[sync] gitignore` (default `true`). `srunx cluster sync` (incl.
+`--dry-run`) prints the count and first few skipped paths; auto-sync prints it
+once per (cluster, remote mount), remembered in
+`<state_dir>/gitignore-notices.json`; MCP `sync_files` push returns
+`gitignored_skipped` / `gitignored_sample`. The upload manifest's inventory
+uses the same filter, and its exclude fingerprint carries a fixed
+`<git-ignored paths>` marker rather than the paths, so a new ignored file does
+not reset it.
 
 ##### Configuration (TOML, layered)
 Files (see `src/srunx/common/paths.py`; `srunx config paths` lists them):

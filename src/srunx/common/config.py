@@ -164,6 +164,13 @@ class SyncDefaults(BaseModel):
         default=False,
         description="SHA-256 the submitted script on both ends after sync.",
     )
+    gitignore: bool = Field(
+        default=True,
+        description=(
+            "Skip the untracked files git ignores when pushing a mount that is "
+            "in a git work tree. A mount's own ``gitignore`` wins."
+        ),
+    )
 
 
 class SrunxConfig(BaseModel):
@@ -309,6 +316,7 @@ class MountSpec(BaseModel):
     remote: str
     sync: bool = True
     exclude: list[str] = Field(default_factory=list)
+    gitignore: bool | None = None
 
     @field_validator("remote")
     @classmethod
@@ -326,6 +334,8 @@ class ProjectClusterOverride(BaseModel):
     remote_dir: str | None = None
     sync: bool | None = None
     exclude: list[str] | None = None
+    # Applies to the root mount only; extra mounts set their own.
+    gitignore: bool | None = None
     mounts: list[MountSpec] | None = None
 
     @field_validator("remote_dir")
@@ -491,6 +501,7 @@ class Mount(BaseModel):
     remote: str
     sync: bool = True
     exclude: tuple[str, ...] = ()
+    gitignore: bool = True
 
 
 def _load_file(path: Path, model: type[BaseModel]) -> tuple[dict[str, Any], Any]:
@@ -665,6 +676,19 @@ class Settings:
         remote_dir = pc.remote_dir or default_workspace(
             cluster, self.project.name, self.project_root, fetch=fetch_remote
         )
+        default_gitignore: bool | None = None
+
+        def gitignore(*values: bool | None) -> bool:
+            # Mount value, then the project cluster's (root mount only), then
+            # ``[sync] gitignore`` — resolved lazily, once.
+            nonlocal default_gitignore
+            for value in values:
+                if value is not None:
+                    return value
+            if default_gitignore is None:
+                default_gitignore = self.effective(cluster).sync.gitignore
+            return default_gitignore
+
         out: list[Mount] = []
         if remote_dir:
             out.append(
@@ -674,6 +698,7 @@ class Settings:
                     remote=remote_dir,
                     sync=pc.sync if pc.sync is not None else True,
                     exclude=tuple(pc.exclude or ()),
+                    gitignore=gitignore(pc.gitignore),
                 )
             )
         for m in pc.mounts or []:
@@ -687,6 +712,7 @@ class Settings:
                     remote=m.remote,
                     sync=m.sync,
                     exclude=tuple(m.exclude),
+                    gitignore=gitignore(m.gitignore),
                 )
             )
         names = [m.name for m in out]

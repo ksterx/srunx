@@ -281,6 +281,8 @@ def local_inventory(
     client: RsyncClient,
     local_path: str,
     exclude_patterns: Sequence[str] | None = None,
+    *,
+    gitignore: bool = False,
 ) -> list[str]:
     """List the files a sync of *local_path* would upload.
 
@@ -291,8 +293,12 @@ def local_inventory(
 
     Directories are omitted — only files are recorded, since a directory that
     lingers because it still holds job output is not itself a stale file.
+
+    Pass the mount's ``gitignore`` so the inventory uses the push's filter.
     """
-    return client.list_local_files(local_path, exclude_patterns=exclude_patterns)
+    return client.list_local_files(
+        local_path, exclude_patterns=exclude_patterns, gitignore=gitignore
+    )
 
 
 def read(client: RsyncClient, mount: MountConfig) -> SyncManifest | None:
