@@ -751,3 +751,102 @@ class TestHelpers:
         (t,) = targets[REPO_DIR]
         assert t.sha == SHA and t.fingerprint == s.fingerprint
         assert t.lease_ids == (lease.lease_id,)
+
+
+# ----------------------------------------- leases from ``snapshot lease`` (#253)
+
+
+def _array_cluster(squeue_rows: list[str], sacct_rows: list[str]):
+    """Scheduler answering round trip 1 for array 123 (base id leases)."""
+    import re
+
+    from srunx.snapshot.job_states import SQUEUE_SEP
+
+    def run(cmd: str) -> tuple[str, str, int]:
+        m = re.search(r"__SRUNX_([0-9a-f]+)_DATE__", cmd)
+        assert m, "only round trip 1 is expected"
+        n = m.group(1)
+
+        def section(name: str, body: str) -> str:
+            return f"__SRUNX_{n}_{name}__\n{body}\nRC 0\n"
+
+        rows = "\n".join(r.replace("|", SQUEUE_SEP) for r in squeue_rows)
+        return (
+            section("DATE", str(NOW))
+            + section("SQUEUE", rows)
+            + section("SACCT0", "\n".join(sacct_rows))
+            + section("CONFIG", ""),
+            "",
+            0,
+        )
+
+    return run
+
+
+def _external(n: int = 1) -> Lease:
+    lease = Lease.new_external(
+        repo_id=REPO,
+        sha=SHA,
+        snapshot_path=f"{REPO_DIR}/trees/{SHA}",
+        profile="p",
+        job_id=123,
+        cluster="clusterA",
+    )
+    return lease.model_copy(update={"lease_id": lid(n)})
+
+
+def _sbatch_style(n: int = 1) -> Lease:
+    return make_lease(n, job_id=123, cluster="clusterA")
+
+
+class TestExternalLeases:
+    """``srunx snapshot lease`` leases are judged exactly like ``sbatch --snapshot`` ones."""
+
+    def _verdict(self, lease: Lease, squeue: list[str], sacct: list[str]):
+        from srunx.snapshot.job_states import query_job_states
+
+        inventory = inv(
+            repo(
+                [snap(lease_ids=(lease.lease_id,))], [lrec(lease, mtime=NOW - 5 * DAY)]
+            )
+        )
+        jobs = query_job_states(
+            job_ids_to_query(inventory), _array_cluster(squeue, sacct)
+        )
+        assert jobs.error is None
+        (verdict,) = decide(inventory, jobs, POLICY).verdicts
+        return verdict
+
+    @pytest.mark.parametrize(
+        ("squeue", "sacct"),
+        [
+            # A pending task keeps the array parent's lease, whatever accounting says.
+            (["123|130|PENDING|/w|run.sh"], ["123_1|COMPLETED|1|clusterA"]),
+            # Accounting alone: one task still running.
+            (
+                [],
+                [
+                    f"123_1|COMPLETED|{NOW - 5 * DAY}|clusterA",
+                    "123_2|RUNNING|Unknown|clusterA",
+                ],
+            ),
+        ],
+    )
+    def test_array_parent_is_active_while_any_task_is(
+        self, squeue: list[str], sacct: list[str]
+    ) -> None:
+        for lease in (_external(), _sbatch_style()):
+            v = self._verdict(lease, squeue, sacct)
+            assert not v.remove and v.reason == "live-lease", v
+            assert [x.reason for x in v.leases] == ["job-active"]
+
+    def test_finished_array_releases_both_kinds_alike(self) -> None:
+        sacct = [
+            f"123_1|COMPLETED|{NOW - 5 * DAY}|clusterA",
+            f"123_2|FAILED|{NOW - 4 * DAY}|clusterA",
+        ]
+        verdicts = [self._verdict(x, [], sacct) for x in (_external(), _sbatch_style())]
+        assert all(v.remove for v in verdicts)
+        assert verdicts[0].reason == verdicts[1].reason
+        assert verdicts[0].message == verdicts[1].message
+        assert [x.reason for x in verdicts[0].leases] == ["job-finished"]

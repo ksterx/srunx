@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,12 @@ from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
 from srunx.snapshot.job_states import SlurmExecute
 from srunx.snapshot.lease import Lease
 from srunx.snapshot.local_git import SnapshotPlan
-from srunx.snapshot.remote import CommitResult, ProbeResult
+from srunx.snapshot.remote import (
+    CommitResult,
+    LocatedSnapshot,
+    ProbeResult,
+    SnapshotTarget,
+)
 from srunx.snapshot.service import PreparedSnapshot, SnapshotService
 from srunx.ssh.core.config import MountConfig, ServerProfile
 
@@ -33,6 +38,9 @@ class FakeStore:
         self.bound_lease: Lease | None = None
         self.push_error: Exception | None = None
         self.commit_error: Exception | None = None
+        self.locate_error: Exception | None = None
+        self.located_target: SnapshotTarget | None = None
+        self.written: list[Lease] = []
 
     def probe(self, *, repo_id: str, sha: str) -> ProbeResult:
         self.calls.append("probe")
@@ -70,6 +78,22 @@ class FakeStore:
         self.calls.append("delete_lease")
         if self.delete_error:
             raise self.delete_error
+
+    def locate(self, target: SnapshotTarget) -> LocatedSnapshot:
+        self.calls.append("locate")
+        self.located_target = target
+        if self.locate_error:
+            raise self.locate_error
+        return LocatedSnapshot(
+            root="/r/snap", repo_dir=REPO_DIR, git="/usr/bin/git", path=TREE
+        )
+
+    def write_leases(
+        self, *, located: LocatedSnapshot, sha: str, leases: Sequence[Lease]
+    ) -> tuple[str, ...]:
+        self.calls.append("write_leases")
+        self.written = list(leases)
+        return tuple(f"{REPO_DIR}/leases/{x.lease_id}.json" for x in leases)
 
 
 def make_plan(
@@ -418,3 +442,135 @@ def test_commit_failure_without_push_failure_is_unchanged() -> None:
     store.commit_error = SnapshotRemoteError("lock timeout")
     with pytest.raises(SnapshotRemoteError, match="lock timeout"):
         make_service(store).create(make_plan())
+
+
+# ------------------------------------------------------- lease_jobs (#253)
+
+from srunx.snapshot.errors import SnapshotNotFoundError  # noqa: E402
+from srunx.snapshot.service import (  # noqa: E402
+    lease_job_ids,
+    resolve_lease_target,
+)
+
+TARGET = SnapshotTarget(repo_id="proj-0123456789ab", sha=SHA)
+
+
+def _per_job_runner(known: dict[int, str]) -> SlurmExecute:
+    """Answers the cluster lookup for *known* job ids, nothing for the rest."""
+
+    def run(cmd: str) -> tuple[str, str, int]:
+        n = re.search(r"__SRUNX_([0-9a-f]+)_CLUSTERQ__", cmd)
+        jid = re.search(r"squeue -h -j (\d+) ", cmd)
+        assert n and jid
+        rows = known.get(int(jid.group(1)), "")
+        return (
+            f"__SRUNX_{n.group(1)}_CLUSTERQ__\n{rows}\nRC 0\n"
+            f"__SRUNX_{n.group(1)}_CLUSTERA__\n{rows}\nRC 0\n",
+            "",
+            0,
+        )
+
+    return run
+
+
+class TestLeaseJobIds:
+    def test_plain_task_and_duplicates(self) -> None:
+        assert lease_job_ids(["5", "123_4", "123", " 7 ", "123_9"]) == [5, 123, 7]
+
+    @pytest.mark.parametrize(
+        "bad", ["", "abc", "0", "00_1", "123_[1-5]", "123+0", "-1", "1.5", "12 3"]
+    )
+    def test_rejects(self, bad: str) -> None:
+        with pytest.raises(SnapshotValidationError, match="invalid job id"):
+            lease_job_ids([bad])
+
+    def test_requires_one(self) -> None:
+        with pytest.raises(SnapshotValidationError, match="at least one"):
+            lease_job_ids([])
+
+
+class TestResolveLeaseTarget:
+    def test_absolute_path_is_a_snapshot_path(self) -> None:
+        t = resolve_lease_target(
+            f"/r/snap/proj-0123456789ab/trees/{SHA}", start=Path("/x")
+        )
+        assert t == SnapshotTarget(repo_id="proj-0123456789ab", sha=SHA, root="/r/snap")
+
+    def test_anything_else_is_a_revision(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: dict[str, object] = {}
+
+        def fake(*, start: Path, rev: str | None) -> tuple[str, str]:
+            seen.update(start=start, rev=rev)
+            return "proj-0123456789ab", SHA
+
+        monkeypatch.setattr("srunx.snapshot.service.resolve_snapshot_id", fake)
+        t = resolve_lease_target("v1.2", start=Path("/repo"))
+        assert t == TARGET and seen == {"start": Path("/repo"), "rev": "v1.2"}
+
+
+class TestLeaseJobs:
+    def test_writes_bound_external_leases_with_the_looked_up_cluster(self) -> None:
+        store = FakeStore()
+        service = make_service(
+            store, slurm_execute=_per_job_runner({123: "clusterA", 7: "clusterA"})
+        )
+        result = service.lease_jobs(TARGET, ["123_4", "7", "123"])
+        assert store.calls == ["locate", "write_leases"]
+        assert store.located_target == TARGET
+        assert [x.job_id for x in store.written] == [123, 7]
+        for x in store.written:
+            assert x.state == "bound" and x.cluster == "clusterA"
+            assert x.source == "lease" and x.profile == "prof"
+            assert x.snapshot_path == TREE and x.sha == SHA
+            assert x.repo_id == "proj-0123456789ab"
+        assert result.path == TREE and result.leases == tuple(store.written)
+        assert result.lease_paths == tuple(
+            f"{REPO_DIR}/leases/{x.lease_id}.json" for x in store.written
+        )
+
+    def test_one_unknown_job_writes_no_lease_at_all(self) -> None:
+        store = FakeStore()
+        service = make_service(store, slurm_execute=_per_job_runner({1: "c"}))
+        with pytest.raises(SnapshotNotFoundError, match="job\\(s\\) 2, 3 not found"):
+            service.lease_jobs(TARGET, ["1", "2", "3"])
+        assert "write_leases" not in store.calls
+
+    def test_failed_lookup_counts_as_not_found(self) -> None:
+        def boom(cmd: str) -> tuple[str, str, int]:
+            raise RuntimeError("ssh down")
+
+        store = FakeStore()
+        with pytest.raises(SnapshotNotFoundError):
+            make_service(store, slurm_execute=boom).lease_jobs(TARGET, ["1"])
+        assert "write_leases" not in store.calls
+
+    def test_missing_snapshot_stops_before_any_job_lookup(self) -> None:
+        store = FakeStore()
+        store.locate_error = SnapshotNotFoundError("snapshot missing")
+        calls: list[str] = []
+        service = make_service(store, slurm_execute=_sacct_runner("c\n", calls=calls))
+        with pytest.raises(SnapshotNotFoundError, match="snapshot missing"):
+            service.lease_jobs(TARGET, ["1"])
+        assert calls == [] and "write_leases" not in store.calls
+
+    def test_bad_job_id_and_no_runner_fail_before_any_remote_call(self) -> None:
+        store = FakeStore()
+        with pytest.raises(SnapshotValidationError):
+            make_service(store, slurm_execute=_sacct_runner("c\n")).lease_jobs(
+                TARGET, ["x"]
+            )
+        with pytest.raises(SnapshotRemoteError, match="no SLURM command runner"):
+            make_service(store, slurm_execute=None).lease_jobs(TARGET, ["1"])
+        assert store.calls == []
+
+    def test_literal_root_conflict_fails_before_any_remote_call(self) -> None:
+        store = FakeStore()
+        service = make_service(
+            store,
+            slurm_execute=_sacct_runner("c\n"),
+            snapshot_root="/data/proj/snap",
+            mounts=[MountConfig(name="m", local="/l", remote="/data/proj")],
+        )
+        with pytest.raises(SnapshotValidationError):
+            service.lease_jobs(TARGET, ["1"])
+        assert store.calls == []

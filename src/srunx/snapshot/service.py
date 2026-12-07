@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -11,17 +12,24 @@ from typing import Any, Literal, Protocol
 from loguru import logger
 
 from srunx.common.exceptions import SbatchRejectedError
-from srunx.domain.job_ids import base_job_id
-from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
+from srunx.domain.job_ids import base_job_id, has_positive_base
+from srunx.snapshot.errors import (
+    SnapshotNotFoundError,
+    SnapshotRemoteError,
+    SnapshotValidationError,
+)
 from srunx.snapshot.job_states import SlurmExecute, query_job_cluster
 from srunx.snapshot.lease import Lease
-from srunx.snapshot.local_git import SnapshotPlan
+from srunx.snapshot.local_git import SnapshotPlan, resolve_snapshot_id
 from srunx.snapshot.remote import (
     CommitResult,
+    LocatedSnapshot,
     ProbeResult,
     RemoteShell,
     RemoteSnapshotStore,
+    SnapshotTarget,
     literal_root_conflict,
+    parse_snapshot_path,
 )
 from srunx.ssh.core.config import ServerProfile
 
@@ -40,6 +48,46 @@ class SnapshotStore(Protocol):
     def bind(self, *, repo_dir: str, lease: Lease) -> bool: ...
 
     def delete_lease(self, *, repo_dir: str, lease_id: str) -> None: ...
+
+    def locate(self, target: SnapshotTarget) -> LocatedSnapshot: ...
+
+    def write_leases(
+        self, *, located: LocatedSnapshot, sha: str, leases: Sequence[Lease]
+    ) -> tuple[str, ...]: ...
+
+
+_LEASE_JOB_ID_RE = re.compile(r"\d+(_\d+)?")
+
+
+def resolve_lease_target(spec: str, *, start: Path) -> SnapshotTarget:
+    """An absolute snapshot path, or a git revision of the repository at *start*."""
+    if spec.startswith("/"):
+        return parse_snapshot_path(spec)
+    repo_id, sha = resolve_snapshot_id(start=start, rev=spec)
+    return SnapshotTarget(repo_id=repo_id, sha=sha)
+
+
+def lease_job_ids(job_ids: Sequence[str]) -> list[int]:
+    """Integer base ids to lease, in order, without duplicates.
+
+    Lease files store the integer base id, as ``sbatch --snapshot`` binds an
+    array: a task id (``123_4``) leases its whole array ``123``, which prune
+    keeps while any task is pending, running or requeue-able.
+    """
+    if not job_ids:
+        raise SnapshotValidationError("at least one job id is required")
+    out: list[int] = []
+    for raw in job_ids:
+        text = raw.strip()
+        if not _LEASE_JOB_ID_RE.fullmatch(text) or not has_positive_base(text):
+            raise SnapshotValidationError(
+                f"invalid job id {raw!r} (expected a job id such as 123 or an "
+                "array task such as 123_4)"
+            )
+        base = int(base_job_id(text))
+        if base not in out:
+            out.append(base)
+    return out
 
 
 @dataclass(frozen=True)
@@ -64,6 +112,15 @@ class PreparedSnapshot:
 
     def env_vars(self) -> dict[str, str]:
         return {"SRUNX_CODE_DIR": self.path, "SRUNX_SNAPSHOT_SHA": self.plan.sha}
+
+
+@dataclass(frozen=True)
+class LeasedSnapshot:
+    path: str
+    repo_id: str
+    sha: str
+    leases: tuple[Lease, ...]
+    lease_paths: tuple[str, ...]
 
 
 class LeaseHandle:
@@ -203,6 +260,61 @@ class SnapshotService:
         self._check_root()
         prepared, _, _ = self._prepare(plan, leased=False)
         return prepared
+
+    def lease_jobs(
+        self, target: SnapshotTarget, job_ids: Sequence[str]
+    ) -> LeasedSnapshot:
+        """Lease an existing snapshot to jobs submitted outside ``sbatch --snapshot``.
+
+        Everything is validated before anything is written: the job ids, the
+        snapshot (it must exist and be complete), and every job (found on this
+        cluster by the bind-time cluster lookup, whose answer is recorded). If
+        any check fails no lease is written. The leases are then written in
+        one script under the repo lock, which re-checks the snapshot and
+        refreshes its last-requested time first.
+        """
+        self._check_root()
+        base_ids = lease_job_ids(job_ids)
+        if self._slurm_execute is None:
+            raise SnapshotRemoteError(
+                "no SLURM command runner is available to verify the jobs; "
+                "no lease was written"
+            )
+        located = self._store.locate(target)
+        clusters: dict[int, str] = {}
+        missing: list[int] = []
+        for jid in base_ids:
+            cluster = query_job_cluster(jid, self._slurm_execute)
+            if cluster is None:
+                missing.append(jid)
+            else:
+                clusters[jid] = cluster
+        if missing:
+            raise SnapshotNotFoundError(
+                f"job(s) {', '.join(str(j) for j in missing)} not found on this "
+                "cluster (neither squeue nor sacct reported its Slurm cluster); "
+                "no lease was written"
+            )
+        leases = tuple(
+            Lease.new_external(
+                repo_id=target.repo_id,
+                sha=target.sha,
+                snapshot_path=located.path,
+                profile=self._profile_name,
+                job_id=jid,
+                cluster=clusters[jid],
+            )
+            for jid in base_ids
+        )
+        paths = self._store.write_leases(located=located, sha=target.sha, leases=leases)
+        logger.debug("Leased {} to job(s) {}", located.path, base_ids)
+        return LeasedSnapshot(
+            path=located.path,
+            repo_id=target.repo_id,
+            sha=target.sha,
+            leases=leases,
+            lease_paths=paths,
+        )
 
     @contextmanager
     def leased_snapshot(self, plan: SnapshotPlan) -> Iterator[LeaseHandle]:
