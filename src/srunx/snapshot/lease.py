@@ -33,6 +33,10 @@ class Lease(BaseModel):
     # Cluster name from sacct at bind time; None when it could not be learned.
     # A lease written before this field existed loads as None (schema stays 1).
     cluster: str | None = None
+    # Who wrote the lease: "lease" for ``srunx snapshot lease`` (a job submitted
+    # outside srunx); None for ``sbatch --snapshot`` and older leases. Prune
+    # ignores it. A plain string so a future value never makes a lease unreadable.
+    source: str | None = None
 
     @classmethod
     def new_provisional(
@@ -51,6 +55,23 @@ class Lease(BaseModel):
             created_at=_now(),
             bound_at=None,
         )
+
+    @classmethod
+    def new_external(
+        cls,
+        *,
+        repo_id: str,
+        sha: str,
+        snapshot_path: str,
+        profile: str,
+        job_id: int,
+        cluster: str,
+    ) -> Lease:
+        """A bound lease for a job submitted outside ``srunx sbatch --snapshot``."""
+        bound = cls.new_provisional(
+            repo_id=repo_id, sha=sha, snapshot_path=snapshot_path, profile=profile
+        ).bound(job_id, cluster=cluster)
+        return bound.model_copy(update={"source": "lease"})
 
     def bound(self, job_id: int, *, cluster: str | None = None) -> Lease:
         return self.model_copy(

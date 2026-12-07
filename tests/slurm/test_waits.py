@@ -114,6 +114,22 @@ class TestWaitForTerminal:
         outcome, _ = _run(query)
         assert outcome.status == "COMPLETED"
 
+    def test_later_denied_command_ends_the_wait(self):
+        """A denied command is not a hiccup: retrying cannot succeed (#256)."""
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        calls = {"n": 0}
+
+        def query():
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise SchedulerCommandDeniedError("sinfo", cluster="c")
+            return JobSnapshot(status="RUNNING")
+
+        with pytest.raises(SchedulerCommandDeniedError):
+            _run(query)
+        assert calls["n"] == 2
+
     def test_timeout_above_cap_rejected(self):
         with pytest.raises(ValueError, match="timeout"):
             _run(_seq("RUNNING"), timeout=MAX_WAIT_SECONDS + 1)

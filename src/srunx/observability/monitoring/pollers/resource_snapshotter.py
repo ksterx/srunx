@@ -6,6 +6,10 @@ table. Exceptions propagate out of :meth:`run_cycle` so the
 :class:`~srunx.observability.monitoring.pollers.supervisor.PollerSupervisor` can apply its exponential
 backoff — per design.md § "Error Scenarios" #2, transient SLURM outages must
 not take down the lifespan.
+
+A cluster that denies ``sinfo`` to this user (#256) is not transient: the
+cycle logs one warning, skips the row and returns, so the poller keeps its
+normal interval instead of logging an error on every backoff retry.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from typing import Any, Protocol
 
 import anyio
 
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.common.logging import get_logger
 from srunx.observability.storage.connection import open_connection
 from srunx.observability.storage.models import ResourceSnapshot as DbResourceSnapshot
@@ -74,20 +79,38 @@ class ResourceSnapshotter:
         self._db_path = db_path
         self.interval_seconds = interval_seconds
         self.partition = partition
+        # Message of the denial already warned about; ``None`` after a
+        # successful cycle so a later denial is reported again.
+        self._denied_reported: str | None = None
 
     async def run_cycle(self) -> None:
         """Fetch one snapshot from SLURM and persist it.
 
+        A denied ``sinfo`` (:class:`SchedulerCommandDeniedError`) is logged
+        once as a warning and the cycle returns without a row.
+
         Raises:
-            Exception: Any exception from the resource monitor or DB layer
-                is re-raised so :class:`PollerSupervisor` can back off.
+            Exception: Any other exception from the resource monitor or DB
+                layer is re-raised so :class:`PollerSupervisor` can back off.
         """
         start_ns = time.monotonic_ns()
 
         # get_current_snapshot shells out to sinfo/squeue — strictly blocking.
-        raw_snapshot = await anyio.to_thread.run_sync(
-            self.resource_monitor.get_current_snapshot
-        )
+        try:
+            raw_snapshot = await anyio.to_thread.run_sync(
+                self.resource_monitor.get_current_snapshot
+            )
+        except SchedulerCommandDeniedError as exc:
+            message = str(exc)
+            if message != self._denied_reported:
+                logger.warning(
+                    "Resource snapshots skipped until this changes: {}", message
+                )
+                self._denied_reported = message
+            else:
+                logger.debug("resource snapshot skipped: {}", message)
+            return
+        self._denied_reported = None
         db_snapshot = self._to_db_snapshot(raw_snapshot)
 
         conn = await anyio.to_thread.run_sync(open_connection, self._db_path)

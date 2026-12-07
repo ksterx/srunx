@@ -239,3 +239,32 @@ class TestSinfoSshPath:
 
         assert result.exit_code == 0
         ssh_fetch.assert_called_once_with(fake_adapter, "gpu")
+
+
+class TestSinfoDenied:
+    """#256: a cluster that denies sinfo fails with a clear message."""
+
+    def test_ssh_denied_names_command_and_cluster(self, runner: CliRunner) -> None:
+        from tests.cli.commands.jobs.test_gpus import _denied_ssh_handle
+
+        with patch(
+            "srunx.transport.registry._build_ssh_handle",
+            return_value=(_denied_ssh_handle(), None),
+        ):
+            result = runner.invoke(app, ["sinfo", "--cluster", "prod"])
+
+        assert result.exit_code == 1
+        out = " ".join(result.stdout.split())
+        assert "'sinfo' is denied to your user on cluster 'prod'" in out
+        assert "cannot work on this cluster" in out
+
+    def test_local_denied_names_local_cluster(self, runner: CliRunner) -> None:
+        with patch(
+            "subprocess.run",
+            side_effect=PermissionError(13, "Permission denied", "sinfo"),
+        ):
+            result = runner.invoke(app, ["sinfo", "--cluster", "local"])
+
+        assert result.exit_code == 1
+        out = " ".join(result.stdout.split())
+        assert "'sinfo' is denied to your user on cluster 'local'" in out

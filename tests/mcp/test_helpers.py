@@ -275,6 +275,17 @@ class TestErrorFromException:
         assert self._map(SnapshotValidationError("v"))["error_code"] == "usage_error"
         assert self._map(SnapshotError("s"))["error_code"] == "snapshot_failed"
 
+    def test_missing_snapshot_or_job_is_not_found(self):
+        from srunx.snapshot.errors import SnapshotNotFoundError
+
+        assert self._map(SnapshotNotFoundError("n"))["error_code"] == "not_found"
+
+    def test_snapshot_scheduler_outage_is_unavailable(self):
+        from srunx.snapshot.errors import SnapshotSchedulerUnavailableError
+
+        r = self._map(SnapshotSchedulerUnavailableError("m", detail="sacct down"))
+        assert r["error_code"] == "unavailable" and r["detail"] == "sacct down"
+
     def test_anything_else_is_internal(self):
         r = self._map(KeyError("k"))
         assert r["error_code"] == "internal_error"

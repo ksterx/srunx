@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.common.logging import get_logger
 from srunx.slurm.clients._ssh_helpers import (
     _UNAVAILABLE_STATES,
@@ -33,7 +34,8 @@ def list_partition_resources(
 
     The ``partition=None`` case is the per-partition listing used
     by ``/api/resources`` — errors are caught per-partition so a
-    single broken partition doesn't sink the whole dashboard call.
+    single broken partition doesn't sink the whole dashboard call,
+    except a denied command, which is re-raised.
     Callers that need a single aggregated cluster-wide snapshot
     (e.g. the resource snapshotter) should use
     :func:`cluster_snapshot` instead — that path fails closed
@@ -53,6 +55,9 @@ def list_partition_resources(
     for p in sorted(partitions):
         try:
             results.append(partition_resources(client, p))
+        except SchedulerCommandDeniedError:
+            # Not a broken partition: no partition can be read (#256).
+            raise
         except Exception as e:  # noqa: BLE001 — diagnostic
             logger.warning("Failed to get resources for partition {}: {}", p, e)
             continue

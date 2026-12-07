@@ -145,7 +145,7 @@ If you need full-featured scientific workflow tooling, Snakemake / Nextflow are 
 | `srunx cluster list\|show\|add\|update\|remove\|test` | srunx | Manage clusters (job targets) — remote execution itself is `--cluster` on the commands above |
 | `srunx cluster sync` | srunx | Rsync a project mount to (or with `--pull`, from) a cluster |
 | `srunx cluster secret set\|list\|unset` | srunx | Store API keys once per remote account (hidden prompt, `0600` file) |
-| `srunx snapshot create\|list\|prune` | srunx | Per-commit read-only code snapshots on a cluster (`sbatch --snapshot`) |
+| `srunx snapshot create\|lease\|list\|prune` | srunx | Per-commit read-only code snapshots on a cluster (`sbatch --snapshot`) |
 | `srunx config show\|paths\|init\|init-project\|set\|delete\|unset` | srunx | Manage the TOML configuration (user / project) and inspect where each value comes from |
 | `srunx template` | srunx | Manage job templates |
 | `srunx ui` | srunx | Launch the web dashboard |

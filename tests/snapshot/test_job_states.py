@@ -602,3 +602,141 @@ class TestScontrolAndMinJobAge:
         out = "Last login: x\nMOTD |||\n" + round1(sq(5, 5, "RUNNING"))
         rep, _ = parse_queue_output(out, [5], NONCE)
         assert rep.error is None and rep.states[5].kind == "active"
+
+
+# ------------------------------------------------ lease-time job lookup (#253)
+
+from srunx.snapshot.job_states import (  # noqa: E402
+    build_lease_lookup_command,
+    lookup_lease_job,
+    parse_lease_lookup,
+)
+
+
+def lookup_out(
+    *,
+    queue: str = "",
+    queue_rc: int | None = 1,
+    acct: str = "",
+    acct_rc: int | None = 0,
+    user: str = "alice",
+    drop: tuple[str, ...] = (),
+) -> str:
+    def sec(name: str, body: str, rc: int | None) -> str:
+        if name in drop:
+            return ""
+        tail = "" if rc is None else f"RC {rc}\n"
+        return f"__SRUNX_{NONCE}_{name}__\n{body}\n{tail}"
+
+    return (
+        "login banner\n"
+        + sec("LUSER", user, 0)
+        + sec("LQUEUE", queue, queue_rc)
+        + sec("LACCT", acct, acct_rc)
+    )
+
+
+class TestLeaseLookupCommand:
+    def test_bounded_queue_then_accounting_for_one_id(self) -> None:
+        cmd = build_lease_lookup_command(130, NONCE)
+        assert "squeue -h -j 130 -O ArrayJobID" in cmd
+        assert "sacct -n -P -X -j 130 -o JobID,Cluster,State,User" in cmd
+        assert cmd.count("timeout 10") == 2
+        assert cmd.index("_LQUEUE__") < cmd.index("_LACCT__")
+
+    def test_rejects_bad_nonce(self) -> None:
+        with pytest.raises(ValueError):
+            build_lease_lookup_command(1, "x; true")
+
+
+class TestParseLeaseLookup:
+    def test_queued_raw_array_task_normalises_to_the_array_base(self) -> None:
+        # Inside task 123_4, $SLURM_JOB_ID is the raw id 130.
+        r = parse_lease_lookup(
+            lookup_out(queue="123   clusterA   RUNNING   alice", queue_rc=0), NONCE
+        )
+        assert r.status == "found" and r.base_id == 123
+        assert r.cluster == "clusterA" and r.terminal_state is None
+        assert r.user == "alice" and r.current_user == "alice"
+
+    def test_queued_array_parent_with_many_task_rows(self) -> None:
+        queue = "123 clusterA RUNNING bob\n123 clusterA PENDING bob\n"
+        r = parse_lease_lookup(lookup_out(queue=queue, queue_rc=0), NONCE)
+        assert r.status == "found" and r.base_id == 123 and r.user == "bob"
+
+    def test_accounting_only_task_row_gives_the_base_and_terminal_state(self) -> None:
+        acct = "123_4|clusterA|COMPLETED|alice\n"
+        r = parse_lease_lookup(lookup_out(acct=acct), NONCE)
+        assert r.status == "found" and r.base_id == 123
+        assert r.cluster == "clusterA" and r.terminal_state == "COMPLETED"
+
+    def test_accounting_with_a_live_task_is_not_terminal(self) -> None:
+        acct = "123_1|clusterA|FAILED|alice\n123_[2-5]|clusterA|PENDING|alice\n"
+        r = parse_lease_lookup(lookup_out(acct=acct), NONCE)
+        assert r.status == "found" and r.terminal_state is None
+
+    def test_squeue_error_and_empty_accounting_is_not_found(self) -> None:
+        r = parse_lease_lookup(lookup_out(queue_rc=1, acct="", acct_rc=0), NONCE)
+        assert r.status == "not_found"
+
+    def test_empty_queue_and_empty_accounting_is_not_found(self) -> None:
+        r = parse_lease_lookup(lookup_out(queue="", queue_rc=0), NONCE)
+        assert r.status == "not_found"
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"acct_rc": 1},  # sacct unavailable (no slurmdbd)
+            {"acct_rc": 124},  # sacct timed out
+            {"acct_rc": None},  # no exit status
+            {"queue_rc": 124},  # squeue timed out, accounting has no row yet
+            {"queue_rc": None},
+            {"drop": ("LACCT",)},
+            {"drop": ("LQUEUE",)},
+            {"queue": "123 clusterA RUNNING", "queue_rc": 0},  # a field is missing
+            {"queue": "x clusterA RUNNING a", "queue_rc": 0},
+            {"queue": "1 c RUNNING a\n2 c RUNNING a", "queue_rc": 0},  # two jobs
+            {"queue": "1 bad/name RUNNING a", "queue_rc": 0},
+            {"acct": "123|clusterA|RUNNING"},  # a field is missing
+            {"acct": "abc|clusterA|RUNNING|a"},
+            {"acct": "1|c|RUNNING|a\n2|c|RUNNING|a"},
+            {"acct": "1|c1|RUNNING|a\n1|c2|RUNNING|a"},  # cluster ambiguous
+        ],
+    )
+    def test_cannot_tell_is_unavailable(self, kw: dict) -> None:
+        r = parse_lease_lookup(lookup_out(**kw), NONCE)
+        assert r.status == "unavailable", r
+        assert r.detail
+        assert r.base_id is None
+
+    def test_unreadable_user_is_none(self) -> None:
+        r = parse_lease_lookup(
+            lookup_out(queue="5 c RUNNING a", queue_rc=0, user=""), NONCE
+        )
+        assert r.status == "found" and r.current_user is None
+
+
+class TestLookupLeaseJob:
+    def _runner(self, out_fn, rc: int = 0):
+        def run(cmd: str) -> tuple[str, str, int]:
+            m = re.search(r"__SRUNX_([0-9a-f]+)_LQUEUE__", cmd)
+            assert m
+            return out_fn().replace(NONCE, m.group(1)), "", rc
+
+        return run
+
+    def test_found_through_the_runner(self) -> None:
+        r = lookup_lease_job(
+            130, self._runner(lambda: lookup_out(queue="123 c RUNNING a", queue_rc=0))
+        )
+        assert r.status == "found" and r.base_id == 123
+
+    def test_runner_failure_is_unavailable_never_raises(self) -> None:
+        def boom(cmd: str) -> tuple[str, str, int]:
+            raise RuntimeError("ssh down")
+
+        assert lookup_lease_job(1, boom).status == "unavailable"
+        assert lookup_lease_job(1, self._runner(lookup_out, rc=255)).status == (
+            "unavailable"
+        )
+        assert lookup_lease_job(1, None).status == "unavailable"

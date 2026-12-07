@@ -24,7 +24,12 @@ from pathlib import Path
 import pytest
 
 from srunx.snapshot import remote
-from srunx.snapshot.errors import SnapshotLockTimeoutError, SnapshotRemoteError
+from srunx.snapshot.errors import (
+    SnapshotLockTimeoutError,
+    SnapshotNotFoundError,
+    SnapshotRemoteError,
+    SnapshotValidationError,
+)
 from srunx.snapshot.lease import Lease
 from srunx.snapshot.remote import (
     LockOwner,
@@ -1021,3 +1026,140 @@ def test_mode_shields_predicate(
     mode: str, shields: bool, shield_answers: dict[str, str]
 ) -> None:
     assert shield_answers[mode] == ("yes" if shields else "no")
+
+
+# ------------------------------------------------- snapshot lease (#253)
+
+_REPO_ID = "proj-0123456789ab"
+
+
+def _external_lease(path: str, sha: str, job_id: int = 123) -> Lease:
+    return Lease.new_external(
+        repo_id=_REPO_ID,
+        sha=sha,
+        snapshot_path=path,
+        profile="prof",
+        job_id=job_id,
+        cluster="clusterA",
+    )
+
+
+def _leases_dir(probe: remote.ProbeResult) -> Path:
+    return Path(probe.repo_dir) / "leases"
+
+
+def test_lease_by_revision_writes_bound_leases_and_refreshes_the_marker(
+    env: Env,
+) -> None:
+    store, probe, res = env.prepare_committed()
+    marker = Path(probe.repo_dir) / "trees" / f"{env.sha}.complete"
+    os.utime(marker, (1_000_000, 1_000_000))
+
+    found = store.locate(remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha))
+    assert found.path == res.path and found.repo_dir == probe.repo_dir
+    a = _external_lease(found.path, env.sha, 123)
+    b = _external_lease(found.path, env.sha, 456)
+    paths = store.write_leases(located=found, sha=env.sha, leases=[a, b])
+
+    assert [Path(p).name for p in paths] == [f"{a.lease_id}.json", f"{b.lease_id}.json"]
+    for lease, p in zip((a, b), paths, strict=True):
+        f = Path(p)
+        assert stat.S_IMODE(f.stat().st_mode) == 0o600
+        assert Lease.from_json(f.read_text()) == lease
+        assert json.loads(f.read_text())["source"] == "lease"
+    assert marker.stat().st_mtime > time.time() - 600
+    assert not (Path(probe.repo_dir) / ".lock").exists()
+
+
+def test_lease_by_path_accepts_the_root_as_written_or_resolved(env: Env) -> None:
+    store, probe, res = env.prepare_committed()
+    # tmp dirs often sit behind a symlink (/var -> /private/var on macOS); the
+    # remote compares resolved paths, so both spellings name the same root.
+    for root in {str(env.root), str(env.root.resolve())}:
+        target = remote.parse_snapshot_path(f"{root}/{_REPO_ID}/trees/{env.sha}")
+        assert store.locate(target).path == res.path
+
+
+def test_lease_by_path_under_another_root_is_refused(env: Env) -> None:
+    store, _, _ = env.prepare_committed()
+    other = env.tmp / "other-root"
+    shutil.copytree(env.root, other, symlinks=True)
+    target = remote.parse_snapshot_path(f"{other}/{_REPO_ID}/trees/{env.sha}")
+    with pytest.raises(SnapshotValidationError, match="snapshot root"):
+        store.locate(target)
+
+
+def test_lease_lookup_of_a_missing_snapshot_creates_nothing(env: Env) -> None:
+    store = env.store()
+    target = remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha)
+    with pytest.raises(SnapshotNotFoundError):
+        store.locate(target)
+    assert not env.root.exists()  # no root, repo or bare repo was created
+
+    store, probe = env.prepare()  # repo and commit exist, no tree yet
+    before = sorted(p.name for p in Path(probe.repo_dir).rglob("*"))
+    with pytest.raises(SnapshotNotFoundError, match="missing or incomplete"):
+        store.locate(target)
+    with pytest.raises(SnapshotNotFoundError):
+        store.locate(remote.SnapshotTarget(repo_id="other-0123456789ab", sha=env.sha))
+    assert sorted(p.name for p in Path(probe.repo_dir).rglob("*")) == before
+
+
+def test_lease_write_rechecks_the_snapshot_under_the_lock(env: Env) -> None:
+    store, probe, res = env.prepare_committed()
+    found = store.locate(remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha))
+    # Removed between the lookup and the write (e.g. by a prune).
+    (Path(probe.repo_dir) / "trees" / f"{env.sha}.complete").unlink()
+    with pytest.raises(SnapshotNotFoundError):
+        store.write_leases(
+            located=found, sha=env.sha, leases=[_external_lease(res.path, env.sha)]
+        )
+    assert list(_leases_dir(probe).iterdir()) == []
+    assert not (Path(probe.repo_dir) / ".lock").exists()
+
+
+def test_lease_write_waits_for_the_lock_and_never_breaks_it(env: Env) -> None:
+    store, probe, res = env.prepare_committed()
+    store = env.store(lock_wait=1)
+    found = store.locate(remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha))
+    lock = _foreign_lock(probe)
+    with pytest.raises(SnapshotLockTimeoutError):
+        store.write_leases(
+            located=found, sha=env.sha, leases=[_external_lease(res.path, env.sha)]
+        )
+    assert (lock / "owner").is_file()
+    assert list(_leases_dir(probe).iterdir()) == []
+
+
+def test_lease_lookup_and_write_run_the_trust_checks(env: Env) -> None:
+    store, probe, res = env.prepare_committed()
+    target = remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha)
+    found = store.locate(target)
+    repo = Path(probe.repo_dir)
+    repo.chmod(0o770)
+    try:
+        with pytest.raises(SnapshotRemoteError, match="exit 32"):
+            store.locate(target)
+        with pytest.raises(SnapshotRemoteError, match="exit 32"):
+            store.write_leases(
+                located=found, sha=env.sha, leases=[_external_lease(res.path, env.sha)]
+            )
+    finally:
+        repo.chmod(0o700)
+    assert list(_leases_dir(probe).iterdir()) == []
+
+
+def test_lease_write_failing_part_way_reports_what_was_written(env: Env) -> None:
+    store, probe, res = env.prepare_committed()
+    found = store.locate(remote.SnapshotTarget(repo_id=_REPO_ID, sha=env.sha))
+    a = _external_lease(res.path, env.sha, 1)
+    b = _external_lease(res.path, env.sha, 2)
+    (_leases_dir(probe) / f"{b.lease_id}.json").mkdir()  # write_lease refuses it
+    with pytest.raises(SnapshotRemoteError) as ei:
+        store.write_leases(located=found, sha=env.sha, leases=[a, b])
+    msg = str(ei.value)
+    first = _leases_dir(probe) / f"{a.lease_id}.json"
+    assert f"lease written: {first}" in msg
+    assert "rerunning is safe" in msg
+    assert Lease.from_json(first.read_text()) == a
+    assert not (Path(probe.repo_dir) / ".lock").exists()

@@ -1,4 +1,4 @@
-"""Tests for srunx.mcp.tools.snapshots (snapshot_create, snapshot_list)."""
+"""Tests for srunx.mcp.tools.snapshots."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from srunx.mcp.tools.snapshots import (
     plan_snapshot_prune,
     prune_snapshots,
     snapshot_create,
+    snapshot_lease,
     snapshot_list,
 )
 from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
@@ -353,3 +354,144 @@ class TestPruneSnapshotsTokenGuard:
         import inspect
 
         assert "include_unbound" not in inspect.signature(prune_snapshots).parameters
+
+
+class TestSnapshotLease:
+    PATH = "/r/snap/repo-0123456789ab/trees/" + "a" * 40
+
+    def _run(self, rt=None, service=None, seen=None, **kw):
+        rt = rt or _ssh_rt()
+        service = service or MagicMock()
+        lease = SimpleNamespace(lease_id="f" * 32, job_id=123, cluster="clusterA")
+        service.return_value.lease_jobs.return_value = SimpleNamespace(
+            path=self.PATH,
+            repo_id="repo-0123456789ab",
+            sha="a" * 40,
+            leases=(lease,),
+            lease_paths=("/r/snap/repo-0123456789ab/leases/" + "f" * 32 + ".json",),
+            notes=("job 130 is a task of array 123",),
+        )
+        with (
+            patch("srunx.mcp.tools.snapshots.mcp_transport", _fake_transport(rt, seen)),
+            patch("srunx.mcp.tools.snapshots.SnapshotService", service),
+            patch("srunx.mcp.tools.snapshots.ConfigManager") as cm,
+        ):
+            cm.return_value.get_profile.return_value = MagicMock()
+            result = snapshot_lease(cluster="c", **kw)
+        return result, service
+
+    def test_by_path_returns_leases_with_string_job_ids(self):
+        seen: list = []
+        result, service = self._run(
+            seen=seen, job_ids=["123_4"], snapshot_path=self.PATH
+        )
+        assert result["success"] is True, result
+        assert result["path"] == self.PATH and result["sha"] == "a" * 40
+        assert result["leases"] == [
+            {
+                "lease_id": "f" * 32,
+                "job_id": "123",
+                "cluster": "clusterA",
+                "path": "/r/snap/repo-0123456789ab/leases/" + "f" * 32 + ".json",
+            }
+        ]
+        target, ids = service.return_value.lease_jobs.call_args.args
+        assert target.root == "/r/snap" and target.repo_id == "repo-0123456789ab"
+        assert ids == ["123_4"]
+        assert seen == [("c", {"project": None})]
+        assert result["warnings"] == ["job 130 is a task of array 123"]
+        assert service.call_args.kwargs["slurm_execute"] is not None
+
+    def test_by_project_resolves_the_revision_there_never_cwd(self, repo_dir):
+        with (
+            patch.object(Path, "cwd", side_effect=AssertionError("cwd used")),
+            patch(
+                "srunx.mcp.tools.snapshots.resolve_snapshot_id",
+                return_value=("repo-0123456789ab", "a" * 40),
+            ) as rs,
+        ):
+            result, service = self._run(job_ids=["5"], project=str(repo_dir), rev="v1")
+        assert result["success"] is True, result
+        assert rs.call_args.kwargs == {"start": repo_dir.resolve(), "rev": "v1"}
+        target = service.return_value.lease_jobs.call_args.args[0]
+        assert target.root is None and target.sha == "a" * 40
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"job_ids": [], "snapshot_path": PATH},
+            {"job_ids": None, "snapshot_path": PATH},
+            {"job_ids": ["1"]},
+            {"job_ids": ["1"], "snapshot_path": PATH, "project": "."},
+            {"job_ids": ["1"], "snapshot_path": PATH, "rev": "HEAD"},
+            {"job_ids": ["1"], "snapshot_path": "relative/trees/x"},
+            {"job_ids": ["1"], "project": "/definitely/not/here"},
+            {"job_ids": ["1"], "project": "."},
+            {"job_ids": ["1"], "project": "relative/repo"},
+        ],
+    )
+    def test_bad_arguments_are_usage_errors_without_a_transport(self, kw):
+        seen: list = []
+        result, service = self._run(seen=seen, **kw)
+        assert result["error_code"] == "usage_error", result
+        assert seen == []
+        service.return_value.lease_jobs.assert_not_called()
+
+    def test_cluster_required(self):
+        result = snapshot_lease(cluster="", job_ids=["1"], snapshot_path=self.PATH)
+        assert result["error_code"] == "usage_error"
+
+    def test_local_cluster_is_usage_error(self):
+        rt = MagicMock()
+        rt.transport_type = "local"
+        result, service = self._run(rt=rt, job_ids=["1"], snapshot_path=self.PATH)
+        assert result["error_code"] == "usage_error"
+        service.return_value.lease_jobs.assert_not_called()
+
+    def test_missing_snapshot_or_job_is_not_found(self):
+        from srunx.snapshot.errors import SnapshotNotFoundError
+
+        service = MagicMock()
+        service.return_value.lease_jobs.side_effect = SnapshotNotFoundError(
+            "job(s) 9 not found on this cluster"
+        )
+        rt = _ssh_rt()
+        with (
+            patch("srunx.mcp.tools.snapshots.mcp_transport", _fake_transport(rt)),
+            patch("srunx.mcp.tools.snapshots.SnapshotService", service),
+            patch("srunx.mcp.tools.snapshots.ConfigManager") as cm,
+        ):
+            cm.return_value.get_profile.return_value = MagicMock()
+            result = snapshot_lease(cluster="c", job_ids=["9"], snapshot_path=self.PATH)
+        assert result["error_code"] == "not_found"
+        assert "job(s) 9" in result["error"]
+
+    def test_scheduler_outage_is_unavailable(self):
+        from srunx.snapshot.errors import SnapshotSchedulerUnavailableError
+
+        service = MagicMock()
+        service.return_value.lease_jobs.side_effect = SnapshotSchedulerUnavailableError(
+            "the scheduler could not confirm the jobs", detail="sacct timed out"
+        )
+        rt = _ssh_rt()
+        with (
+            patch("srunx.mcp.tools.snapshots.mcp_transport", _fake_transport(rt)),
+            patch("srunx.mcp.tools.snapshots.SnapshotService", service),
+            patch("srunx.mcp.tools.snapshots.ConfigManager") as cm,
+        ):
+            cm.return_value.get_profile.return_value = MagicMock()
+            result = snapshot_lease(cluster="c", job_ids=["9"], snapshot_path=self.PATH)
+        assert result["error_code"] == "unavailable"
+        assert result["detail"] == "sacct timed out"
+
+
+@pytest.mark.parametrize("project", [".", "repo", "./x/.."])
+def test_snapshot_create_rejects_a_relative_project(project, monkeypatch, tmp_path):
+    # A relative path would resolve against the server's cwd.
+    (tmp_path / "repo").mkdir()
+    monkeypatch.chdir(tmp_path)
+    with patch("srunx.mcp.tools.snapshots.plan_snapshot") as ps:
+        result = snapshot_create(cluster="c", project=project)
+    assert result["error_code"] == "usage_error"
+    assert "absolute" in result["error"]
+    ps.assert_not_called()

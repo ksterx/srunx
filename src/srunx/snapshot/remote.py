@@ -29,6 +29,9 @@ from typing import Literal, Protocol, TypedDict
 from loguru import logger
 
 from srunx.snapshot._shell import (
+    FIND_GIT_AND_ROOT as _FIND_GIT_AND_ROOT,
+)
+from srunx.snapshot._shell import (
     HEX32_RE as _HEX32_RE,
 )
 from srunx.snapshot._shell import (
@@ -62,7 +65,9 @@ from srunx.snapshot._shell import (
     repo_vars as _repo_vars,
 )
 from srunx.snapshot.errors import (
+    SnapshotError,
     SnapshotLockTimeoutError,
+    SnapshotNotFoundError,
     SnapshotRemoteError,
     SnapshotRemoteTimeoutError,
     SnapshotValidationError,
@@ -77,6 +82,7 @@ LOCK_WAIT_SECONDS = 120
 PROBE_TIMEOUT = LOCK_WAIT_SECONDS + 60
 COMMIT_TIMEOUT = LOCK_WAIT_SECONDS + 600
 LEASE_TIMEOUT = LOCK_WAIT_SECONDS + 60
+LOCATE_TIMEOUT = 120  # no lock; one git rev-parse
 PUSH_TIMEOUT = 900
 INVENTORY_TIMEOUT = 300  # no lock; one git rev-parse per tree
 PRUNE_TIMEOUT = LOCK_WAIT_SECONDS + 900  # lock wait + trash removal after release
@@ -317,15 +323,10 @@ def _lease_vars(lease_json: str | None, lease_id: str | None) -> str:
     return out
 
 
-_COMMIT_BODY = r"""acquire
-if ! "$GIT" --git-dir="$GITDIR" cat-file -e "$SHA^{commit}" 2>/dev/null; then
-  echo "commit $SHA is not in $GITDIR" >&2
-  exit @EXIT_COMMIT_MISSING@
-fi
-if tree_intact; then
-  STATUS=reused
-  # The marker mtime means "last requested": refresh it so prune sees the reuse,
-  # and refuse to hand out a snapshot whose refresh did not take.
+# The marker mtime means "last requested": refresh it so prune sees the reuse,
+# and refuse to hand out a snapshot whose refresh did not take. Needs
+# ``mtime_of`` and ``$MARK``; run under the lock.
+_REFRESH_MARKER = r"""refresh_marker() {
   if ! touch "$MARK" 2>/dev/null; then
     echo "cannot refresh the snapshot marker $MARK" >&2
     exit @EXIT_MARKER_TOUCH@
@@ -339,6 +340,18 @@ if tree_intact; then
     echo "marker mtime did not advance after touch: $MARK" >&2
     exit @EXIT_MARKER_TOUCH@
   fi
+}
+"""
+
+
+_COMMIT_BODY = r"""acquire
+if ! "$GIT" --git-dir="$GITDIR" cat-file -e "$SHA^{commit}" 2>/dev/null; then
+  echo "commit $SHA is not in $GITDIR" >&2
+  exit @EXIT_COMMIT_MISSING@
+fi
+if tree_intact; then
+  STATUS=reused
+  refresh_marker
 else
   STATUS=created
   if [ -e "$TREE" ] || [ -L "$TREE" ] || [ -e "$MARK" ] || "$GIT" --git-dir="$GITDIR" worktree list --porcelain 2>/dev/null | grep -qxF "worktree $TREE"; then
@@ -392,9 +405,10 @@ def build_commit_script(
         + _lease_vars(lease_json, lease_id)
         + _fill(_WRITE_LEASE)
         + _MTIME_OF
+        + _fill(_REFRESH_MARKER, SKEW=str(MARKER_SKEW_SECONDS))
         + _MAKE_DIRS_WRITABLE
         + _TREE_INTACT
-        + _fill(_COMMIT_BODY, WRITE_LEASE_CALL=call, SKEW=str(MARKER_SKEW_SECONDS))
+        + _fill(_COMMIT_BODY, WRITE_LEASE_CALL=call)
     )
 
 
@@ -469,6 +483,164 @@ def build_delete_lease_script(
     )
 
 
+SNAPSHOT_PATH_RE = re.compile(
+    r"(/[A-Za-z0-9._/+-]+)/([A-Za-z0-9._-]+)/trees/([0-9a-f]{40})"
+)
+
+
+@dataclass(frozen=True)
+class SnapshotTarget:
+    """An existing snapshot to lease: by id, optionally with the root it was named under."""
+
+    repo_id: str
+    sha: str
+    # The snapshot root as written in a snapshot path; the remote requires it to
+    # be the cluster's own snapshot root. None when named by a git revision.
+    root: str | None = None
+
+
+def parse_snapshot_path(path: str) -> SnapshotTarget:
+    """Split ``<snapshot_root>/<repo_id>/trees/<40-hex sha>`` (as ``snapshot create`` prints it).
+
+    Strict: absolute, normalised (no ``.`` / ``..`` / ``//``), charset
+    ``[A-Za-z0-9._/+-]``. Whether the root is this cluster's snapshot root is
+    checked on the remote, where symlinks can be resolved.
+    """
+    text = path[:-1] if path.endswith("/") and len(path) > 1 else path
+    m = SNAPSHOT_PATH_RE.fullmatch(text)
+    if m is None or posixpath.normpath(text) != text:
+        raise SnapshotValidationError(
+            f"not a snapshot path: {path!r} (expected "
+            "<snapshot_root>/<repo_id>/trees/<40-hex sha>, as printed by "
+            "`srunx snapshot create`)"
+        )
+    root, repo_id, sha = m.groups()
+    if not REPO_ID_RE.fullmatch(repo_id) or repo_id in (".", ".."):
+        raise SnapshotValidationError(f"invalid repo id in snapshot path: {path!r}")
+    return SnapshotTarget(repo_id=repo_id, sha=sha, root=root)
+
+
+_LOCATE_BODY = r"""@EXPECT_ROOT@REPO=$ROOT/@REPO_ID@
+LOCKDIR=$REPO/.lock
+GITDIR=$REPO/repo.git
+SHA=@SHA@
+TREE=$REPO/trees/$SHA
+MARK=$REPO/trees/$SHA.complete
+if { [ ! -e "$ROOT" ] && [ ! -L "$ROOT" ]; } || { [ ! -e "$REPO" ] && [ ! -L "$REPO" ]; }; then
+  echo "no snapshot of @REPO_ID@ exists under $ROOT" >&2
+  exit @EXIT_SNAPSHOT_MISSING@
+fi
+check_store_dirs
+if [ -L "$GITDIR" ] || [ ! -d "$GITDIR" ] || [ ! -O "$GITDIR" ]; then
+  echo "$GITDIR is not a real directory owned by you (symlink or foreign owner)" >&2
+  exit @EXIT_DIR_UNSAFE@
+fi
+if ! tree_intact; then
+  echo "snapshot $SHA is missing or incomplete: $TREE" >&2
+  exit @EXIT_SNAPSHOT_MISSING@
+fi
+printf 'ROOT=%s\n' "$ROOT"
+printf 'REPO=%s\n' "$REPO"
+printf 'GIT=%s\n' "$GIT"
+printf 'PATH=%s\n' "$TREE"
+"""
+
+_EXPECT_ROOT = r"""EXPECT_IN=@EXPECT@
+if ! resolve_path "$EXPECT_IN" || [ "$RESOLVED" != "$ROOT" ]; then
+  echo "$EXPECT_IN is not this cluster's snapshot root ($ROOT)" >&2
+  exit @EXIT_ROOT_MISMATCH@
+fi
+"""
+
+
+def build_locate_script(*, root_expr: str, target: SnapshotTarget) -> str:
+    """Find an existing, complete snapshot without creating or locking anything.
+
+    Runs the same directory trust checks as Phase 1 (``check_store_dirs``);
+    a missing root, repo or snapshot exits ``SNAPSHOT_MISSING``.
+    """
+    _check(REPO_ID_RE, target.repo_id, "repo_id")
+    _check(SHA_RE, target.sha, "sha")
+    expect = ""
+    if target.root is not None:
+        _check(_REPO_DIR_RE, target.root, "snapshot root")
+        expect = _fill(_EXPECT_ROOT, EXPECT=shlex.quote(target.root))
+    # ``acquire`` is never called; the owner is a placeholder.
+    preamble = _lock_preamble(
+        client_host="locate", client_pid=0, token="0" * 32, lock_wait=0
+    )
+    return (
+        preamble
+        + _RESOLVE_PATH
+        + _TREE_INTACT
+        + _fill(_FIND_GIT_AND_ROOT, ROOT_EXPR=root_expr)
+        + _fill(
+            _LOCATE_BODY, EXPECT_ROOT=expect, REPO_ID=target.repo_id, SHA=target.sha
+        )
+    )
+
+
+# A failure after this point may leave some leases written.
+_LEASE_WRITTEN = "printf 'lease written: %s\\n' \"$REPO/leases/$LEASE_ID.json\" >&2\n"
+
+_LEASE_BODY = r"""acquire
+if [ -L "$GITDIR" ] || [ ! -d "$GITDIR" ] || [ ! -O "$GITDIR" ]; then
+  echo "$GITDIR is not a real directory owned by you (symlink or foreign owner)" >&2
+  exit @EXIT_DIR_UNSAFE@
+fi
+if ! tree_intact; then
+  echo "snapshot $SHA is missing or incomplete: $TREE" >&2
+  exit @EXIT_SNAPSHOT_MISSING@
+fi
+refresh_marker
+@WRITE_LEASES@release
+printf 'PATH=%s\n' "$TREE"
+"""
+
+
+def build_lease_script(
+    *,
+    repo_dir: str,
+    git: str,
+    sha: str,
+    leases: Sequence[Lease],
+    client_host: str,
+    client_pid: int,
+    token: str,
+    lock_wait: int = LOCK_WAIT_SECONDS,
+) -> str:
+    """Write bound leases for an existing snapshot under the repo lock.
+
+    The snapshot is re-checked under the lock and its marker refreshed before
+    the first lease is written; if either fails, no lease is written.
+    """
+    if not leases:
+        raise ValueError("at least one lease is required")
+    writes = ""
+    for lease in leases:
+        if lease.sha != sha or lease.state != "bound" or lease.job_id is None:
+            raise ValueError(f"lease {lease.lease_id} is not a bound lease of {sha}")
+        writes += (
+            _lease_vars(lease.to_json(), lease.lease_id)
+            + "write_lease\n"
+            + _LEASE_WRITTEN
+        )
+    return (
+        _lock_preamble(
+            client_host=client_host,
+            client_pid=client_pid,
+            token=token,
+            lock_wait=lock_wait,
+        )
+        + _repo_vars(repo_dir, git, sha)
+        + _fill(_WRITE_LEASE)
+        + _MTIME_OF
+        + _fill(_REFRESH_MARKER, SKEW=str(MARKER_SKEW_SECONDS))
+        + _TREE_INTACT
+        + _fill(_LEASE_BODY, WRITE_LEASES=writes)
+    )
+
+
 class RemoteShell(Protocol):
     """What the store needs from the transport (``RsyncClient`` in production)."""
 
@@ -488,6 +660,14 @@ class ProbeResult:
     git: str
     git_version: str
     has_commit: bool
+
+
+@dataclass(frozen=True)
+class LocatedSnapshot:
+    root: str
+    repo_dir: str
+    git: str
+    path: str
 
 
 @dataclass(frozen=True)
@@ -511,6 +691,13 @@ _EXIT_MESSAGES: dict[RemoteExit, str] = {
     RemoteExit.DIR_UNSAFE: "a snapshot directory is not private (must be a real directory owned by you and not group/other-writable)",
     RemoteExit.LEASE_WRITE: "could not write the lease (refused or failed)",
     RemoteExit.MARKER_TOUCH: "could not refresh the snapshot's last-requested time; the snapshot was not reused",
+    RemoteExit.SNAPSHOT_MISSING: "the snapshot does not exist on the cluster or is incomplete",
+    RemoteExit.ROOT_MISMATCH: "the snapshot path is not under this cluster's snapshot root",
+}
+# Exits that are the caller's mistake or a missing object, not a remote failure.
+_EXIT_ERRORS: dict[RemoteExit, type[SnapshotError]] = {
+    RemoteExit.SNAPSHOT_MISSING: SnapshotNotFoundError,
+    RemoteExit.ROOT_MISMATCH: SnapshotValidationError,
 }
 
 
@@ -591,13 +778,15 @@ class RemoteSnapshotStore:
                 "<unknown>",
             )
             owner = "\n".join(ln for ln in lines if not ln.startswith("LOCK="))
-            raise SnapshotLockTimeoutError(
+            lock_error = SnapshotLockTimeoutError(
                 f"could not acquire the snapshot lock {lock} within "
                 f"{self._lock_wait}s during {what}.\n"
                 f"Lock owner:\n{owner or 'unknown'}\n"
                 "If that owner is no longer running, remove the lock by hand "
                 f"(only after confirming): rm -rf {shlex.quote(lock)}"
             )
+            lock_error.exit_code = code
+            raise lock_error
         template = (
             _EXIT_MESSAGES.get(RemoteExit(code)) if code in _KNOWN_EXITS else None
         )
@@ -608,7 +797,12 @@ class RemoteSnapshotStore:
             msg = f"remote {what} failed (exit {code})"
         if stderr:
             msg += f": {stderr}"
-        raise SnapshotRemoteError(msg)
+        error: type[SnapshotError] = SnapshotRemoteError
+        if code in _KNOWN_EXITS:
+            error = _EXIT_ERRORS.get(RemoteExit(code), SnapshotRemoteError)
+        exc = error(msg)
+        exc.exit_code = code
+        raise exc
 
     @staticmethod
     def _need(values: dict[str, str], *keys: str, what: str) -> None:
@@ -729,6 +923,74 @@ class RemoteSnapshotStore:
         out = self._run(script, timeout=LEASE_TIMEOUT, what="lease bind")
         self._need(out, "SNAPSHOT", what="lease bind")
         return out["SNAPSHOT"] == "present"
+
+    def locate(self, target: SnapshotTarget) -> LocatedSnapshot:
+        """Find an existing, complete snapshot; read-only, no lock.
+
+        Raises ``SnapshotNotFoundError`` when it does not exist and
+        ``SnapshotValidationError`` when ``target.root`` is not this cluster's
+        snapshot root.
+        """
+        script = build_locate_script(root_expr=self._root_expr, target=target)
+        out = self._run(script, timeout=LOCATE_TIMEOUT, what="snapshot lookup")
+        self._need(out, "ROOT", "REPO", "GIT", "PATH", what="snapshot lookup")
+        for key in ("ROOT", "REPO", "PATH"):
+            if not _REPO_DIR_RE.fullmatch(out[key]):
+                raise SnapshotRemoteError(
+                    f"remote snapshot lookup reported an unsafe {key} path: "
+                    f"{out[key]!r}"
+                )
+        expected = f"{out['REPO']}/trees/{target.sha}"
+        if out["REPO"] != f"{out['ROOT']}/{target.repo_id}" or out["PATH"] != expected:
+            raise SnapshotRemoteError(
+                f"remote snapshot lookup returned an unexpected layout: {out!r}"
+            )
+        if not out["GIT"].startswith("/"):
+            raise SnapshotRemoteError(
+                f"remote git path is not absolute: {out['GIT']!r}"
+            )
+        return LocatedSnapshot(
+            root=out["ROOT"], repo_dir=out["REPO"], git=out["GIT"], path=out["PATH"]
+        )
+
+    def write_leases(
+        self, *, located: LocatedSnapshot, sha: str, leases: Sequence[Lease]
+    ) -> tuple[str, ...]:
+        """Write *leases* in one locked script; return their paths.
+
+        All leases are validated before the script runs, and the snapshot is
+        re-checked and its marker refreshed under the lock before any is
+        written. A write failure part way leaves the earlier leases (valid,
+        bound) in place.
+        """
+        script = build_lease_script(
+            repo_dir=located.repo_dir,
+            git=located.git,
+            sha=sha,
+            leases=leases,
+            lock_wait=self._lock_wait,
+            **self.owner(),
+        )
+        try:
+            out = self._run(script, timeout=LEASE_TIMEOUT, what="snapshot lease")
+        except SnapshotError as exc:
+            if isinstance(exc, SnapshotRemoteTimeoutError):
+                done = "some leases may already have been written"
+            elif exc.exit_code == RemoteExit.LEASE_WRITE or (
+                exc.exit_code is not None and exc.exit_code not in _KNOWN_EXITS
+            ):
+                done = (
+                    "some leases may already have been written (each one "
+                    "written is reported above as 'lease written')"
+                )
+            else:  # failed before the first write: nothing was written
+                raise
+            raise SnapshotRemoteError(
+                f"{exc}\n{done}; they are valid leases for verified jobs, and "
+                "rerunning is safe (it only adds duplicate leases)"
+            ) from exc
+        self._need(out, "PATH", what="snapshot lease")
+        return tuple(self.lease_path(located.repo_dir, x.lease_id) for x in leases)
 
     def delete_lease(self, *, repo_dir: str, lease_id: str) -> None:
         script = build_delete_lease_script(

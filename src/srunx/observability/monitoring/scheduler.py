@@ -12,8 +12,10 @@ from apscheduler.triggers.interval import IntervalTrigger
 from loguru import logger
 
 from srunx.callbacks import Callback
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.domain import JobStatus
 from srunx.observability.monitoring.resource_monitor import ResourceMonitor
+from srunx.observability.monitoring.resource_source import ResourceSource
 from srunx.observability.monitoring.types import (
     JobStats,
     Report,
@@ -55,8 +57,14 @@ class ScheduledReporter:
         client: Slurm,
         callback: Callback,
         config: ReportConfig,
+        *,
+        resource_source: ResourceSource | None = None,
     ):
-        """Initialize scheduled reporter."""
+        """Initialize scheduled reporter.
+
+        ``resource_source`` routes the resources section through a cluster's
+        adapter (SSH); ``None`` runs the local ``sinfo`` / ``squeue`` path.
+        """
         self.client = client
         self.callback = callback
         self.config = config
@@ -68,6 +76,7 @@ class ScheduledReporter:
             self._resource_monitor = ResourceMonitor(
                 min_gpus=0,  # Not checking threshold, just querying
                 partition=config.partition,
+                source=resource_source,
             )
 
         self._setup_scheduler()
@@ -170,8 +179,14 @@ class ScheduledReporter:
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
 
-    def _generate_and_send_report(self) -> bool:
+    def _generate_and_send_report(self, *, raise_denied: bool = False) -> bool:
         """Generate report and send via callback.
+
+        Args:
+            raise_denied: Re-raise :class:`SchedulerCommandDeniedError`
+                (a command the report needs is denied on this cluster)
+                instead of logging it, so the first report can stop the
+                reporter before it is scheduled.
 
         Returns:
             True if report was sent successfully, False otherwise
@@ -181,6 +196,11 @@ class ScheduledReporter:
             self._send_report(report)
             logger.debug("Report sent successfully")
             return True
+        except SchedulerCommandDeniedError as e:
+            if raise_denied:
+                raise
+            logger.error(f"Failed to generate/send report: {e}")
+            return False
         except (ValueError, RuntimeError, ConnectionError, OSError) as e:
             logger.error(f"Failed to generate/send report: {e}")
             return False
@@ -220,6 +240,9 @@ class ScheduledReporter:
         try:
             # Get all jobs in queue
             all_jobs = self.client.queue()
+        except SchedulerCommandDeniedError:
+            # A denied command is not "no jobs"; let the report fail.
+            raise
         except (RuntimeError, ValueError, ConnectionError, OSError) as e:
             logger.warning(f"Failed to retrieve job queue: {e}")
             return JobStats(
@@ -420,6 +443,9 @@ class ScheduledReporter:
         try:
             # Get user's jobs
             user_jobs = self.client.queue(user=target_user) if target_user else []
+        except SchedulerCommandDeniedError:
+            # A denied command is not "no jobs"; let the report fail.
+            raise
         except (RuntimeError, ValueError, ConnectionError, OSError) as e:
             logger.warning(f"Failed to retrieve user jobs for {target_user}: {e}")
             return JobStats(
@@ -514,6 +540,9 @@ class ScheduledReporter:
             logger.info(f"Returning {len(running_jobs)} running jobs for report")
             return running_jobs
 
+        except SchedulerCommandDeniedError:
+            # A denied command is not "no jobs"; let the report fail.
+            raise
         except (RuntimeError, ValueError, ConnectionError, OSError) as e:
             logger.warning(f"Failed to retrieve job list: {e}")
             return []
@@ -572,6 +601,11 @@ class ScheduledReporter:
         """Start scheduler in blocking mode.
 
         Runs until interrupted by SIGINT or SIGTERM.
+
+        Raises:
+            SchedulerCommandDeniedError: The first report needs a command
+                this cluster denies (e.g. ``sinfo`` for the resources
+                section); nothing is scheduled.
         """
         from rich.console import Console
         from rich.live import Live
@@ -582,7 +616,7 @@ class ScheduledReporter:
 
         # Send initial report immediately
         console.print("[cyan]📤 Sending initial report...[/cyan]")
-        if self._generate_and_send_report():
+        if self._generate_and_send_report(raise_denied=True):
             console.print("[green]✓ Initial report sent[/green]\n")
         else:
             console.print("[red]✗ Failed to send initial report (see logs)[/red]\n")

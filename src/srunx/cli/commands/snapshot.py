@@ -1,4 +1,4 @@
-"""``srunx snapshot`` sub-application: create, list, prune."""
+"""``srunx snapshot`` sub-application: create, lease, list, prune."""
 
 import json
 from pathlib import Path
@@ -23,10 +23,17 @@ from srunx.snapshot import (
     SnapshotValidationError,
     check_min_job_age,
     decide,
+    lease_job_ids,
     parse_duration,
     plan_snapshot,
+    resolve_lease_target,
 )
-from srunx.snapshot.gc import build_inventory_store, job_report, list_as_json
+from srunx.snapshot.gc import (
+    build_inventory_store,
+    job_report,
+    list_as_json,
+    slurm_runner,
+)
 from srunx.snapshot.prune import (
     DEFAULT_OLDER_THAN,
     PrunePolicy,
@@ -105,6 +112,71 @@ def snapshot_create(
         f"Snapshot {plan.sha[:12]} {prepared.status}", markup=False, highlight=False
     )
     typer.echo(prepared.path)
+
+
+@snapshot_app.command("lease")
+def snapshot_lease(
+    target: Annotated[
+        str,
+        typer.Argument(
+            help="The snapshot: a git revision of the repo in cwd, or an "
+            "absolute snapshot path on the cluster (as printed by "
+            "`srunx snapshot create`).",
+            show_default=False,
+        ),
+    ],
+    job_ids: Annotated[
+        list[str],
+        typer.Argument(
+            help="Jobs that use the snapshot: 123, or an array task 123_4 "
+            "(which leases its whole array; so does a task's raw id).",
+            show_default=False,
+        ),
+    ],
+    cluster: ClusterOpt = None,
+    quiet: QuietOpt = False,
+) -> None:
+    """Protect a snapshot for jobs submitted outside `srunx sbatch --snapshot`.
+
+    Writes one bound lease per job, like the lease `sbatch --snapshot` writes,
+    so `snapshot prune` keeps the snapshot while the job is pending, running
+    or requeue-able. The snapshot must exist and be complete, and every job
+    must be found on the cluster; otherwise nothing is written (exit 1, also
+    when squeue / sacct cannot answer). Prints one lease file path per leased
+    job on stdout (task ids of one array share one lease). SSH clusters only.
+    """
+    err = Console(stderr=True)
+    try:
+        lease_job_ids(job_ids)
+        lease_target = resolve_lease_target(target, start=Path.cwd())
+    except SnapshotValidationError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    with resolve_transport(cluster=cluster, quiet=quiet) as rt:
+        profile_name, server_profile = _require_ssh_profile(rt, "lease")
+        service = SnapshotService(
+            profile_name=profile_name,
+            profile=server_profile,
+            slurm_execute=slurm_runner(rt),
+        )
+        try:
+            result = service.lease_jobs(lease_target, job_ids)
+        except SnapshotValidationError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        except (SnapshotError, TransportError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    for note in result.notes:
+        err.print(f"note: {note}", markup=False, highlight=False)
+    for lease, path in zip(result.leases, result.lease_paths, strict=True):
+        err.print(
+            f"Leased snapshot {result.sha[:12]} to job {lease.job_id} "
+            f"(cluster: {lease.cluster})",
+            markup=False,
+            highlight=False,
+        )
+        typer.echo(path)
 
 
 @snapshot_app.command("list")

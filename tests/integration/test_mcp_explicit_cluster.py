@@ -46,6 +46,10 @@ _REQUIRED: dict[str, dict[str, Any]] = {
     "submit_job": {"command": ["echo", "hi"]},
     "prune_snapshots": {"plan_token": "t"},
     "snapshot_create": {"project": "."},
+    "snapshot_lease": {
+        "job_ids": ["1"],
+        "snapshot_path": "/r/repo-0123456789ab/trees/" + "a" * 40,
+    },
     "sync_files": {"project": ".", "mount": "m"},
     "inspect_mount": {"project": ".", "mount": "m"},
 }
