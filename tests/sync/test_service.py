@@ -249,3 +249,98 @@ class TestMountSyncSessionOnLocked:
             expected.append(("body", False))
         assert events == [*expected, ("released", False)]
         assert self._lock_free()
+
+
+class TestGitignoreNotice:
+    """REQ-8 (#266): auto-sync names skipped git-ignored paths once per target."""
+
+    def _sync(self, profile: ServerProfile, mount: MountConfig, name: str = "p"):
+        from srunx.sync.service import mount_sync_session
+
+        with (
+            patch("srunx.sync.service.sync_mount_by_name"),
+            patch("srunx.sync.service.build_rsync_client"),
+            patch("srunx.sync.service.snapshot_local"),
+            patch("srunx.sync.service.record_upload"),
+            mount_sync_session(
+                profile_name=name,
+                profile=profile,
+                mount=mount,
+                config=SyncDefaults(owner_check=False, warn_dirty=False),
+                sync_required=True,
+                assume_yes=True,
+            ) as outcome,
+        ):
+            return outcome
+
+    def test_shown_once_per_target(self, tmp_path: Path) -> None:
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+        mount = profile.mounts[0]
+
+        with patch(
+            "srunx.sync.gitignore.ignored_paths", return_value=[".env", "venv/"]
+        ) as ignored:
+            first = self._sync(profile, mount)
+            second = self._sync(profile, mount)
+            other_cluster = self._sync(profile, mount, name="q")
+
+        (notice,) = first.warnings
+        assert "Skipped 2 git-ignored path(s) (.env, venv/)" in notice
+        assert "'ml'" in notice
+        assert second.warnings == ()
+        assert len(other_cluster.warnings) == 1
+        # git is not asked again once the target has had its notice.
+        assert ignored.call_count == 2
+
+    def test_nothing_skipped_leaves_the_notice_for_later(self, tmp_path: Path) -> None:
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+        mount = profile.mounts[0]
+
+        with patch("srunx.sync.gitignore.ignored_paths", return_value=[]):
+            assert self._sync(profile, mount).warnings == ()
+        with patch("srunx.sync.gitignore.ignored_paths", return_value=[".env"]):
+            assert len(self._sync(profile, mount).warnings) == 1
+
+    def test_opted_out_mount_never_asks_git(self, tmp_path: Path) -> None:
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+        mount = profile.mounts[0].model_copy(update={"gitignore": False})
+
+        with patch("srunx.sync.gitignore.ignored_paths") as ignored:
+            assert self._sync(profile, mount).warnings == ()
+        ignored.assert_not_called()
+
+    def test_a_notice_failure_does_not_fail_the_sync(self, tmp_path: Path) -> None:
+        from srunx.sync.gitignore import GitIgnoreError
+
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+
+        with patch(
+            "srunx.sync.gitignore.ignored_paths", side_effect=GitIgnoreError("boom")
+        ):
+            outcome = self._sync(profile, profile.mounts[0])
+        assert outcome.performed is True
+        assert outcome.warnings == ()
+
+    def test_root_ignored_mount_is_explained_once(self, tmp_path: Path) -> None:
+        mount_local = tmp_path / "ml"
+        mount_local.mkdir()
+        profile = _profile(tmp_path, mount_local)
+        mount = profile.mounts[0]
+
+        with (
+            patch("srunx.sync.gitignore.ignored_paths", return_value=[]),
+            patch("srunx.sync.gitignore.root_is_ignored", return_value=True),
+        ):
+            first = self._sync(profile, mount)
+            second = self._sync(profile, mount)
+        (notice,) = first.warnings
+        assert "root is itself git-ignored" in notice
+        assert second.warnings == ()

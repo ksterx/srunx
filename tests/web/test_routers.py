@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1269,11 +1269,13 @@ class TestWorkflowsRouter:
         assert updated is not None
         assert updated.status == "cancelled"
 
-    def test_cancel_run_skips_job_on_another_cluster(
+    def test_cancel_run_cancels_job_on_its_own_cluster(
         self, client: TestClient, mock_adapter: MagicMock
     ) -> None:
-        """The adapter is the selected cluster; a job recorded on another
-        one is reported, not scancelled there."""
+        """The UI's selected cluster is not where every job runs: a job
+        recorded on another cluster is cancelled through that cluster's
+        adapter, never through the selected one (the same id there may be an
+        unrelated job)."""
         from srunx.observability.storage.connection import open_connection
         from srunx.observability.storage.repositories.jobs import JobRepository
         from srunx.observability.storage.repositories.workflow_runs import (
@@ -1302,10 +1304,14 @@ class TestWorkflowsRouter:
         finally:
             conn.close()
 
-        resp = client.post(f"/api/workflows/runs/{run_id}/cancel")
+        other = MagicMock()
+        with patch("srunx.web.deps.adapter_for", return_value=other) as af:
+            resp = client.post(f"/api/workflows/runs/{run_id}/cancel")
         assert resp.status_code == 200, resp.text
+        af.assert_called_once_with("other")
+        other.cancel_job.assert_called_once_with("48213")
         mock_adapter.cancel_job.assert_not_called()
-        assert any("ssh:other" in w for w in resp.json()["warnings"])
+        assert "warnings" not in resp.json()
 
     def test_cancel_run_not_found(self, client: TestClient) -> None:
         resp = client.post("/api/workflows/runs/nonexistent/cancel")
@@ -2423,6 +2429,104 @@ class TestWorkflowsRouterInPlace:
         # Critical: must NOT be classified as a sync failure.
         assert "Mount sync failed" not in detail
 
+    @staticmethod
+    def _run_status(workflow_name: str) -> str | None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.workflow_runs import (
+            WorkflowRunRepository,
+        )
+
+        conn = open_connection()
+        try:
+            runs = [
+                r
+                for r in WorkflowRunRepository(conn).list_all()
+                if r.workflow_name == workflow_name
+            ]
+        finally:
+            conn.close()
+        assert len(runs) == 1
+        return runs[0].status
+
+    def test_gitignored_script_is_a_422_and_fails_the_run(
+        self,
+        client: TestClient,
+        mock_adapter: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#266: the sync never uploads a git-ignored in-place script. The run
+        row already exists, so it is marked failed (not left pending)."""
+        from unittest.mock import patch
+
+        mount_local = tmp_path / "project"
+        script = mount_local / "run.sh"
+        script.write_text("#!/bin/bash\necho ok\n")
+        profile = self._make_profile_with_mount(mount_local)
+        self._write_workflow_yaml(
+            tmp_path,
+            "ignored-wf",
+            f"name: ignored-wf\njobs:\n  - name: only\n    path: {script}\n",
+        )
+        sessions: list = []
+        with (
+            self._patch_profile(monkeypatch, profile),
+            patch("srunx.sync.gitignore.push_skips", lambda *a: True),
+            patch(
+                "srunx.sync.service.mount_sync_session",
+                self._fake_session_factory(sessions),
+            ),
+        ):
+            resp = client.post("/api/workflows/ignored-wf/run", params={"mount": MOUNT})
+
+        assert resp.status_code == 422, resp.text
+        assert "git-ignored" in resp.json()["detail"]
+        assert sessions == []
+        mock_adapter.submit_remote_sbatch.assert_not_called()
+        mock_adapter.submit_job.assert_not_called()
+        assert self._run_status("ignored-wf") == "failed"
+
+    def test_git_failure_is_a_mount_sync_failure(
+        self,
+        client: TestClient,
+        mock_adapter: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import patch
+
+        from srunx.sync.gitignore import GitIgnoreError
+
+        def boom(*_a: object) -> bool:
+            raise GitIgnoreError("git ls-files failed")
+
+        mount_local = tmp_path / "project"
+        script = mount_local / "run.sh"
+        script.write_text("#!/bin/bash\necho ok\n")
+        profile = self._make_profile_with_mount(mount_local)
+        self._write_workflow_yaml(
+            tmp_path,
+            "git-fail-wf",
+            f"name: git-fail-wf\njobs:\n  - name: only\n    path: {script}\n",
+        )
+        with (
+            self._patch_profile(monkeypatch, profile),
+            patch("srunx.sync.gitignore.push_skips", boom),
+            patch(
+                "srunx.sync.service.mount_sync_session",
+                self._fake_session_factory([]),
+            ),
+        ):
+            resp = client.post(
+                "/api/workflows/git-fail-wf/run", params={"mount": MOUNT}
+            )
+
+        assert resp.status_code == 502, resp.text
+        assert "Mount sync failed" in resp.json()["detail"]
+        assert "git ls-files failed" in resp.json()["detail"]
+        mock_adapter.submit_remote_sbatch.assert_not_called()
+        assert self._run_status("git-fail-wf") == "failed"
+
 
 class TestStringJobIds:
     """Array task ids (``123_4``) route end to end as strings (REQ-F1)."""
@@ -2463,3 +2567,182 @@ class TestStringJobIds:
         )
         assert resp.status_code == 201
         assert resp.json()["job_id"] == "10002"
+
+
+class TestWorkflowRunLock:
+    """A Web plain run is lock-owned from creation until it is final (#271)."""
+
+    @staticmethod
+    def _create(client: TestClient, name: str) -> None:
+        payload = {
+            "name": name,
+            "default_project": MOUNT,
+            "jobs": [{"name": "a", "command": ["echo", "a"]}],
+        }
+        assert client.post("/api/workflows/create", json=payload).status_code == 200
+
+    @staticmethod
+    def _latest_run() -> tuple[int, str]:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            row = conn.execute(
+                "SELECT id, status FROM workflow_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        return int(row[0]), str(row[1])
+
+    @staticmethod
+    def _orphaned(run_id: int) -> bool | None:
+        from srunx.mcp.tools.workflow_runs import _orphaned
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            return _orphaned(conn, "workflow", run_id)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _set_status(run_id: int, status: str) -> None:
+        from srunx.observability.storage.connection import open_connection
+
+        conn = open_connection()
+        try:
+            conn.execute(
+                "UPDATE workflow_runs SET status = ? WHERE id = ?", (status, run_id)
+            )
+        finally:
+            conn.close()
+
+    def test_lock_held_from_submission_until_the_run_is_final(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+        from srunx.web.run_ownership import RUN_LOCK_KEEPER
+
+        client.app.state.follows_web_runs = True  # type: ignore[attr-defined]
+        self._create(client, "owned-run")
+        during: list[bool | None] = []
+
+        def submit(script_content, job_name=None, dependency=None, job_env_vars=None):
+            during.append(is_run_lock_held("workflow", self._latest_run()[0]))
+            return {"name": job_name, "job_id": 40001, "status": "PENDING"}
+
+        mock_adapter.submit_job.side_effect = submit
+        resp = client.post("/api/workflows/owned-run/run", params={"mount": MOUNT})
+        assert resp.status_code == 202, resp.text
+        run_id = int(resp.json()["id"])
+
+        assert during == [True]
+        # The poller has not finalized the run yet: still owned.
+        assert RUN_LOCK_KEEPER.release_finished() == 0
+        assert is_run_lock_held("workflow", run_id) is True
+        assert self._orphaned(run_id) is False
+
+        self._set_status(run_id, "completed")  # what ActiveWatchPoller does
+        assert RUN_LOCK_KEEPER.release_finished() == 1
+        assert is_run_lock_held("workflow", run_id) is False
+        assert self._orphaned(run_id) is False
+
+    def test_submit_failure_is_final_before_release(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        self._create(client, "failing-run")
+        mock_adapter.submit_job.side_effect = RuntimeError("sbatch error")
+        resp = client.post("/api/workflows/failing-run/run", params={"mount": MOUNT})
+        assert resp.status_code == 502
+
+        run_id, status = self._latest_run()
+        assert status == "failed"
+        assert is_run_lock_held("workflow", run_id) is False
+        assert self._orphaned(run_id) is False
+
+    def test_rejected_script_root_is_final_before_release(
+        self, client: TestClient, mock_adapter: MagicMock, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from fastapi import HTTPException
+
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        self._create(client, "rejected-run")
+        with patch(
+            "srunx.web.services.workflow_submission.enforce_shell_script_roots",
+            side_effect=HTTPException(status_code=403, detail="outside mounts"),
+        ):
+            resp = client.post(
+                "/api/workflows/rejected-run/run", params={"mount": MOUNT}
+            )
+        assert resp.status_code == 403
+
+        run_id, status = self._latest_run()
+        assert status == "failed"
+        assert is_run_lock_held("workflow", run_id) is False
+        mock_adapter.submit_job.assert_not_called()
+
+    def test_stopped_web_process_leaves_the_run_orphaned(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        from srunx.web.run_ownership import RUN_LOCK_KEEPER
+
+        client.app.state.follows_web_runs = True  # type: ignore[attr-defined]
+        self._create(client, "abandoned-run")
+        mock_adapter.submit_job.side_effect = None
+        mock_adapter.submit_job.return_value = {"job_id": 40002, "status": "PENDING"}
+        resp = client.post("/api/workflows/abandoned-run/run", params={"mount": MOUNT})
+        assert resp.status_code == 202, resp.text
+        run_id = int(resp.json()["id"])
+
+        RUN_LOCK_KEEPER.release_all()  # the Web process stopped following it
+        assert self._orphaned(run_id) is True
+
+    def test_without_a_poller_the_lock_is_released_after_submission(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """Nothing in this process advances the run: do not claim it.
+
+        Lifespan did not run here (as under SRUNX_DISABLE_POLLER=1 or
+        ``uvicorn --reload``), so no active-watch poller follows the run.
+        """
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+        from srunx.web.run_ownership import RUN_LOCK_KEEPER
+
+        assert not getattr(client.app.state, "follows_web_runs", False)  # type: ignore[attr-defined]
+        self._create(client, "unpolled-run")
+        during: list[bool | None] = []
+
+        def submit(script_content, job_name=None, dependency=None, job_env_vars=None):
+            during.append(is_run_lock_held("workflow", self._latest_run()[0]))
+            return {"name": job_name, "job_id": 40003, "status": "PENDING"}
+
+        mock_adapter.submit_job.side_effect = submit
+        resp = client.post("/api/workflows/unpolled-run/run", params={"mount": MOUNT})
+        assert resp.status_code == 202, resp.text
+        run_id = int(resp.json()["id"])
+
+        assert during == [True]  # owned while being created and submitted
+        assert not RUN_LOCK_KEEPER.is_keeping("workflow", run_id)
+        assert is_run_lock_held("workflow", run_id) is False
+        # A polling Web process may adopt it later; until then nobody holds it.
+        assert self._orphaned(run_id) is True
+
+    def test_dry_run_creates_no_row_and_no_lock(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import run_lock_path
+
+        self._create(client, "dry-run")
+        resp = client.post(
+            "/api/workflows/dry-run/run",
+            params={"mount": MOUNT},
+            json={"dry_run": True},
+        )
+        assert resp.status_code == 202, resp.text
+        assert not run_lock_path("workflow", 1).exists()

@@ -35,7 +35,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from srunx.callbacks import Callback
-from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
+from srunx.common.exceptions import (
+    SbatchIndeterminateError,
+    SbatchRejectedError,
+    SSHConnectError,
+)
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import normalize_job_id
 
@@ -382,7 +386,7 @@ class SlurmSSHClient:
             if ssh is None:
                 logger.debug("SSH client connecting for the first time")
                 if not self._client.connect():
-                    raise RuntimeError(
+                    raise SSHConnectError(
                         f"SSH connection failed: {self._connect_error()}"
                     )
                 self._set_keepalive()
@@ -395,7 +399,9 @@ class SlurmSSHClient:
             logger.warning("SSH connection lost, reconnecting...")
             self._client.disconnect()
             if not self._client.connect():
-                raise RuntimeError(f"SSH reconnection failed: {self._connect_error()}")
+                raise SSHConnectError(
+                    f"SSH reconnection failed: {self._connect_error()}"
+                )
             self._set_keepalive()
             logger.info("SSH reconnection successful")
 
@@ -859,6 +865,8 @@ class SlurmSSHClient:
             raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
         except paramiko.SSHException as exc:
             raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
+        except TransportConnectionError:
+            raise  # the session could not be opened: not a scancel answer
         except RuntimeError as exc:
             # ``_run_slurm_cmd`` wraps non-zero-exit stderr into RuntimeError.
             # SLURM's scancel emits "Invalid job id specified" for unknown

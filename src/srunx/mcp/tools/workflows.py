@@ -804,15 +804,19 @@ def _prepare_launch(
     # rows exist.
     owner = MountOwner(tool="run_workflow")
     if rt is not None:
+        sync_flag = resolve_sync_flag(sync)
         if sweep_spec is not None:
-            mounts_for_hold = sweep_locked_mounts(rt, prepared.cell_args, yaml_file)
+            mounts_for_hold = sweep_locked_mounts(
+                rt, prepared.cell_args, yaml_file, sync_required=sync_flag
+            )
         else:
-            mounts_for_hold = touched_mounts(rt, guard_workflow)
+            mounts_for_hold = touched_mounts(
+                rt, guard_workflow, sync_required=sync_flag
+            )
         for held_mount in mounts_for_hold:
             busy = mount_busy(cluster_name, held_mount.name)
             if busy is not None:
                 return busy
-        sync_flag = resolve_sync_flag(sync)
         _require_workflow_sync_approval(
             rt,
             mounts_for_hold,

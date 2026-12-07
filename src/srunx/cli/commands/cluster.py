@@ -464,6 +464,8 @@ def sync_cluster(
                         delete=delete,
                         dry_run=dry_run,
                         itemize=dry_run,
+                        # Protects local ignored files from a pull mirror.
+                        gitignore=target.gitignore,
                     )
                 else:
                     before = None if dry_run else snapshot_local(rsync, target)
@@ -473,6 +475,7 @@ def sync_cluster(
                         delete=delete,
                         dry_run=dry_run,
                         itemize=dry_run,
+                        gitignore=target.gitignore,
                     )
                 if result.returncode == 0 and not dry_run and not pull:
                     record_upload(rsync, target, mirrored=delete, before=before)
@@ -493,7 +496,26 @@ def sync_cluster(
                 if result.stdout
                 else "[dim]No changes needed[/dim]"
             )
+        if not pull and target.gitignore:
+            _print_gitignore_summary(target.local, result.gitignored)
         console.print(f"[green]Sync complete: {target.name}[/green]")
+
+
+def _print_gitignore_summary(local: str, skipped: list[str]) -> None:
+    """Say what the git-ignore filter skipped, or why it did not apply."""
+    from rich.markup import escape
+
+    from srunx.sync import gitignore
+
+    if skipped:
+        console.print(f"[yellow]{escape(gitignore.summarize(skipped))}[/yellow]")
+        return
+    try:
+        root_ignored = gitignore.root_is_ignored(local)
+    except gitignore.GitIgnoreError:
+        return  # informational only; the push itself already succeeded
+    if root_ignored:
+        console.print(f"[yellow]{escape(gitignore.root_ignored_notice())}[/yellow]")
 
 
 secret_app = typer.Typer(

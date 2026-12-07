@@ -1,20 +1,29 @@
-"""Per-run ownership locks for background workflow runs and sweeps.
+"""Per-run ownership locks for workflow runs and sweeps.
 
-A run started by the MCP server is owned by the process that holds its run
-lock (an ``flock`` on ``<state_dir>/locks/run-<kind>-<id>.lock``). Two rules
-make that ownership observable from other processes:
+Every plain run and sweep, whichever surface started it, is owned by the
+process that holds its run lock (an ``flock`` on
+``<state_dir>/locks/run-<kind>-<id>.lock``): the MCP server's background
+worker, the CLI process running ``srunx flow run``, or the Web process (its
+sweep task, or, for a plain run, the keeper that holds the lock until the
+poller has finalized the run). Sweep cells are owned through their sweep
+and have no lock of their own. :mod:`srunx.runtime.workflow.ownership` holds
+the helpers the CLI and Web use. Three rules make that ownership observable
+from other processes:
 
 * **Ownership precedes visibility.** Rows are created while
   :func:`run_creation_lock` is held, and the creator takes the run lock before
-  releasing it. Anyone that follows the same protocol (the sweep reconciler)
-  therefore never sees a new run whose lock is still free.
+  releasing it. Anyone that follows the same protocol (the sweep reconciler,
+  Web run adoption) therefore never sees a new run whose lock is still free.
+* **An owner finalizes before it releases.** The run's status is final
+  before its lock is released, so a free lock on a non-terminal run means
+  the owner is gone, not that the run just finished.
 * **Process death is visible.** The kernel drops an ``flock`` when its holder
   dies, so a non-terminal run whose lock can be acquired has no owner
-  (:func:`is_run_lock_held` is ``False``). The absence of a lock file means
-  the run never had an owner lock (CLI and Web runs), so a lock file exists
-  only for runs that are lock-owned: MCP runs (their files are never
-  deleted) and sweeps the reconciler resumes. A probe never creates one, and
-  a lock :func:`claim_run_lock` had to create is removed when released.
+  (:func:`is_run_lock_held` is ``False``). Lock files of owned runs are
+  never deleted. The absence of a lock file means the run never had an
+  owner lock (it was created before every surface took one). A probe never
+  creates one, and a lock :func:`claim_run_lock` had to create is removed
+  when released.
 
 Removal happens while the lock is still held, and every locker checks after
 ``flock`` that the path still names the file it locked (and retries
@@ -183,7 +192,7 @@ def try_acquire_run_lock(kind: RunKind, run_id: int) -> RunLock | None:
     """Take the run's lock without waiting; ``None`` when another holder has it.
 
     The lock file is created if needed and kept after release: use this only
-    for runs this process owns from creation (MCP runs).
+    for runs this process owns from creation.
     """
     path = run_lock_path(kind, run_id)
     fd, _ = _flock_run_file(path, create=True)
@@ -195,11 +204,12 @@ def try_acquire_run_lock(kind: RunKind, run_id: int) -> RunLock | None:
 def claim_run_lock(kind: RunKind, run_id: int) -> RunLock | None:
     """Take an existing run's lock to own it for a while; ``None`` when held.
 
-    For a run with a lock file (an MCP run whose owner died) the file is
-    kept after release, so the run stays orphan-detectable. For a run that
-    never had one (CLI / Web) the file is created for the claim and removed
-    on release, so the run looks lockless again afterwards instead of being
-    reported orphaned while another process still runs it.
+    For a run with a lock file (a run whose owner died) the file is kept
+    after release, so the run stays orphan-detectable. For a run that never
+    had one (created before every surface took a run lock) the file is
+    created for the claim and removed on release, so the run looks lockless
+    again afterwards instead of being reported orphaned while a process that
+    predates run locks still runs it.
     """
     path = run_lock_path(kind, run_id)
     fd, created = _flock_run_file(path, create=True)

@@ -551,6 +551,62 @@ class TestDispatchSweepShellJobGuard:
         assert resp.status_code == 202, resp.text
         orch_cls.assert_called_once()
 
+    def _post_sweep_with_mount_hold(
+        self, client: TestClient, tmp_path: Path, name: str, push_skips: Any
+    ) -> tuple[Any, MagicMock, list[str]]:
+        """Run the sweep with the mount hold active (a profile bound) and
+        ``push_skips`` patched; nothing reaches the orchestrator."""
+        from contextlib import contextmanager
+
+        from srunx.web.services import _submission_common
+
+        script = tmp_path / "project" / "train.sh"
+        script.write_text("#!/bin/bash\necho hi\n")
+        self._write_sweep_yaml(tmp_path, name=name, script_path=str(script))
+        profile = _submission_common.get_current_profile()
+        sessions: list[str] = []
+
+        @contextmanager
+        def fake_session(**kwargs: Any) -> Iterator[MagicMock]:
+            sessions.append(kwargs["mount"].name)
+            yield MagicMock(performed=True, warnings=())
+
+        with (
+            patch("srunx.web.sync_utils.get_current_profile", return_value=profile),
+            patch("srunx.sync.service.mount_sync_session", fake_session),
+            patch("srunx.sync.gitignore.push_skips", push_skips),
+            patch("srunx.web.routers.workflows.SweepOrchestrator") as orch_cls,
+        ):
+            resp = client.post(
+                f"/api/workflows/{name}/run",
+                params={"mount": MOUNT},
+                json={"sweep": {"matrix": {"lr": [0.01, 0.1]}, "max_parallel": 2}},
+            )
+        return resp, orch_cls, sessions
+
+    def test_gitignored_script_is_not_refused(self, client: TestClient, tmp_path: Path):
+        """#266: sweep cells upload their scripts, so an ignored one is sent."""
+        checked: list[object] = []
+
+        def push_skips(*a: object) -> bool:
+            checked.append(a)
+            return True
+
+        resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
+            client, tmp_path, "ignored-sweep", push_skips
+        )
+        assert checked == []
+        assert sessions == [MOUNT]
+        orch_cls.assert_called_once()
+
+    def test_hold_runs_when_nothing_is_ignored(self, client: TestClient, tmp_path):
+        """Control: the same setup reaches the sync and the orchestrator."""
+        resp, orch_cls, sessions = self._post_sweep_with_mount_hold(
+            client, tmp_path, "clean-sweep", lambda *a: False
+        )
+        assert sessions == [MOUNT]
+        orch_cls.assert_called_once()
+
 
 class TestSweepRunsReadAPI:
     def _seed_sweep(self, *, name: str = "wf") -> int:
@@ -741,12 +797,11 @@ class TestSweepRunsReadAPI:
         assert sweep_status == "cancelled"
         assert resp.json()["status"] == "cancelled"
 
-    def test_cancel_skips_jobs_recorded_on_another_cluster(
+    def test_cancel_routes_jobs_to_their_own_cluster(
         self, client: TestClient, mock_adapter: MagicMock
     ) -> None:
-        """The adapter is the UI's selected cluster: a job the sweep ran on
-        another cluster must not be scancelled there (the same id may be an
-        unrelated job). The cell is still cancelled and the skip reported."""
+        """A job the sweep ran on another cluster is cancelled through that
+        cluster's adapter, not the UI's selected one."""
         from srunx.observability.storage.connection import (
             open_connection,
             transaction,
@@ -778,11 +833,14 @@ class TestSweepRunsReadAPI:
         finally:
             conn.close()
 
-        resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
+        other = MagicMock()
+        with patch("srunx.web.deps.adapter_for", return_value=other) as af:
+            resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
         assert resp.status_code == 202, resp.text
+        af.assert_called_once_with("other")
+        other.cancel_job.assert_called_once_with("48213")
         mock_adapter.cancel_job.assert_not_called()
-        warnings = resp.json()["warnings"]
-        assert len(warnings) == 1 and "ssh:other" in warnings[0]
+        assert "warnings" not in resp.json()
 
     def test_cancel_in_process_sweep_stops_running_cells(
         self, client: TestClient, mock_adapter: MagicMock
@@ -811,3 +869,95 @@ class TestSweepRunsReadAPI:
     def test_cancel_404(self, client: TestClient) -> None:
         resp = client.post("/api/sweep_runs/424242/cancel")
         assert resp.status_code == 404
+
+
+class TestSweepDispatchRunLock:
+    """The Web sweep is lock-owned from materialize until it is final (#271)."""
+
+    def test_dispatch_owns_the_sweep_until_it_is_final(
+        self,
+        client: TestClient,
+        mock_adapter: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import threading
+        import time
+
+        import anyio
+
+        from srunx.mcp.tools.workflow_runs import _orphaned
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.sweep_runs import (
+            SweepRunRepository,
+        )
+        from srunx.runtime.sweep import SweepSpec as _RealSweepSpec
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        def orphaned(sweep_id: int) -> bool | None:
+            conn = open_connection()
+            try:
+                return _orphaned(conn, "sweep", sweep_id)
+            finally:
+                conn.close()
+
+        monkeypatch.setenv("SRUNX_DISABLE_POLLER", "1")
+        _create_workflow(client, name="owned-sweep")
+        finish = threading.Event()
+
+        conn = open_connection()
+        try:
+            seeded_id = SweepRunRepository(conn).create(
+                name="owned-sweep",
+                matrix={"lr": [0.01, 0.1]},
+                args=None,
+                fail_fast=False,
+                max_parallel=2,
+                cell_count=2,
+                submission_source="web",
+                status="pending",
+            )
+        finally:
+            conn.close()
+
+        async def arun(sweep_run_id: int) -> _FakeSweepRun:
+            await anyio.to_thread.run_sync(finish.wait, 10)
+            db = open_connection()
+            try:
+                db.execute(
+                    "UPDATE sweep_runs SET status = 'completed' WHERE id = ?",
+                    (sweep_run_id,),
+                )
+            finally:
+                db.close()
+            return _FakeSweepRun(sweep_id=sweep_run_id)
+
+        with (
+            patch("srunx.web.routers.workflows.SweepOrchestrator") as orch_cls,
+            patch("srunx.web.routers.workflows.SweepSpec") as spec_cls,
+        ):
+            spec_cls.side_effect = _RealSweepSpec
+            mock_orch = MagicMock()
+            mock_orch.materialize.return_value = seeded_id
+            mock_orch.arun_from_materialized = arun
+            orch_cls.return_value = mock_orch
+
+            # Lifespan: the background task runs on the app's task group.
+            with client as live:
+                resp = live.post(
+                    "/api/workflows/owned-sweep/run",
+                    params={"mount": MOUNT},
+                    json={"sweep": {"matrix": {"lr": [0.01, 0.1]}, "max_parallel": 2}},
+                )
+                assert resp.status_code == 202, resp.text
+                assert is_run_lock_held("sweep", seeded_id) is True
+                assert orphaned(seeded_id) is False
+
+                finish.set()
+                deadline = time.monotonic() + 5
+                while (
+                    is_run_lock_held("sweep", seeded_id) and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+
+        assert is_run_lock_held("sweep", seeded_id) is False
+        assert orphaned(seeded_id) is False

@@ -10,12 +10,14 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, ClassVar
 
 from srunx.common.logging import get_logger
+from srunx.sync import gitignore as gitignore_mod
 
 if TYPE_CHECKING:
     from srunx.ssh.core.ssh_config import KeyFilename
@@ -34,6 +36,12 @@ logger = get_logger(__name__)
 # breaks in a multi-line preview — untouched.
 _ESCAPE_RUN_RE = re.compile(r"(?:\\#[0-7]{3})+")
 _ESCAPE_GROUP_RE = re.compile(r"\\#([0-7]{3})")
+
+# A deletion in itemize output. The separator's width differs between rsync
+# implementations (one space on openrsync, three on GNU rsync), so leading
+# whitespace is dropped from the name — a name that itself starts with spaces is
+# indistinguishable from the separator here.
+_DELETING_RE = re.compile(r"^\*deleting\s+(.*)$")
 
 # A chmod mode reaches the remote shell unquoted, so it is constrained to the
 # only shape srunx ever passes.
@@ -81,6 +89,25 @@ def unescape_rsync_path(path: str) -> str:
     return _ESCAPE_RUN_RE.sub(_restore_run, path)
 
 
+def decode_rsync_path(path: str) -> str:
+    """Turn rsync's escaped output back into the exact filename, control bytes too.
+
+    Unlike :func:`unescape_rsync_path` this restores every escape, because the
+    result is handed to git rather than printed. Applied left to right, so an
+    escaped backslash (``\\#134``) never starts a second escape.
+    """
+    if "\\#" not in path:
+        return path
+    out = bytearray()
+    pos = 0
+    for match in _ESCAPE_GROUP_RE.finditer(path):
+        out += path[pos : match.start()].encode("utf-8", "surrogateescape")
+        out.append(int(match.group(1), 8))
+        pos = match.end()
+    out += path[pos:].encode("utf-8", "surrogateescape")
+    return os.fsdecode(bytes(out))
+
+
 def _restore_run(match: re.Match[str]) -> str:
     run = match.group(0)
     octets = bytes(int(g, 8) for g in _ESCAPE_GROUP_RE.findall(run))
@@ -95,6 +122,8 @@ class RsyncResult:
     returncode: int
     stdout: str
     stderr: str
+    gitignored: list[str] = field(default_factory=list)
+    """Untracked paths git ignores that a ``gitignore=True`` push skipped."""
 
     @property
     def success(self) -> bool:
@@ -227,6 +256,7 @@ class RsyncClient:
         verbose: bool = False,
         max_delete: int | None = None,
         exclude_patterns: Sequence[str] | None = None,
+        gitignore: bool = False,
     ) -> RsyncResult:
         """Sync a local directory/file to the remote server.
 
@@ -265,11 +295,23 @@ class RsyncClient:
                 ``--info=progress2`` so users with large mounts see
                 progress instead of a frozen terminal.
             exclude_patterns: Additional exclude patterns for this call only.
+            gitignore: Also skip the untracked paths git ignores when
+                *local_path* is a directory in a git work tree (see
+                :mod:`srunx.sync.gitignore`). Skipped paths are protected from
+                ``delete`` like any other exclude, and listed in
+                :attr:`RsyncResult.gitignored`. With ``delete`` a dry run first
+                collects the deletion candidates; those git ignores (paths
+                that exist only on the remote, such as job outputs or an old
+                ``.env``) are protected for the actual run, so neither a
+                mirror nor its preview or ``max_delete`` count includes them.
 
         Returns:
             RsyncResult with returncode, stdout, and stderr.
 
         Raises:
+            GitIgnoreError: With ``gitignore=True``, if git fails inside a work
+                tree or an ignored name cannot be expressed as an exclude.
+                Raised before anything touches the remote.
             ValueError: If ``max_delete`` is 0 or negative. Zero cannot be
                 forwarded safely (rsync 2.6.x / openrsync read
                 ``--max-delete=0`` as *unlimited*, inverting the strictest cap
@@ -301,6 +343,47 @@ class RsyncClient:
 
         dst = self._format_remote(remote_path)
 
+        # Entered before anything touches the remote: a filter that cannot be
+        # built fails the push with nothing sent and no directory created.
+        with self._gitignore_filter(local, gitignore) as (exclude_from, ignored):
+            result = self._push(
+                local,
+                src,
+                dst,
+                remote_path,
+                delete=delete,
+                dry_run=dry_run,
+                itemize=itemize,
+                verbose=verbose,
+                max_delete=max_delete,
+                excludes=self._merge_excludes(exclude_patterns),
+                exclude_from=exclude_from,
+                # A root that is itself ignored is pushed unfiltered, and
+                # check-ignore would call every deletion candidate ignored.
+                protect_ignored=delete
+                and gitignore
+                and local.is_dir()
+                and not gitignore_mod.root_is_ignored(local),
+            )
+        result.gitignored = ignored
+        return result
+
+    def _push(
+        self,
+        local: Path,
+        src: str,
+        dst: str,
+        remote_path: str,
+        *,
+        delete: bool,
+        dry_run: bool,
+        itemize: bool,
+        verbose: bool,
+        max_delete: int | None,
+        excludes: list[str],
+        exclude_from: str | None,
+        protect_ignored: bool = False,
+    ) -> RsyncResult:
         # Ensure remote directory exists when --mkpath is unavailable.
         #
         # Deliberately restricted to real runs. A dry run must not touch the
@@ -321,20 +404,58 @@ class RsyncClient:
                 if parent not in (".", "/", ""):
                     self._ensure_remote_dir(parent)
 
-        excludes = self._merge_excludes(exclude_patterns)
-        cmd = self._build_rsync_cmd(
-            src,
-            dst,
-            delete=delete,
-            dry_run=dry_run,
-            itemize=itemize,
-            verbose=verbose,
-            max_delete=max_delete,
-            excludes=excludes,
-        )
-        if verbose:
-            return self._run_rsync_streaming(cmd)
-        return self._run_rsync(cmd)
+        protect: list[str] = []
+        if protect_ignored:
+            # ``ls-files`` only knows local paths, so the excludes cannot cover
+            # remote-only ones. Ask rsync what a mirror would delete — uncapped,
+            # since a capped scan stops listing at the cap and would leave the
+            # rest unprotected — and protect whatever of that git ignores.
+            scan = self._run_rsync(
+                self._build_rsync_cmd(
+                    src,
+                    dst,
+                    delete=True,
+                    dry_run=True,
+                    itemize=True,
+                    excludes=excludes,
+                    exclude_from=exclude_from,
+                )
+            )
+            if not scan.success:
+                return scan  # fail closed: nothing was deleted
+            ignored = gitignore_mod.check_ignored(
+                local, self._deletion_candidates(scan.stdout)
+            )
+            protect = gitignore_mod.protect_rules(sorted(ignored))
+
+        with (
+            gitignore_mod.exclude_file(protect) if protect else nullcontext()
+        ) as filter_merge:
+            cmd = self._build_rsync_cmd(
+                src,
+                dst,
+                delete=delete,
+                dry_run=dry_run,
+                itemize=itemize,
+                verbose=verbose,
+                max_delete=max_delete,
+                excludes=excludes,
+                exclude_from=exclude_from,
+                filter_merge=filter_merge,
+            )
+            if verbose:
+                return self._run_rsync_streaming(cmd)
+            return self._run_rsync(cmd)
+
+    @staticmethod
+    def _deletion_candidates(stdout: str) -> list[str]:
+        """Paths an itemized ``--delete`` dry run would delete, as real names."""
+        out: list[str] = []
+        for line in stdout.splitlines():
+            match = _DELETING_RE.match(line)
+            if match and match.group(1):
+                out.append(decode_rsync_path(match.group(1)))
+        return out
 
     def pull(
         self,
@@ -346,6 +467,7 @@ class RsyncClient:
         itemize: bool = False,
         max_delete: int | None = None,
         exclude_patterns: Sequence[str] | None = None,
+        gitignore: bool = False,
     ) -> RsyncResult:
         """Sync a remote directory/file to the local machine.
 
@@ -361,12 +483,17 @@ class RsyncClient:
                 dry run first when "nothing changed" must be guaranteed).
                 Only meaningful with ``delete=True``; must be >= 1.
             exclude_patterns: Additional exclude patterns for this call only.
+            gitignore: With ``delete``, protect the local paths git ignores
+                (``.env``, data directories) — they are never pushed, so the
+                remote lacks them and a mirror would delete them locally.
+                Nothing is excluded: ignored remote content is still pulled.
 
         Returns:
             RsyncResult with returncode, stdout, and stderr.
 
         Raises:
             ValueError: If ``max_delete`` is 0 or negative (see :meth:`push`).
+            GitIgnoreError: If git fails while listing the paths to protect.
         """
         if max_delete is not None and max_delete < 1:
             raise ValueError(
@@ -378,21 +505,52 @@ class RsyncClient:
         src = self._format_remote(remote_path)
         dst = str(local_path)
 
+        protect: list[str] = []
+        if delete and gitignore:
+            ignored = gitignore_mod.ignored_paths(local_path) or []
+            protect = gitignore_mod.protect_rules(ignored)
+
         excludes = self._merge_excludes(exclude_patterns)
-        cmd = self._build_rsync_cmd(
-            src,
-            dst,
-            delete=delete,
-            dry_run=dry_run,
-            itemize=itemize,
-            max_delete=max_delete,
-            excludes=excludes,
-        )
-        return self._run_rsync(cmd)
+        with (
+            gitignore_mod.exclude_file(protect) if protect else nullcontext()
+        ) as filter_merge:
+            cmd = self._build_rsync_cmd(
+                src,
+                dst,
+                delete=delete,
+                dry_run=dry_run,
+                itemize=itemize,
+                max_delete=max_delete,
+                excludes=excludes,
+                filter_merge=filter_merge,
+            )
+            return self._run_rsync(cmd)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    @contextmanager
+    def _gitignore_filter(
+        local: Path, enabled: bool
+    ) -> Iterator[tuple[str | None, list[str]]]:
+        """Yield ``(exclude_from_path, ignored_paths)`` for one rsync run.
+
+        ``(None, [])`` when the filter is off, *local* is not a directory in a
+        git work tree, or git ignores nothing there. Shared by :meth:`push` and
+        :meth:`list_local_files` so the upload record is taken with exactly the
+        filter the transfer uses.
+        """
+        ignored: list[str] = []
+        if enabled and local.is_dir():
+            ignored = gitignore_mod.ignored_paths(local) or []
+        if not ignored:
+            yield None, []
+            return
+        patterns = gitignore_mod.rsync_excludes(ignored)
+        with gitignore_mod.exclude_file(patterns) as path:
+            yield path, ignored
 
     def _build_ssh_cmd(self) -> list[str]:
         """Build the SSH command list used by rsync's ``-e`` flag."""
@@ -447,6 +605,8 @@ class RsyncClient:
         verbose: bool = False,
         max_delete: int | None = None,
         excludes: list[str],
+        exclude_from: str | None = None,
+        filter_merge: str | None = None,
     ) -> list[str]:
         """Build the full rsync command."""
         cmd: list[str] = ["rsync", "-az"]
@@ -496,6 +656,12 @@ class RsyncClient:
 
         for pattern in excludes:
             cmd.extend(["--exclude", pattern])
+        if exclude_from is not None:
+            cmd.append(f"--exclude-from={exclude_from}")
+        if filter_merge is not None:
+            # ``P`` (protect) rules: transferred as usual, never deleted on the
+            # receiving side. Sent to the receiver along with the excludes.
+            cmd.append(f"--filter=merge {filter_merge}")
 
         cmd.extend(["--", src, dst])
         return cmd
@@ -1115,6 +1281,8 @@ class RsyncClient:
         self,
         local_path: str | Path,
         exclude_patterns: Sequence[str] | None = None,
+        *,
+        gitignore: bool = False,
     ) -> list[str]:
         """List the files a push of *local_path* would transfer, as relative paths.
 
@@ -1140,9 +1308,13 @@ class RsyncClient:
 
         Directories are excluded from the result — callers record files.
 
+        ``gitignore`` applies the same git-ignore filter as :meth:`push`; pass
+        the value the push uses, or the record disagrees with the transfer.
+
         Raises:
             RuntimeError: If rsync exits non-zero, so a partial listing is never
-                mistaken for a complete one.
+                mistaken for a complete one. A failed git-ignore filter raises
+                :class:`~srunx.sync.gitignore.GitIgnoreError`, a subclass.
         """
         local = Path(local_path)
         src = str(local)
@@ -1155,10 +1327,15 @@ class RsyncClient:
         #
         # ``-n`` keeps the destination untouched; the directory only has to be
         # empty so that nothing is filtered out as already up to date.
-        with tempfile.TemporaryDirectory(prefix="srunx-inventory-") as empty:
+        with (
+            tempfile.TemporaryDirectory(prefix="srunx-inventory-") as empty,
+            self._gitignore_filter(local, gitignore) as (exclude_from, _),
+        ):
             cmd: list[str] = ["rsync", "-a", "-n", "-i"]
             for pattern in self._merge_excludes(exclude_patterns):
                 cmd.extend(["--exclude", pattern])
+            if exclude_from is not None:
+                cmd.append(f"--exclude-from={exclude_from}")
             cmd.extend(["--", src, empty + "/"])
 
             logger.debug("Listing local files: {}", shlex.join(cmd))
@@ -1248,7 +1425,10 @@ class RsyncClient:
         return paths
 
     def effective_excludes(
-        self, exclude_patterns: Sequence[str] | None = None
+        self,
+        exclude_patterns: Sequence[str] | None = None,
+        *,
+        gitignore: bool = False,
     ) -> list[str]:
         """Return the patterns a call passing *exclude_patterns* would filter on.
 
@@ -1262,8 +1442,17 @@ class RsyncClient:
         path is invisible to an inspection *and* protected from a mirror's
         deletions, so a missing pattern makes the report read as "in sync" when
         it really means "never looked at".
+
+        With ``gitignore=True`` the list ends with
+        :data:`~srunx.sync.gitignore.GITIGNORE_FILTER_MARKER` in place of the
+        git-ignored paths themselves. Those change whenever an ignored file is
+        created, and the upload manifest fingerprints this list: expanding them
+        would reset the record on every new log file.
         """
-        return list(self._merge_excludes(exclude_patterns))
+        merged = list(self._merge_excludes(exclude_patterns))
+        if gitignore:
+            merged.append(gitignore_mod.GITIGNORE_FILTER_MARKER)
+        return merged
 
     def _merge_excludes(self, extra: Sequence[str] | None) -> list[str]:
         """Merge per-call exclude patterns with instance patterns."""

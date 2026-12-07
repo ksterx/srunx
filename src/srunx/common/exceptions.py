@@ -55,6 +55,14 @@ class TransportConnectionError(TransportError):
     """SSH connection failed or local sbatch binary unavailable."""
 
 
+class SSHConnectError(TransportConnectionError, RuntimeError):
+    """An SSH session could not be opened (or reopened).
+
+    Also a :class:`RuntimeError`, which is what this failure was before it had
+    a type, so existing ``except RuntimeError`` handlers keep catching it.
+    """
+
+
 class TransportAuthError(TransportError):
     """SSH authentication failed (wrong key, refused, etc.)."""
 

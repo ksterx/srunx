@@ -35,7 +35,7 @@ from srunx.domain import (
     JobResource,
     ShellJob,
 )
-from srunx.runtime.sbatch.errors import SbatchUsageError
+from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
 from srunx.runtime.sbatch.options import OWN_OPTION_SPECS, validate_passthrough_args
 from srunx.runtime.sbatch.request import (
     MountRef,
@@ -63,10 +63,12 @@ from srunx.runtime.sbatch.snapshot import (
     validate_snapshot_options,
 )
 from srunx.runtime.submission_plan import (
+    GitIgnoredScriptError,
     SubmissionMode,
     SubmissionPlan,
     plan_sbatch_submission,
 )
+from srunx.sync.gitignore import GitIgnoreError
 
 logger = get_logger(__name__)
 
@@ -388,13 +390,21 @@ def _plan(
     else:
         # ``--template`` produced a generated artifact: even a script under a
         # mount would run the wrong bytes "in place".
-        submission = plan_sbatch_submission(
-            script_path=script,
-            profile=profile,
-            cwd=cwd,
-            sync_enabled=(config.sync.auto if request.sync is None else request.sync),
-            is_rendered_artifact=request.template is not None,
-        )
+        try:
+            submission = plan_sbatch_submission(
+                script_path=script,
+                profile=profile,
+                cwd=cwd,
+                sync_enabled=(
+                    config.sync.auto if request.sync is None else request.sync
+                ),
+                is_rendered_artifact=request.template is not None,
+            )
+        except GitIgnoredScriptError as exc:
+            raise SbatchUsageError(str(exc)) from exc
+        except GitIgnoreError as exc:
+            # Same exit code as the other in-place sync failures.
+            raise SbatchSubmissionError(str(exc), exit_code=2) from exc
         route = (
             "in_place"
             if submission.mode == SubmissionMode.IN_PLACE

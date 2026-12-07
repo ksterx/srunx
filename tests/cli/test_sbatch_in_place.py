@@ -700,3 +700,27 @@ def test_dry_run_preview_silent_for_local_transport(
     assert "Sync preview" not in result.stdout
     assert "skipped (--no-sync)" not in result.stdout
     assert not sync_called
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_sbatch_refuses_a_gitignored_in_place_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_repo, extra: list[str]
+) -> None:
+    """#266: the sync skips git-ignored files, so the remote copy would be stale."""
+    mount_local = make_repo(
+        tmp_path / "ml-project", ["scratch.sbatch"], "scratch.sbatch\n"
+    )
+    script = mount_local / "scratch.sbatch"
+    profile = _stub_profile(tmp_path, mount_local=mount_local, remote="/r/ml")
+    job_ops = _patch_transport(monkeypatch, profile)
+    rsync = MagicMock()
+    monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", rsync)
+
+    result = CliRunner().invoke(
+        app, ["sbatch", "--cluster", "ml-cluster", *extra, str(script)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "git-ignored" in " ".join(result.output.split())
+    rsync.assert_not_called()
+    job_ops.submit_remote_sbatch.assert_not_called()

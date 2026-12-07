@@ -767,3 +767,77 @@ class TestParseContainerArgs:
         assert result is not None
         assert result.runtime == "apptainer"
         assert result.image is None
+
+
+class TestGitignoredInPlaceScript:
+    """#266: a git-ignored script under a synced mount is never uploaded, so
+    running it in place would run a stale remote copy."""
+
+    @pytest.fixture
+    def repo_profile(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        add_clusters: Callable[..., None],
+        make_repo: Callable[..., Path],
+    ) -> Callable[..., ServerProfile]:
+        from srunx.ssh.core.config import ConfigManager
+
+        add_clusters("gold")
+        repo = make_repo(
+            tmp_path / "proj", ["ok.sh", "local_run.sh"], "local_run.sh\n*.sh.bak\n"
+        )
+
+        def _make(**mount_kw: Any) -> ServerProfile:
+            profile = ServerProfile(
+                hostname="h",
+                username="u",
+                key_filename="",
+                mounts=(
+                    MountConfig(name="ml", local=str(repo), remote="/r", **mount_kw),
+                ),
+            )
+            monkeypatch.setattr(ConfigManager, "get_profile", lambda s, n: profile)
+            return profile
+
+        return _make
+
+    def test_ignored_script_is_a_usage_error(self, tmp_path, repo_profile):
+        repo_profile()
+        script = tmp_path / "proj" / "local_run.sh"
+        with pytest.raises(SbatchUsageError) as info:
+            _plan(tmp_path, SbatchRequest(script=script), "gold")
+        message = str(info.value)
+        assert "local_run.sh" in message
+        assert "git-ignored" in message
+        assert "gitignore = false" in message
+        assert info.value.exit_code == 2
+
+    def test_not_ignored_script_runs_in_place(self, tmp_path, repo_profile):
+        repo_profile()
+        plan = _plan(
+            tmp_path, SbatchRequest(script=tmp_path / "proj" / "ok.sh"), "gold"
+        )
+        assert plan.route == "in_place"
+
+    @pytest.mark.parametrize("mount_kw", [{"gitignore": False}, {"sync": False}])
+    def test_opted_out_or_shared_storage_mount_is_allowed(
+        self, tmp_path, repo_profile, mount_kw
+    ):
+        repo_profile(**mount_kw)
+        plan = _plan(
+            tmp_path,
+            SbatchRequest(script=tmp_path / "proj" / "local_run.sh"),
+            "gold",
+        )
+        assert plan.route == "in_place"
+
+    def test_no_sync_uses_the_remote_copy_as_is(self, tmp_path, repo_profile):
+        """``--no-sync``: nothing is pushed, so nothing is skipped either."""
+        repo_profile()
+        plan = _plan(
+            tmp_path,
+            SbatchRequest(script=tmp_path / "proj" / "local_run.sh", sync=False),
+            "gold",
+        )
+        assert plan.route == "in_place"

@@ -15,9 +15,10 @@ before any sbatch call happens:
 
 Encapsulating this as a planner keeps the CLI command handler
 readable and leaves a clean seam for Phase 2 (workflow) and Phase 3
-(web) to reuse the same logic. The planner itself does no IO — it
-inspects paths and returns a dataclass — so it's trivial to unit
-test.
+(web) to reuse the same logic. The planner inspects paths and returns a
+dataclass; its one IO is asking git whether an in-place script is
+git-ignored (#266), since a sync that skips the script would leave the
+cluster running a stale copy.
 """
 
 from __future__ import annotations
@@ -28,7 +29,43 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from srunx.common.exceptions import WorkflowValidationError
 from srunx.ssh.core.config import MountConfig, ServerProfile
+
+
+class GitIgnoredScriptError(WorkflowValidationError):
+    """An in-place job script is git-ignored, so mount syncs never upload it.
+
+    A usage error: ``srunx sbatch`` maps it to exit 2, workflows and MCP to
+    ``usage_error``. Raised before anything is synced or submitted.
+    """
+
+
+def reject_gitignored_script(script_path: Path, mount: MountConfig) -> None:
+    """Refuse to run *script_path* in place when the mount's sync skips it.
+
+    With the git-ignore filter on, a git-ignored script under a synced mount is
+    never uploaded, so ``sbatch`` on the remote path would run whatever copy an
+    earlier sync left there — or fail on a missing file — without any sign
+    that the local edits did not arrive. Mounts that are not synced (shared
+    storage) or have the filter off are left alone.
+
+    Raises:
+        GitIgnoredScriptError: If the script is git-ignored.
+        GitIgnoreError: If git fails inside a work tree (fail closed).
+    """
+    if not (mount.sync and mount.gitignore):
+        return
+    from srunx.sync import gitignore
+
+    if not gitignore.push_skips(mount.local, script_path):
+        return
+    raise GitIgnoredScriptError(
+        f"The job script {script_path} is git-ignored, so syncing mount "
+        f"'{mount.name}' never uploads it and the cluster would run a stale "
+        "copy (or none). Stop ignoring it (or 'git add -f' it), or set "
+        f"gitignore = false for mount '{mount.name}' in .srunx/config.toml."
+    )
 
 
 class SubmissionMode(enum.StrEnum):
@@ -178,6 +215,9 @@ def plan_sbatch_submission(
             submit_cwd=_translate_cwd(cwd, profile),
         )
 
+    if sync_enabled:
+        # Without a sync the remote copy is used as is, ignored or not.
+        reject_gitignored_script(script_path, mount)
     remote_path = translate_local_to_remote(script_path, mount)
     warnings: list[str] = []
     if not sync_enabled:
@@ -227,7 +267,9 @@ def _preferred_submit_cwd(
     return parent or remote_script
 
 
-def collect_touched_mounts(workflow: Any, profile: ServerProfile) -> list[MountConfig]:
+def collect_touched_mounts(
+    workflow: Any, profile: ServerProfile, *, reject_ignored: bool = True
+) -> list[MountConfig]:
     """Return mounts that the workflow's ShellJob ``script_path`` values touch.
 
     Workflow Phase 2 (#135): the runner needs to rsync each touched
@@ -244,6 +286,10 @@ def collect_touched_mounts(workflow: Any, profile: ServerProfile) -> list[MountC
     the lock-acquisition order is deterministic, sidestepping any
     mount-vs-mount deadlock when two ``srunx flow run`` invocations
     target overlapping mount sets.
+
+    With ``reject_ignored`` (the run syncs its mounts), a git-ignored script
+    that would run in place raises :class:`GitIgnoredScriptError`; a run that
+    does not sync (``--no-sync``) uses the remote copy as is.
     """
     seen: dict[str, MountConfig] = {}
     for job in getattr(workflow, "jobs", ()):
@@ -254,9 +300,36 @@ def collect_touched_mounts(workflow: Any, profile: ServerProfile) -> list[MountC
             mount = resolve_mount_for_path(Path(script_attr), profile)
         except (OSError, ValueError):
             continue
-        if mount is not None and mount.name not in seen:
+        if mount is None:
+            continue
+        if reject_ignored and _runs_in_place(job, Path(script_attr)):
+            reject_gitignored_script(Path(script_attr), mount)
+        if mount.name not in seen:
             seen[mount.name] = mount
     return list(seen.values())
+
+
+def _runs_in_place(job: Any, source: Path) -> bool:
+    """Whether a workflow ShellJob would run its source file in place.
+
+    Mirrors the submission-time rule: only when rendering leaves the bytes
+    unchanged. A script whose Jinja substitution changes it is uploaded as a
+    rendered copy, so a git-ignored source does no harm there. A render that
+    fails is left for submission to report.
+    """
+    import tempfile
+
+    from srunx.domain import ShellJob
+    from srunx.runtime.rendering import render_shell_job_script
+
+    if not isinstance(job, ShellJob) or not source.is_file():
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            rendered = render_shell_job_script(job.script_path, job, tmp)
+        except Exception:  # noqa: BLE001 — surfaced at submission time
+            return False
+        return render_matches_source(Path(rendered), source)
 
 
 def collect_touched_mounts_across_cells(
@@ -264,6 +337,8 @@ def collect_touched_mounts_across_cells(
     base_args_override: dict[str, Any] | None,
     cell_args_overrides: list[dict[str, Any]],
     profile: ServerProfile,
+    *,
+    reject_ignored: bool = True,
 ) -> list[MountConfig]:
     """Union of mounts touched by every sweep cell's per-cell render.
 
@@ -308,7 +383,9 @@ def collect_touched_mounts_across_cells(
             # do not let one broken cell prevent locking the mounts the
             # other cells need.
             continue
-        for mount in collect_touched_mounts(cell_runner.workflow, profile):
+        for mount in collect_touched_mounts(
+            cell_runner.workflow, profile, reject_ignored=reject_ignored
+        ):
             if mount.name not in seen:
                 seen[mount.name] = mount
 
