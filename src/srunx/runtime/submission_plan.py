@@ -215,7 +215,9 @@ def plan_sbatch_submission(
             submit_cwd=_translate_cwd(cwd, profile),
         )
 
-    reject_gitignored_script(script_path, mount)
+    if sync_enabled:
+        # Without a sync the remote copy is used as is, ignored or not.
+        reject_gitignored_script(script_path, mount)
     remote_path = translate_local_to_remote(script_path, mount)
     warnings: list[str] = []
     if not sync_enabled:
@@ -265,7 +267,9 @@ def _preferred_submit_cwd(
     return parent or remote_script
 
 
-def collect_touched_mounts(workflow: Any, profile: ServerProfile) -> list[MountConfig]:
+def collect_touched_mounts(
+    workflow: Any, profile: ServerProfile, *, reject_ignored: bool = True
+) -> list[MountConfig]:
     """Return mounts that the workflow's ShellJob ``script_path`` values touch.
 
     Workflow Phase 2 (#135): the runner needs to rsync each touched
@@ -282,6 +286,10 @@ def collect_touched_mounts(workflow: Any, profile: ServerProfile) -> list[MountC
     the lock-acquisition order is deterministic, sidestepping any
     mount-vs-mount deadlock when two ``srunx flow run`` invocations
     target overlapping mount sets.
+
+    With ``reject_ignored`` (the run syncs its mounts), a git-ignored script
+    that would run in place raises :class:`GitIgnoredScriptError`; a run that
+    does not sync (``--no-sync``) uses the remote copy as is.
     """
     seen: dict[str, MountConfig] = {}
     for job in getattr(workflow, "jobs", ()):
@@ -294,7 +302,7 @@ def collect_touched_mounts(workflow: Any, profile: ServerProfile) -> list[MountC
             continue
         if mount is None:
             continue
-        if _runs_in_place(job, Path(script_attr)):
+        if reject_ignored and _runs_in_place(job, Path(script_attr)):
             reject_gitignored_script(Path(script_attr), mount)
         if mount.name not in seen:
             seen[mount.name] = mount
@@ -329,6 +337,8 @@ def collect_touched_mounts_across_cells(
     base_args_override: dict[str, Any] | None,
     cell_args_overrides: list[dict[str, Any]],
     profile: ServerProfile,
+    *,
+    reject_ignored: bool = True,
 ) -> list[MountConfig]:
     """Union of mounts touched by every sweep cell's per-cell render.
 
@@ -373,7 +383,9 @@ def collect_touched_mounts_across_cells(
             # do not let one broken cell prevent locking the mounts the
             # other cells need.
             continue
-        for mount in collect_touched_mounts(cell_runner.workflow, profile):
+        for mount in collect_touched_mounts(
+            cell_runner.workflow, profile, reject_ignored=reject_ignored
+        ):
             if mount.name not in seen:
                 seen[mount.name] = mount
 

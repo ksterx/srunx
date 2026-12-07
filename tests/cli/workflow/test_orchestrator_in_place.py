@@ -395,3 +395,26 @@ def test_flow_run_refuses_a_gitignored_in_place_script(
     assert result.exit_code == 2, result.stdout + result.stderr
     rsync.assert_not_called()
     executor.run.assert_not_called()
+
+
+def test_flow_run_no_sync_runs_a_gitignored_in_place_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_repo
+) -> None:
+    """#266: ``--no-sync`` pushes nothing, so the remote copy is used as is."""
+    mount_local = make_repo(tmp_path / "ml-project", ["local.sbatch"], "local.sbatch\n")
+    script = mount_local / "local.sbatch"
+    yaml_path = tmp_path / "wf.yaml"
+    _write_workflow(yaml_path, ("step1", str(script)))
+
+    profile = _stub_profile(tmp_path, mount_local=mount_local, remote="/r/ml")
+    executor = _patch_workflow_transport(monkeypatch, profile)
+    rsync = MagicMock()
+    monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", rsync)
+
+    result = CliRunner().invoke(
+        app, ["flow", "run", str(yaml_path), "--cluster", "ml-cluster", "--no-sync"]
+    )
+
+    assert result.exit_code == 0, result.stdout + result.stderr
+    rsync.assert_not_called()
+    executor.run.assert_called()

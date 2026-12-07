@@ -241,7 +241,12 @@ def _execute_workflow(
                 # second N-cell render pass and guarantees the two
                 # views can never disagree.
                 sweep_locked_mounts = (
-                    _resolve_sweep_locked_mounts(rt, cell_args_overrides, yaml_file)
+                    _resolve_sweep_locked_mounts(
+                        rt,
+                        cell_args_overrides,
+                        yaml_file,
+                        sync_required=resolve_sync_flag(sync),
+                    )
                     if rt.transport_type == "ssh"
                     else []
                 )

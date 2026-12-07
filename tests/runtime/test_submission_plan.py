@@ -14,6 +14,7 @@ from srunx.domain import ShellJob
 from srunx.runtime.submission_plan import (
     GitIgnoredScriptError,
     collect_touched_mounts,
+    collect_touched_mounts_across_cells,
 )
 from srunx.ssh.core.config import MountConfig, ServerProfile
 
@@ -87,3 +88,24 @@ class TestCollectTouchedMountsGitignore:
         wf = _Workflow(ShellJob(name="a", script_path=str(repo / "scratch/run.sh")))
         with pytest.raises(GitIgnoredScriptError, match="run.sh"):
             collect_touched_mounts(wf, _profile(repo))
+
+    def test_not_rejected_when_the_run_does_not_sync(self, repo: Path) -> None:
+        wf = _Workflow(ShellJob(name="a", script_path=str(repo / "local_run.sh")))
+        got = collect_touched_mounts(wf, _profile(repo), reject_ignored=False)
+        assert [m.name for m in got] == ["ml"]
+
+    def test_sweep_cells_follow_the_sync_flag(self, repo: Path, tmp_path: Path) -> None:
+        yaml_path = tmp_path / "wf.yaml"
+        yaml_path.write_text(
+            "name: wf\n"
+            "args:\n  seed: 1\n"
+            "jobs:\n"
+            f"  - name: a\n    path: {repo / 'local_run.sh'}\n"
+        )
+        cells = [{"seed": 1}, {"seed": 2}]
+        with pytest.raises(GitIgnoredScriptError):
+            collect_touched_mounts_across_cells(yaml_path, None, cells, _profile(repo))
+        got = collect_touched_mounts_across_cells(
+            yaml_path, None, cells, _profile(repo), reject_ignored=False
+        )
+        assert [m.name for m in got] == ["ml"]

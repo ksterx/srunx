@@ -831,3 +831,13 @@ class TestGitignoredInPlaceScript:
             "gold",
         )
         assert plan.route == "in_place"
+
+    def test_no_sync_uses_the_remote_copy_as_is(self, tmp_path, repo_profile):
+        """``--no-sync``: nothing is pushed, so nothing is skipped either."""
+        repo_profile()
+        plan = _plan(
+            tmp_path,
+            SbatchRequest(script=tmp_path / "proj" / "local_run.sh", sync=False),
+            "gold",
+        )
+        assert plan.route == "in_place"

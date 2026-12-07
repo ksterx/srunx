@@ -91,11 +91,15 @@ def touched_mounts(
     rt: ResolvedTransport,
     workflow_for_mounts: Workflow | None,
     explicit_mounts: list[MountConfig] | None = None,
+    *,
+    sync_required: bool = True,
 ) -> list[MountConfig]:
     """Mounts :func:`hold_workflow_mounts` will lock, in lock order.
 
     Empty for a local transport, an unknown profile, or a workflow that has
     no ShellJob under a mount. Lets callers pre-check approval per mount.
+    A git-ignored in-place script is refused only when the run syncs
+    (``sync_required``); otherwise the remote copy is used as is.
     """
     profile = _profile_for(rt)
     if profile is None or (workflow_for_mounts is None and explicit_mounts is None):
@@ -106,7 +110,9 @@ def touched_mounts(
         from srunx.runtime.submission_plan import collect_touched_mounts
 
         with _git_failure_as_mount_error():
-            mounts = collect_touched_mounts(workflow_for_mounts, profile)
+            mounts = collect_touched_mounts(
+                workflow_for_mounts, profile, reject_ignored=sync_required
+            )
     return _in_lock_order(profile, mounts)
 
 
@@ -156,7 +162,9 @@ def hold_workflow_mounts(
         WorkflowMountError: sync or lock acquisition failed. Exceptions raised
             by the ``with`` body propagate untouched.
     """
-    mounts = touched_mounts(rt, workflow_for_mounts, explicit_mounts)
+    mounts = touched_mounts(
+        rt, workflow_for_mounts, explicit_mounts, sync_required=sync_required
+    )
     if not mounts or rt.profile_name is None:
         yield ()
         return
@@ -205,11 +213,14 @@ def sweep_locked_mounts(
     rt: ResolvedTransport,
     cell_args: list[dict[str, Any]],
     yaml_file: Path,
+    *,
+    sync_required: bool = True,
 ) -> list[MountConfig]:
     """Union of the mounts every sweep cell can touch.
 
     Feeds both the lock step and the adapter's ``locked_mount_names`` so the
     two agree. Empty when no profile is bound or it does not exist.
+    ``sync_required`` as in :func:`touched_mounts`.
     """
     from srunx.runtime.submission_plan import collect_touched_mounts_across_cells
 
@@ -217,4 +228,6 @@ def sweep_locked_mounts(
     if profile is None:
         return []
     with _git_failure_as_mount_error():
-        return collect_touched_mounts_across_cells(yaml_file, None, cell_args, profile)
+        return collect_touched_mounts_across_cells(
+            yaml_file, None, cell_args, profile, reject_ignored=sync_required
+        )
