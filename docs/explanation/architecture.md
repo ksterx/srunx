@@ -205,13 +205,15 @@ sessions. Sessions open on demand, so the size is a ceiling. A job
 checks a session out only for each remote operation (`sbatch`, one
 status poll, `scancel`, a log read) and returns it before sleeping until
 the next poll, so a sweep with more running jobs than sessions only
-waits briefly for one, and a cancel is never starved by monitoring jobs
-(#269). A status poll that finds no free session within the pool's 30 s
-lease timeout is skipped rather than failing the still-running job.
+waits briefly for one, and monitoring jobs no longer hold the sessions a
+cancel needs (#269). A cancel still waits for a free session like any
+other operation and fails after the pool's 30 s lease timeout. A status
+poll that finds no free session within that timeout is skipped rather
+than failing the still-running job.
 The pool's lifecycle is strictly **per sweep**: the Web UI's
 `_run_sweep_background` closes it in a `finally` block, and the MCP
-`run_workflow` tool closes it in its own `finally` -- there is no
-process-wide pool.
+`run_workflow` tool closes it when the background run ends, together
+with the run's other resources -- there is no process-wide pool.
 
 `SubmissionRenderContext` is the responsibility boundary for
 path translation. Where the local `Slurm` client can use absolute local

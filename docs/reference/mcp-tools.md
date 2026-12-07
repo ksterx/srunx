@@ -418,7 +418,7 @@ Errors are returned with `{"success": false, "error": "..."}`:
 - On an SSH cluster, a `sweep` submits every cell
   through a shared `SlurmSSHExecutorPool` (at most 32 sessions) so
   concurrent cells reuse a small set of SSH sessions against the
-  cluster; a job holds a session only for each remote operation. The pool is closed when the tool call returns.
+  cluster; a job holds a session only for each remote operation. The pool is closed when the run ends.
 - MCP reads neither `$SRUNX_CLUSTER`, the project's `cluster`, nor
   `default_cluster`; the cluster is selected only by an explicit `cluster`.
 - Matrix values must be scalar (`str`, `int`, `float`, `bool`); nested
