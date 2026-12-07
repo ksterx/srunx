@@ -380,3 +380,22 @@ class TestRequireApproved:
 
         approval.approve("c2", "/r2")
         require_approved("c2", "/l", "/r2", approve_new_target=False)
+
+
+class TestAttachErrorCodes:
+    @pytest.mark.parametrize(
+        ("name", "code"),
+        [
+            ("EndpointNotFoundError", "endpoint_not_found"),
+            ("EndpointDisabledError", "endpoint_disabled"),
+            ("InvalidPresetError", "invalid_preset"),
+            ("UnsupportedPresetError", "unsupported_preset"),
+        ],
+    )
+    def test_attach_errors_map_to_their_own_codes(self, name, code):
+        from srunx.mcp.helpers import error_from_exception
+        from srunx.observability.notifications import attach as attach_mod
+
+        out = error_from_exception(getattr(attach_mod, name)("boom"))
+        assert out["error_code"] == code
+        assert out["success"] is False

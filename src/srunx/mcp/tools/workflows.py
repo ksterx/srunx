@@ -30,6 +30,7 @@ from srunx.mcp.helpers import (
     reject_python_prefix,
     require_approved,
 )
+from srunx.mcp.tools.notifications import effective_preset, resolve_endpoint
 from srunx.runtime.workflow.background import BackgroundRun
 from srunx.runtime.workflow.control import RunControl, RunKind
 from srunx.runtime.workflow.prep import (
@@ -344,7 +345,7 @@ async def run_workflow(
     sync: bool | None = None,
     approve_new_target: bool = False,
     endpoint: str | None = None,
-    preset: str = "terminal",
+    preset: str | None = None,
     wait_seconds: float = 0,
 ) -> dict[str, Any]:
     """Start a SLURM workflow from a YAML file and return its run id at once.
@@ -393,7 +394,8 @@ async def run_workflow(
             one sweep-level watch. Messages are sent by the web server's
             ``DeliveryPoller``. An unknown or disabled endpoint fails before
             anything is submitted.
-        preset: ``terminal`` (default), ``running_and_terminal`` or ``all``.
+        preset: ``terminal``, ``running_and_terminal`` or ``all`` (default: the
+            configured ``notifications.default_preset``).
         wait_seconds: Wait up to this many seconds (max 300) for the run to
             finish. A run that finished in time returns its final result
             (``finished: true``); otherwise the ids come back with
@@ -442,45 +444,6 @@ async def run_workflow(
                 break
             await anyio.sleep(min(_WAIT_POLL_SECONDS, remaining))
     return await anyio.to_thread.run_sync(run_response, started)
-
-
-def _workflow_error(exc: BaseException) -> dict[str, Any]:
-    from srunx.mcp.tools.notifications import _ATTACH_ERROR_CODES
-
-    for exc_type, code in _ATTACH_ERROR_CODES:
-        if isinstance(exc, exc_type):
-            return err(str(exc), code=code)
-    return error_from_exception(exc)
-
-
-def _resolve_endpoint(endpoint: str, preset: str) -> int:
-    """Endpoint id for *endpoint* (by name), validating *preset* too.
-
-    Raises a typed :class:`AttachWatchError` for an unknown or disabled
-    endpoint or an invalid / unsupported preset. Never consults
-    ``default_endpoint_name``.
-    """
-    from srunx.mcp.tools.notifications import ENDPOINT_KIND
-    from srunx.observability.notifications import attach as attach_mod
-    from srunx.observability.storage.connection import initialized_connection
-    from srunx.observability.storage.repositories.endpoints import EndpointRepository
-
-    if preset not in attach_mod.VALID_PRESETS:
-        raise attach_mod.InvalidPresetError(
-            f"Invalid preset {preset!r}. Allowed: {attach_mod.VALID_PRESETS}"
-        )
-    if preset not in attach_mod.ACCEPTED_PRESETS:
-        raise attach_mod.UnsupportedPresetError(
-            f"Preset {preset!r} is not implemented yet. "
-            f"Accepted: {attach_mod.ACCEPTED_PRESETS}"
-        )
-    with initialized_connection() as conn:
-        row = EndpointRepository(conn).get_by_name(ENDPOINT_KIND, endpoint)
-    if row is None or row.id is None:
-        raise attach_mod.EndpointNotFoundError(f"Endpoint {endpoint!r} not found.")
-    if row.disabled_at is not None:
-        raise attach_mod.EndpointDisabledError(f"Endpoint {endpoint!r} is disabled.")
-    return row.id
 
 
 def _create_run_row(
@@ -617,7 +580,7 @@ def _start_run_workflow(
     sync: bool | None,
     approve_new_target: bool,
     endpoint: str | None,
-    preset: str,
+    preset: str | None,
 ) -> dict[str, Any] | BackgroundRun:
     """The synchronous part of ``run_workflow``; runs in a worker thread.
 
@@ -696,7 +659,7 @@ def _start_run_workflow(
             except Exception as fin_exc:  # noqa: BLE001 — report the original error
                 logger.warning("could not finalize failed run: {!r}", fin_exc)
         state.stack.close()
-        return _workflow_error(exc)
+        return error_from_exception(exc)
 
 
 def _prepare_launch(
@@ -716,7 +679,7 @@ def _prepare_launch(
     sync: bool | None,
     approve_new_target: bool,
     endpoint: str | None,
-    preset: str,
+    preset: str | None,
 ) -> dict[str, Any] | _Launch:
     """Validate, lock, sync and create the rows; return what the worker runs.
 
@@ -799,7 +762,8 @@ def _prepare_launch(
 
     # Resolved before anything is submitted: a bad endpoint must not leave a
     # half-started run behind.
-    endpoint_id = _resolve_endpoint(endpoint, preset) if endpoint else None
+    preset = effective_preset(preset)
+    endpoint_id = resolve_endpoint(endpoint, preset) if endpoint else None
     scheduler_key = f"ssh:{cluster_name}" if profile_name is not None else "local"
     stack = state.stack
 
@@ -1011,7 +975,7 @@ def run_response(run: BackgroundRun) -> dict[str, Any]:
         "held_mounts": [name for _, name in run.held_mounts],
     }
     if finished and run.exception is not None:
-        return {**_workflow_error(run.exception), **base}
+        return {**error_from_exception(run.exception), **base}
     if finished and run.result is not None:
         return ok(**{**base, **run.result, "status": row.get("status")})
     return ok(**base)

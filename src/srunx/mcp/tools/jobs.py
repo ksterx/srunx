@@ -29,6 +29,7 @@ from srunx.mcp.helpers import (
     require_approved,
     validate_job_id,
 )
+from srunx.mcp.tools.notifications import attach_by_endpoint_name, resolve_endpoint
 from srunx.mcp.transport import mcp_transport, open_mcp_transport
 from srunx.runtime.sbatch.errors import SbatchUsageError
 from srunx.runtime.sbatch.plan import plan_sbatch, render_plan_script
@@ -181,6 +182,11 @@ def submit_job(
                 snapshot_rev=snapshot_rev,
             )
             plan, config = _plan_request(request, rt, cluster=cluster, unset=unset)
+            effective = preset or config.notifications.default_preset
+            if endpoint:
+                # Before anything moves: a bad endpoint or preset must not
+                # surface only after the job has been submitted.
+                resolve_endpoint(endpoint, effective)
             if dry_run:
                 return _dry_run_response(plan, rt)
             busy = _held_mount(plan, rt)
@@ -203,7 +209,7 @@ def submit_job(
                 response["notification"] = _attach_notification(
                     result.job_id,
                     endpoint,
-                    preset or config.notifications.default_preset,
+                    effective,
                     scheduler_key=rt.scheduler_key,
                 )
             return response
@@ -343,16 +349,12 @@ def _dry_run_response(plan: SbatchPlan, rt: Any) -> dict[str, Any]:
 def _attach_notification(
     job_id: str, endpoint_name: str, preset: str, *, scheduler_key: str
 ) -> dict[str, Any]:
-    """Attach a watch to the submitted job; failures are returned, not raised."""
-    from srunx.mcp.tools.notifications import attach_by_endpoint_name
-    from srunx.observability.notifications import attach as attach_mod
+    """Attach a watch to the submitted job; failures are returned, not raised.
 
-    codes: tuple[tuple[type[Exception], str], ...] = (
-        (attach_mod.EndpointNotFoundError, "endpoint_not_found"),
-        (attach_mod.EndpointDisabledError, "endpoint_disabled"),
-        (attach_mod.InvalidPresetError, "invalid_preset"),
-        (attach_mod.UnsupportedPresetError, "unsupported_preset"),
-    )
+    The endpoint and preset were validated before submitting, so a failure here
+    is a race (the endpoint vanished) or a storage error: reported under
+    ``notification`` without failing the job that already exists.
+    """
     try:
         attached = attach_by_endpoint_name(
             job_id=job_id,
@@ -367,11 +369,14 @@ def _attach_notification(
             "preset": preset,
         }
     except Exception as exc:  # noqa: BLE001 — never fail a submitted job
-        for exc_type, code in codes:
-            if isinstance(exc, exc_type):
-                return {"attached": False, "error_code": code, "error": str(exc)}
+        failure = error_from_exception(exc)
         logger.warning("Failed to attach notification to job {}: {}", job_id, exc)
-        return {"attached": False, "error_code": "attach_failed", "error": str(exc)}
+        code = failure["error_code"]
+        return {
+            "attached": False,
+            "error_code": "attach_failed" if code == "internal_error" else code,
+            "error": str(exc),
+        }
 
 
 @blocking_tool()

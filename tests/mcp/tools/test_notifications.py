@@ -67,6 +67,19 @@ class TestAttachNotification:
         assert "DeliveryPoller" in result["note"]
         assert _targets() == ["job:local:123_4"]
 
+    def test_omitted_preset_uses_the_configured_default(self):
+        from tests.conftest import append_user_config
+
+        _seed()
+        append_user_config('[notifications]\ndefault_preset = "all"\n')
+        result = attach_notification(job_id="5", cluster="local", endpoint="primary")
+        assert result["success"] is True, result
+        from srunx.observability.storage.connection import initialized_connection
+
+        with initialized_connection() as conn:
+            presets = [r[0] for r in conn.execute("SELECT preset FROM subscriptions")]
+        assert presets == ["all"]
+
     def test_scheduler_key_comes_from_the_explicit_cluster(self):
         _seed()
         with patch(

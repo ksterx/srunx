@@ -80,6 +80,18 @@ def _is_scheduler_binary(exc: OSError) -> bool:
     return bool(exc.filename) and _command_name(exc.filename) in _SCHEDULER_BINARIES
 
 
+def _attach_error_codes() -> tuple[tuple[type[Exception], str], ...]:
+    """Typed notification-attach failures and their ``error_code``."""
+    from srunx.observability.notifications import attach as attach_mod
+
+    return (
+        (attach_mod.EndpointNotFoundError, "endpoint_not_found"),
+        (attach_mod.EndpointDisabledError, "endpoint_disabled"),
+        (attach_mod.InvalidPresetError, "invalid_preset"),
+        (attach_mod.UnsupportedPresetError, "unsupported_preset"),
+    )
+
+
 def _validation_message(exc: ValidationError) -> str:
     """Pydantic errors as ``loc: msg`` lines, never the offending input."""
     lines = []
@@ -168,6 +180,9 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
             expected=exc.expected,
             recorded=exc.recorded,
         )
+    for attach_type, attach_code in _attach_error_codes():
+        if isinstance(exc, attach_type):
+            return err(message, code=attach_code)
     if isinstance(exc, SchedulerUnavailableError):
         return unavailable(message, exc.detail or message)
     if isinstance(exc, subprocess.CalledProcessError):

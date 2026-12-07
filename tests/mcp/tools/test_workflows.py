@@ -1325,6 +1325,21 @@ class TestRunWorkflowNotification:
         subs = self._rows("SELECT watch_id, endpoint_id, preset FROM subscriptions")
         assert subs == [(watches[0][0], eid, "running_and_terminal")]
 
+    def test_omitted_preset_uses_the_configured_default(
+        self, tmp_path: Path, isolated_db: Path
+    ):
+        from tests.conftest import append_user_config
+
+        self._endpoint()
+        append_user_config('[notifications]\ndefault_preset = "all"\n')
+        yaml_path = _write_workflow(tmp_path)
+        with patch("srunx.runtime.workflow.runner.Slurm") as slurm_cls:
+            self._fake_slurm(slurm_cls)
+            result = run_workflow(str(yaml_path), cluster="local", endpoint="primary")
+        assert result["success"] is True, result
+        subs = self._rows("SELECT preset FROM subscriptions")
+        assert subs == [("all",)]
+
     def test_plain_run_without_endpoint_opens_no_watch(
         self, tmp_path: Path, isolated_db: Path
     ):

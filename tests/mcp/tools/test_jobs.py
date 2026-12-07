@@ -786,17 +786,25 @@ class TestSubmitJobNotification:
             ),
         ],
     )
-    def test_attach_errors_do_not_fail_the_submission(
+    def test_bad_endpoint_or_preset_fails_before_anything_is_submitted(
         self, fake_slurm, kwargs, setup, code
     ):
         if setup:
             setup()
         result = _call(_local_rt(), command="x", **kwargs)
-        assert result["success"] is True, result
-        assert result["job_id"] == "5"
-        assert result["notification"]["attached"] is False
-        assert result["notification"]["error_code"] == code
+        assert result["success"] is False, result
+        assert result["error_code"] == code
+        assert not any(inst.calls for inst in fake_slurm.instances)
         assert _watch_count() == 0
+
+    def test_default_preset_comes_from_the_configuration(self, fake_slurm):
+        from tests.conftest import append_user_config
+
+        _seed_endpoint()
+        append_user_config('[notifications]\ndefault_preset = "all"\n')
+        result = _call(_local_rt(), command="x", endpoint="primary")
+        assert result["success"] is True, result
+        assert result["notification"]["preset"] == "all"
 
     def test_dry_run_attaches_nothing(self, fake_slurm):
         _seed_endpoint()
