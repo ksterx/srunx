@@ -2309,7 +2309,7 @@ class TestRunnerOwnsTheRowItCreates:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The lock dropped while the run is still ``running`` = orphan."""
-        from srunx.runtime.workflow import runner as runner_mod
+        from srunx.runtime.workflow import ownership as runner_mod
 
         taken: list[Any] = []
         real_acquire = runner_mod.acquire_run_lock
@@ -2347,3 +2347,67 @@ class TestRunnerOwnsTheRowItCreates:
 
         self._runner(complete).run(workflow_run_id=run_id)
         assert during == [None]  # the caller owns locking
+
+    def test_invalid_job_selection_creates_no_row(self) -> None:
+        from srunx.observability.storage.connection import open_connection
+        from srunx.runtime.workflow.run_lock import run_lock_path
+
+        def never(job: Any) -> Any:
+            raise AssertionError("nothing may be submitted")
+
+        with pytest.raises(WorkflowValidationError, match="typo"):
+            self._runner(never).run(from_job="typo")
+
+        conn = open_connection()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM workflow_runs").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+        assert not run_lock_path("workflow", 1).exists()
+
+    def test_lock_failure_fails_the_row_and_runs_without_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.runtime.workflow import ownership
+
+        def cannot_lock(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("cannot create lock file")
+
+        monkeypatch.setattr(ownership, "acquire_run_lock", cannot_lock)
+        seen: list[Any] = []
+
+        def complete(job: Any) -> Any:
+            job.status = JobStatus.COMPLETED
+            return job
+
+        def capture(job: Any, **kw: Any) -> Any:
+            seen.append(kw.get("workflow_run_id"))
+            return complete(job)
+
+        runner = self._runner(complete)
+        real_cm = runner._get_executor_cm
+
+        class _Spy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def run(self, job: Any, **kw: Any) -> Any:
+                return capture(job, **kw)
+
+            def get_job_output_detailed(self, *a: Any, **kw: Any) -> Any:
+                return self._inner.get_job_output_detailed(*a, **kw)
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def spy_cm() -> Any:
+            with real_cm() as inner:
+                yield _Spy(inner)
+
+        monkeypatch.setattr(runner, "_get_executor_cm", spy_cm)
+        runner.run()
+
+        _run_id, status = self._row()
+        assert status == "failed"  # never left pending for anyone to pick up
+        assert seen == [None]  # the jobs ran detached from that row

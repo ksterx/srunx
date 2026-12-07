@@ -39,12 +39,8 @@ from srunx.runtime.workflow.loader import (
     _evaluate_variables,
     _find_required_variables,
 )
-from srunx.runtime.workflow.ownership import release_when_final
-from srunx.runtime.workflow.run_lock import (
-    RunLock,
-    acquire_run_lock,
-    run_creation_lock,
-)
+from srunx.runtime.workflow.ownership import create_owned_run, release_when_final
+from srunx.runtime.workflow.run_lock import RunLock
 from srunx.runtime.workflow.transitions import _transition_workflow_run
 from srunx.slurm.local import Slurm
 from srunx.slurm.protocols import (
@@ -57,6 +53,11 @@ if TYPE_CHECKING:
     from srunx.runtime.rendering import SubmissionRenderContext
 
 logger = get_logger(__name__)
+
+
+class _NoRunRow(Exception):
+    """``create_cli_workflow_run`` could not create the row (DB outage)."""
+
 
 #: Jobs one run executes at once (its job thread pool). Each holds an executor
 #: lease from submission until it ends: the monitor loop polls through it.
@@ -453,6 +454,8 @@ class WorkflowRunner:
         """
         run_lock: RunLock | None = None
         if workflow_run_id is None:
+            # Bad from/to/single job names fail here, before any row exists.
+            self._get_jobs_to_execute(from_job, to_job, single_job)
             workflow_run_id, run_lock = self._create_owned_run_row(triggered_by)
         if run_lock is None or workflow_run_id is None:
             return self._run_cancellable(
@@ -471,34 +474,29 @@ class WorkflowRunner:
         Persisting the row lets CLI-submitted jobs share the identity model
         the Web UI uses (``srunx report --workflow`` JOINs jobs to
         ``workflow_runs``). Best-effort: a DB or lock failure must not block
-        the workflow itself, so the run then goes on without a row, or with
-        an unowned one.
+        the workflow itself, so the run then goes on without a row (a row
+        created before the lock failed is left ``failed``, see
+        :func:`create_owned_run`).
         """
         from srunx.observability.storage.cli_helpers import create_cli_workflow_run
 
-        def create() -> int | None:
-            return create_cli_workflow_run(
+        def create() -> int:
+            run_id = create_cli_workflow_run(
                 workflow_name=self.workflow.name,
                 args=self.args or None,
                 triggered_by=triggered_by,
             )
-
-        run_id: int | None = None
-        try:
-            with run_creation_lock():
-                run_id = create()
-                if run_id is None:
-                    return None, None
-                return run_id, acquire_run_lock("workflow", run_id)
-        except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
-            logger.warning(
-                "workflow run {} is not lock-owned: {!r}",
-                run_id if run_id is not None else "(no row yet)",
-                exc,
-            )
             if run_id is None:
-                run_id = create()
-            return run_id, None
+                raise _NoRunRow
+            return run_id
+
+        try:
+            return create_owned_run("workflow", create)
+        except _NoRunRow:
+            return None, None
+        except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
+            logger.warning("running without a workflow_runs row: {!r}", exc)
+            return None, None
 
     def _run_cancellable(
         self,

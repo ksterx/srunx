@@ -120,3 +120,83 @@ class TestReleaseWhenFinal:
                 raise KeyboardInterrupt
         assert _status(run_id) == "running"
         assert _orphaned(run_id) is True
+
+
+class TestLockFailureAtCreation:
+    """Taking the run lock is part of creating the run (review finding 1)."""
+
+    def test_rows_are_marked_failed_and_the_error_raised(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.runtime.workflow import ownership
+
+        def cannot_lock(*_a: object, **_kw: object) -> object:
+            raise OSError("cannot create lock file")
+
+        monkeypatch.setattr(ownership, "acquire_run_lock", cannot_lock)
+        created: list[int] = []
+
+        def create() -> int:
+            created.append(_create_row())
+            return created[0]
+
+        with pytest.raises(OSError, match="cannot create lock file"):
+            create_owned_run("workflow", create)
+        assert _status(created[0]) == "failed"
+
+
+class TestFinalStatusRetries:
+    """A transient final-status write failure is retried (review finding 4)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_backoff(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from srunx.runtime.workflow import ownership
+
+        monkeypatch.setattr(ownership, "FINALIZE_BACKOFF_SECONDS", 0.0)
+
+    def test_locked_database_is_retried_before_release(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sqlite3
+
+        from srunx.runtime.workflow import background
+
+        real = background.finalize_failed
+        calls: list[int] = []
+
+        def flaky(*a: object, **kw: object) -> None:
+            calls.append(1)
+            if len(calls) < 3:
+                raise sqlite3.OperationalError("database is locked")
+            real(*a, **kw)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(background, "finalize_failed", flaky)
+        run_id, lock = create_owned_run("workflow", _create_row)
+        with pytest.raises(RuntimeError):
+            with release_when_final("workflow", run_id, lock):
+                raise RuntimeError("boom")
+        assert len(calls) == 3
+        assert _status(run_id) == "failed"
+        assert _orphaned(run_id) is False
+
+    def test_release_happens_even_when_every_try_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sqlite3
+
+        from srunx.runtime.workflow import background
+
+        calls: list[int] = []
+
+        def broken(*_a: object, **_kw: object) -> None:
+            calls.append(1)
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(background, "finalize_failed", broken)
+        run_id, lock = create_owned_run("workflow", _create_row)
+        with pytest.raises(RuntimeError):
+            with release_when_final("workflow", run_id, lock):
+                raise RuntimeError("boom")
+        assert len(calls) == 3
+        assert is_run_lock_held("workflow", run_id) is False
+        assert _orphaned(run_id) is True  # honestly ownerless

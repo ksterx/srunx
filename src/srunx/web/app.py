@@ -368,6 +368,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         async with anyio.create_task_group() as tg:
             app.state.task_group = tg
+            # Whether this process's poller finalizes Web plain runs, so
+            # their run locks are worth keeping here (see run_ownership).
+            app.state.follows_web_runs = adopt_web_runs
             app.state.poller_supervisor = supervisor
             if should_start_pollers():
                 tg.start_soon(_resume_sweeps_in_background, reconciler_provider)

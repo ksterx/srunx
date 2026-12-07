@@ -463,10 +463,13 @@ class WorkflowSubmissionService:
         regex, and confirmed ``run_opts.sweep is None``.
 
         The run row is created with its run lock held (see
-        :mod:`srunx.web.run_ownership`). On success the lock goes to
-        :data:`RUN_LOCK_KEEPER`, which releases it once the poller has
-        finalized the run; on an error the run is finalized ``failed``
-        first, then the lock is released.
+        :mod:`srunx.web.run_ownership`). On success, when this process runs
+        the active-watch poller (``app.state.follows_web_runs``, set by the
+        lifespan) the lock goes to :data:`RUN_LOCK_KEEPER`, which releases
+        it once the poller has finalized the run; otherwise nothing here
+        advances the run, so the lock is released at once and the run reads
+        as orphaned until a polling Web process adopts it. On an error the
+        run is finalized ``failed`` first, then the lock is released.
         """
         owned: list[tuple[int, RunLock]] = []
         try:
@@ -487,8 +490,12 @@ class WorkflowSubmissionService:
                     )
                 lock.release()
             raise
+        follows = bool(getattr(request.app.state, "follows_web_runs", False))
         for _run_id, lock in owned:
-            RUN_LOCK_KEEPER.keep(lock)
+            if follows:
+                RUN_LOCK_KEEPER.keep(lock)
+            else:
+                lock.release()
         return response
 
     async def _run(

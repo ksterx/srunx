@@ -4,10 +4,11 @@ A Web plain run is submitted inside the request (every job goes to SLURM
 with its dependencies); afterwards the run's status is driven by the
 ``ActiveWatchPoller`` of the Web process through the run's ``workflow_run``
 watch. The request therefore creates the row while it holds the creation
-lock, takes the run lock, and hands the lock to :data:`RUN_LOCK_KEEPER`
-when it returns. The keeper releases a lock once the row is final
+lock, takes the run lock, and, when this process runs that poller, hands
+the lock to :data:`RUN_LOCK_KEEPER` when it returns (otherwise it releases
+it then). The keeper releases a lock once the row is final
 (``completed`` / ``failed`` / ``cancelled``), so a free lock on a
-non-terminal Web run means no Web process is following it any more.
+non-terminal Web run means no Web process is following it.
 
 At startup, :func:`adopt_open_web_runs` takes over the Web plain runs a
 previous process left unfinished but whose watch is still open, since this

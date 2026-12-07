@@ -1059,3 +1059,41 @@ class TestRunOwnsTheSweep:
         assert _sweep_orphaned(sweep_id) is False
         lock.release()  # the owning process died before the sweep finished
         assert _sweep_orphaned(sweep_id) is True
+
+
+class TestMaterializeOwnedLockFailure:
+    def test_sweep_is_failed_and_never_resumed(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from srunx.runtime.sweep.reconciler import SweepReconciler
+        from srunx.runtime.workflow import ownership
+
+        def cannot_lock(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("cannot create lock file")
+
+        orch = _build_orchestrator(tmp_path, matrix={"lr": [0.1, 0.01]})
+        with monkeypatch.context() as m:
+            m.setattr(ownership, "acquire_run_lock", cannot_lock)
+            with pytest.raises(OSError):
+                orch.materialize_owned()
+
+        sweep_id = orch._sweep_run_id
+        assert sweep_id is not None
+        row = _read_sweep(sweep_id)
+        assert row["status"] == "failed"
+        assert row["cells_pending"] == 0
+        assert all(c["status"] != "pending" for c in _read_cells(sweep_id))
+
+        resumed: list[int] = []
+
+        async def fake_resume(
+            self: SweepOrchestrator, sweep_run_id: int, cells: list[CellSpec]
+        ) -> None:
+            resumed.append(sweep_run_id)
+
+        monkeypatch.setattr(SweepOrchestrator, "resume_from_db", fake_resume)
+        SweepReconciler.scan_and_resume()
+        assert resumed == []

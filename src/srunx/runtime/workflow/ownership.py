@@ -21,6 +21,8 @@ use these two helpers to follow the same protocol:
 from __future__ import annotations
 
 import contextlib
+import functools
+import time
 from collections.abc import Callable, Iterator
 
 from srunx.common.logging import get_logger
@@ -37,30 +39,74 @@ logger = get_logger(__name__)
 def create_owned_run(kind: RunKind, create: Callable[[], int]) -> tuple[int, RunLock]:
     """Run *create* (which inserts the rows and returns the id) and own the run.
 
+    Taking the run lock is part of creating the run: if it fails, the rows
+    just created are finalized ``failed`` (a sweep's pending cells are
+    drained) while the creation lock is still held, so nobody (the sweep
+    reconciler included) ever picks up a run without its creator.
+
     Raises:
         RunCreationLockTimeout: the creation lock stayed busy.
         RuntimeError: the new id's lock is held by someone else.
+        OSError: the lock file could not be created or locked.
     """
     with run_creation_lock():
         run_id = create()
-        return run_id, acquire_run_lock(kind, run_id)
+        try:
+            lock = acquire_run_lock(kind, run_id)
+        except BaseException as exc:
+            _finalize_failed(kind, run_id, f"could not take the run lock: {exc!r}")
+            raise
+        return run_id, lock
+
+
+# A final-status write can fail transiently (``database is locked``).
+FINALIZE_ATTEMPTS = 3
+FINALIZE_BACKOFF_SECONDS = 0.1
+
+
+def _with_retries(kind: RunKind, run_id: int, write: Callable[[], None]) -> None:
+    """Run *write* up to :data:`FINALIZE_ATTEMPTS` times; log the last failure."""
+    for attempt in range(1, FINALIZE_ATTEMPTS + 1):
+        try:
+            write()
+            return
+        except Exception as exc:  # noqa: BLE001 — never mask the original error
+            if attempt == FINALIZE_ATTEMPTS:
+                logger.warning(
+                    "could not finalize {} run {} after {} tries: {!r}",
+                    kind,
+                    run_id,
+                    attempt,
+                    exc,
+                )
+                return
+            time.sleep(FINALIZE_BACKOFF_SECONDS * attempt)
+
+
+def _finalize_failed(kind: RunKind, run_id: int, error: str) -> None:
+    from srunx.runtime.workflow import background
+
+    _with_retries(
+        kind, run_id, functools.partial(background.finalize_failed, kind, run_id, error)
+    )
 
 
 def finalize_after(kind: RunKind, run_id: int, exc: BaseException) -> None:
     """Record the final status a run gets when it stops with *exc* (best effort).
 
     Never overwrites a final status, so a ``failed`` the run recorded itself
-    or a ``cancelled`` written by the cancel service stays.
+    or a ``cancelled`` written by the cancel service stays. A failed write
+    is retried; if every try fails the run is left as it is (and reads as
+    orphaned once its lock is released).
     """
-    from srunx.runtime.workflow.background import finalize_cancelled, finalize_failed
+    from srunx.runtime.workflow import background
 
-    try:
-        if isinstance(exc, WorkflowCancelled):
-            finalize_cancelled(kind, run_id)
-        elif isinstance(exc, Exception):
-            finalize_failed(kind, run_id, str(exc) or repr(exc))
-    except Exception as fin_exc:  # noqa: BLE001 — never mask the original error
-        logger.warning("could not finalize {} run {}: {!r}", kind, run_id, fin_exc)
+    if isinstance(exc, WorkflowCancelled):
+        _with_retries(
+            kind, run_id, functools.partial(background.finalize_cancelled, kind, run_id)
+        )
+    elif isinstance(exc, Exception):
+        _finalize_failed(kind, run_id, str(exc) or repr(exc))
 
 
 @contextlib.contextmanager

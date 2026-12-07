@@ -2520,6 +2520,7 @@ class TestWorkflowRunLock:
         from srunx.runtime.workflow.run_lock import is_run_lock_held
         from srunx.web.run_ownership import RUN_LOCK_KEEPER
 
+        client.app.state.follows_web_runs = True  # type: ignore[attr-defined]
         self._create(client, "owned-run")
         during: list[bool | None] = []
 
@@ -2587,6 +2588,7 @@ class TestWorkflowRunLock:
     ) -> None:
         from srunx.web.run_ownership import RUN_LOCK_KEEPER
 
+        client.app.state.follows_web_runs = True  # type: ignore[attr-defined]
         self._create(client, "abandoned-run")
         mock_adapter.submit_job.side_effect = None
         mock_adapter.submit_job.return_value = {"job_id": 40002, "status": "PENDING"}
@@ -2595,6 +2597,36 @@ class TestWorkflowRunLock:
         run_id = int(resp.json()["id"])
 
         RUN_LOCK_KEEPER.release_all()  # the Web process stopped following it
+        assert self._orphaned(run_id) is True
+
+    def test_without_a_poller_the_lock_is_released_after_submission(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """Nothing in this process advances the run: do not claim it.
+
+        Lifespan did not run here (as under SRUNX_DISABLE_POLLER=1 or
+        ``uvicorn --reload``), so no active-watch poller follows the run.
+        """
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+        from srunx.web.run_ownership import RUN_LOCK_KEEPER
+
+        assert not getattr(client.app.state, "follows_web_runs", False)  # type: ignore[attr-defined]
+        self._create(client, "unpolled-run")
+        during: list[bool | None] = []
+
+        def submit(script_content, job_name=None, dependency=None, job_env_vars=None):
+            during.append(is_run_lock_held("workflow", self._latest_run()[0]))
+            return {"name": job_name, "job_id": 40003, "status": "PENDING"}
+
+        mock_adapter.submit_job.side_effect = submit
+        resp = client.post("/api/workflows/unpolled-run/run", params={"mount": MOUNT})
+        assert resp.status_code == 202, resp.text
+        run_id = int(resp.json()["id"])
+
+        assert during == [True]  # owned while being created and submitted
+        assert not RUN_LOCK_KEEPER.is_keeping("workflow", run_id)
+        assert is_run_lock_held("workflow", run_id) is False
+        # A polling Web process may adopt it later; until then nobody holds it.
         assert self._orphaned(run_id) is True
 
     def test_dry_run_creates_no_row_and_no_lock(
