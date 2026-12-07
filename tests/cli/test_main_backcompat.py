@@ -87,8 +87,13 @@ class TestSSHHappyPath:
         return handle, pool, job_ops
 
     def test_scancel_with_profile_routes_through_ssh_adapter(self):
-        """AC-6.1: srunx scancel --profile foo 12345 hits adapter.cancel()."""
+        """AC-6.1: srunx scancel --cluster dgx 12345 hits adapter.cancel_many()."""
+        from srunx.slurm.scancel import CancelOutcome, ScancelResult
+
         handle, pool, job_ops = self._fake_handle()
+        job_ops.cancel_many.return_value = ScancelResult(
+            [CancelOutcome("12345", "cancelled")], 0, ""
+        )
         runner = CliRunner()
         with patch(
             "srunx.transport.registry._build_ssh_handle",
@@ -96,7 +101,7 @@ class TestSSHHappyPath:
         ):
             result = runner.invoke(app, ["scancel", "--cluster", "dgx", "12345"])
         assert result.exit_code == 0, result.output + result.stderr
-        job_ops.cancel.assert_called_once_with("12345")
+        job_ops.cancel_many.assert_called_once_with(["12345"])
 
 
 class TestProfileWhitespaceNormalized:

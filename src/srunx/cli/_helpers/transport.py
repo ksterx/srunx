@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from srunx.callbacks import Callback
 
 __all__ = [
+    "job_target",
+    "jobs_by_cluster",
     "resolve_cluster_name",
     "resolve_transport",
     "peek_scheduler_key",
@@ -140,6 +142,32 @@ def job_target(job_id: str, cluster: str | None) -> tuple[str, TransportSource |
     if cluster:
         return cluster, None
     return _cluster_from_history(job_id), "history"
+
+
+def jobs_by_cluster(
+    job_ids: Sequence[str], cluster: str | None
+) -> list[tuple[str, TransportSource | None, list[str]]]:
+    """Group *job_ids* by target cluster: ``[(cluster, banner source, ids)]``.
+
+    With ``--cluster`` every id goes there. Otherwise each id's cluster comes
+    from srunx's history (as in :func:`job_target`), groups keep the order in
+    which their first id was given, and one ``BadParameter`` names every id
+    that has no single cluster, so nothing is acted on.
+    """
+    if cluster:
+        return [(cluster, None, list(job_ids))]
+    groups: dict[str, list[str]] = {}
+    problems: list[str] = []
+    for job_id in job_ids:
+        try:
+            target, _ = job_target(job_id, None)
+        except typer.BadParameter as exc:
+            problems.append(exc.message)
+            continue
+        groups.setdefault(target, []).append(job_id)
+    if problems:
+        raise typer.BadParameter(" ".join(problems), param_hint="--cluster")
+    return [(name, "history", ids) for name, ids in groups.items()]
 
 
 def _cluster_from_history(job_id: str) -> str:

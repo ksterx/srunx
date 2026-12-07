@@ -12,6 +12,7 @@ import typer
 
 from srunx.cli._helpers.transport import (
     job_target,
+    jobs_by_cluster,
     peek_scheduler_key,
     resolve_cluster_name,
     resolve_transport,
@@ -132,3 +133,26 @@ def test_tail_banner_says_job_history(capsys):
         result = CliRunner().invoke(app, ["tail", "22"])
     assert result.exit_code == 0, result.output
     assert "via job history" in result.stderr
+
+
+class TestJobsByCluster:
+    def test_explicit_cluster_takes_every_id(self):
+        assert jobs_by_cluster(["1", "2_3"], "dgx") == [("dgx", None, ["1", "2_3"])]
+
+    def test_history_groups_in_first_seen_order(self):
+        helper = TestClusterForJob()
+        helper._record("30", "ssh:foo")
+        helper._record("31", "ssh:dgx")
+        helper._record("32", "ssh:foo")
+        assert jobs_by_cluster(["30", "31", "32"], None) == [
+            ("foo", "history", ["30", "32"]),
+            ("dgx", "history", ["31"]),
+        ]
+
+    def test_every_unresolved_id_is_named(self):
+        TestClusterForJob()._record("33", "ssh:dgx")
+        with pytest.raises(typer.BadParameter) as excinfo:
+            jobs_by_cluster(["33", "34", "35"], None)
+        assert "Job 34 is not in srunx history" in excinfo.value.message
+        assert "Job 35 is not in srunx history" in excinfo.value.message
+        assert excinfo.value.param_hint == "--cluster"
