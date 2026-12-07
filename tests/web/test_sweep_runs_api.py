@@ -741,12 +741,11 @@ class TestSweepRunsReadAPI:
         assert sweep_status == "cancelled"
         assert resp.json()["status"] == "cancelled"
 
-    def test_cancel_skips_jobs_recorded_on_another_cluster(
+    def test_cancel_routes_jobs_to_their_own_cluster(
         self, client: TestClient, mock_adapter: MagicMock
     ) -> None:
-        """The adapter is the UI's selected cluster: a job the sweep ran on
-        another cluster must not be scancelled there (the same id may be an
-        unrelated job). The cell is still cancelled and the skip reported."""
+        """A job the sweep ran on another cluster is cancelled through that
+        cluster's adapter, not the UI's selected one."""
         from srunx.observability.storage.connection import (
             open_connection,
             transaction,
@@ -778,11 +777,14 @@ class TestSweepRunsReadAPI:
         finally:
             conn.close()
 
-        resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
+        other = MagicMock()
+        with patch("srunx.web.deps.adapter_for", return_value=other) as af:
+            resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
         assert resp.status_code == 202, resp.text
+        af.assert_called_once_with("other")
+        other.cancel_job.assert_called_once_with("48213")
         mock_adapter.cancel_job.assert_not_called()
-        warnings = resp.json()["warnings"]
-        assert len(warnings) == 1 and "ssh:other" in warnings[0]
+        assert "warnings" not in resp.json()
 
     def test_cancel_in_process_sweep_stops_running_cells(
         self, client: TestClient, mock_adapter: MagicMock
