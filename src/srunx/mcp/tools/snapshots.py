@@ -1,8 +1,8 @@
 """MCP tools: per-commit code snapshots on an SSH cluster.
 
-``snapshot_create`` takes an explicit ``project`` (the repository directory) and
-never looks at the server's cwd. Both tools are SSH-only: a local cluster has no
-snapshot store.
+``snapshot_create`` and ``snapshot_lease`` take an explicit ``project`` (the
+repository directory) and never look at the server's cwd. Every tool is
+SSH-only: a local cluster has no snapshot store.
 """
 
 from __future__ import annotations
@@ -16,10 +16,12 @@ from srunx.mcp.helpers import err, error_from_exception, ok, unavailable
 from srunx.mcp.transport import mcp_transport
 from srunx.snapshot import (
     SnapshotService,
+    SnapshotTarget,
     SnapshotValidationError,
     check_min_job_age,
     decide,
     parse_duration,
+    parse_snapshot_path,
     plan_snapshot,
 )
 from srunx.snapshot.gc import (
@@ -27,12 +29,14 @@ from srunx.snapshot.gc import (
     execute_prune,
     job_report,
     list_as_json,
+    slurm_runner,
 )
 from srunx.snapshot.gc import (
     plan_token as _plan_token,
 )
 from srunx.snapshot.inventory import Inventory, InventoryStore
 from srunx.snapshot.job_states import JobStateReport
+from srunx.snapshot.local_git import resolve_snapshot_id
 from srunx.snapshot.prune import DEFAULT_OLDER_THAN, PrunePlan, PrunePolicy
 from srunx.ssh.core.config import ConfigManager
 
@@ -47,6 +51,24 @@ def _ssh_profile(rt: Any, tool: str) -> tuple[str, Any]:
     if profile is None:
         raise SnapshotValidationError(f"SSH cluster {rt.profile_name!r} not found.")
     return rt.profile_name, profile
+
+
+def _project_dir(project: str | None) -> Path:
+    if not project or not project.strip():
+        raise ValueError("project is required: a directory inside the git repository")
+    repo_dir = Path(project).expanduser()
+    if not repo_dir.is_dir():
+        raise ValueError(f"project {project!r} is not an existing directory")
+    return repo_dir.resolve()
+
+
+def _project_scope(*dirs: Path) -> str | None:
+    """The first of *dirs* that is an srunx project root (its mounts take part
+    in the snapshot-root conflict check); None for a plain repository."""
+    return next(
+        (str(d) for d in dirs if paths.project_config_path(d).is_file()),
+        None,
+    )
 
 
 @blocking_tool()
@@ -76,27 +98,9 @@ def snapshot_create(
     try:
         if not cluster or not cluster.strip():
             raise ValueError("a cluster name is required (cluster='<name>')")
-        if not project or not project.strip():
-            raise ValueError(
-                "project is required: a directory inside the git repository"
-            )
-        repo_dir = Path(project).expanduser()
-        if not repo_dir.is_dir():
-            raise ValueError(f"project {project!r} is not an existing directory")
-        repo_dir = repo_dir.resolve()
-
+        repo_dir = _project_dir(project)
         plan = plan_snapshot(start=repo_dir, rev=rev, script=None, cwd=repo_dir)
-
-        # Mounts of the project (if it is an srunx project) take part in the
-        # snapshot-root conflict check; a plain repository has none.
-        scope = next(
-            (
-                str(d)
-                for d in (repo_dir, plan.repo_top)
-                if paths.project_config_path(d).is_file()
-            ),
-            None,
-        )
+        scope = _project_scope(repo_dir, plan.repo_top)
         with mcp_transport(cluster, project=scope) as rt:
             profile_name, profile = _ssh_profile(rt, "snapshot_create")
             service = SnapshotService(profile_name=profile_name, profile=profile)
@@ -107,6 +111,85 @@ def snapshot_create(
             sha=plan.sha,
             status=prepared.status,
             warnings=list(plan.warnings),
+        )
+    except Exception as e:
+        return error_from_exception(e)
+
+
+@blocking_tool()
+def snapshot_lease(
+    cluster: str | None = None,
+    job_ids: list[str] | None = None,
+    snapshot_path: str | None = None,
+    project: str | None = None,
+    rev: str | None = None,
+) -> dict[str, Any]:
+    """Protect an existing snapshot for jobs submitted outside ``submit_job(snapshot=True)``.
+
+    Equivalent to ``srunx snapshot lease``: writes one bound lease per job (the
+    same lease a snapshot submission writes), so ``prune_snapshots`` keeps the
+    snapshot while any of those jobs is pending, running or requeue-able. Use
+    it for jobs submitted with plain ``sbatch`` (a driver on the cluster, a
+    hand-built dependency chain or array) that use a ``snapshot_create`` path.
+
+    Nothing is written unless the snapshot exists and is complete and every
+    job is found on the cluster (``not_found`` otherwise). Refreshes the
+    snapshot's last-requested time.
+
+    Args:
+        cluster: SSH cluster name (required; see ``list_clusters``).
+        job_ids: Job ids (required, at least one), e.g. ``["123", "124_3"]``.
+            An array task id leases its whole array (the lease keeps the
+            array's base id).
+        snapshot_path: Absolute snapshot path on the cluster, as returned by
+            ``snapshot_create`` (``<snapshot_root>/<repo_id>/trees/<sha>``).
+            Give either this or ``project``.
+        project: Directory inside the git repository whose snapshot to lease
+            (the server's own working directory is never used).
+        rev: Git revision with ``project`` (default ``HEAD``).
+
+    Returns:
+        ``path`` (the snapshot), ``repo_id``, ``sha`` and ``leases`` as
+        ``{lease_id, job_id, cluster, path}``.
+    """
+    try:
+        if not cluster or not cluster.strip():
+            raise ValueError("a cluster name is required (cluster='<name>')")
+        if not job_ids:
+            raise ValueError("job_ids is required: at least one job id")
+        if (snapshot_path is None) == (project is None):
+            raise ValueError("give exactly one of snapshot_path or project")
+        scope: str | None = None
+        if snapshot_path is not None:
+            if rev is not None:
+                raise ValueError("rev only applies with project")
+            target = parse_snapshot_path(snapshot_path)
+        else:
+            repo_dir = _project_dir(project)
+            repo_id, sha = resolve_snapshot_id(start=repo_dir, rev=rev)
+            target = SnapshotTarget(repo_id=repo_id, sha=sha)
+            scope = _project_scope(repo_dir)
+        with mcp_transport(cluster, project=scope) as rt:
+            profile_name, profile = _ssh_profile(rt, "snapshot_lease")
+            service = SnapshotService(
+                profile_name=profile_name,
+                profile=profile,
+                slurm_execute=slurm_runner(rt),
+            )
+            result = service.lease_jobs(target, job_ids)
+        return ok(
+            path=result.path,
+            repo_id=result.repo_id,
+            sha=result.sha,
+            leases=[
+                {
+                    "lease_id": lease.lease_id,
+                    "job_id": str(lease.job_id),
+                    "cluster": lease.cluster,
+                    "path": path,
+                }
+                for lease, path in zip(result.leases, result.lease_paths, strict=True)
+            ],
         )
     except Exception as e:
         return error_from_exception(e)

@@ -37,6 +37,7 @@ CLUSTER_TOUCHING_TOOLS = frozenset(
         "sync_files",
         "inspect_mount",
         "snapshot_create",
+        "snapshot_lease",
         "snapshot_list",
         "plan_snapshot_prune",
         "prune_snapshots",
