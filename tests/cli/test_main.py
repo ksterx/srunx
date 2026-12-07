@@ -64,7 +64,8 @@ class TestTyperCLI:
         result = self.runner.invoke(app, ["scancel", "--help"])
         assert result.exit_code == 0
         assert "Cancel jobs by ID" in result.stdout
-        assert "JOB_IDS" in result.stdout
+        # typer < 0.29 prints JOB_IDS, newer releases job_ids.
+        assert "job_ids" in result.stdout.lower()
 
     def test_flow_help(self):
         """Test flow command help."""
