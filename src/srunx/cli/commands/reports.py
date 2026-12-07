@@ -51,8 +51,8 @@ def history(
         typer.Option(
             "--refresh/--no-refresh",
             help=(
-                "Ask each cluster (one sacct per cluster, at most "
-                "30 s each) for the current state of jobs that are not "
+                "Ask each cluster (batched: one sacct per 500 jobs, at most "
+                "30 s per cluster) for the current state of jobs that are not "
                 "finished, and store it. Use --no-refresh to only read srunx's "
                 "database, with no scheduler contact (offline, fast)."
             ),
@@ -75,15 +75,18 @@ def history(
     With ``--cluster <name>`` results are filtered to that cluster;
     otherwise history from every cluster is shown.
 
-    Jobs whose recorded status is not terminal are refreshed first: one
-    batched ``sacct`` per cluster (at most 30 s each), and the result is
-    stored unless the row changed meanwhile (then the stored value is
-    shown). ``--no-refresh`` skips all scheduler contact. When a
+    Jobs whose recorded status is not terminal are refreshed first,
+    batched per cluster (one ``sacct`` per 500 jobs, at most 30 s per
+    cluster), and the result is stored unless the row changed meanwhile
+    (then the stored row is shown) or the job has an open watch (the
+    poller stores those). ``--no-refresh`` skips all scheduler contact. When a
     cluster cannot be queried, or ``sacct`` does not report a job, the
     row shows ``UNKNOWN`` (the stored status is left as it was) and a
     warning goes to stderr. Submitted times are shown in local time with
     the UTC offset; ``--format json`` keeps the stored ISO 8601 values
-    and adds ``state_source`` (``history`` / ``sacct`` / ``unavailable``
+    (UTC ``Z`` for times srunx wrote itself; an end time written by the
+    Web poller may be the cluster's local time without an offset) and
+    adds ``state_source`` (``history`` / ``sacct`` / ``unavailable``
     / ``not_found``).
     """
     if format not in ("table", "json"):

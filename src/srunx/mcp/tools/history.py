@@ -2,7 +2,8 @@
 
 ``job_history`` reads srunx's own SQLite (only jobs srunx submitted) scoped to
 the explicit cluster's scheduler key and, unless ``refresh=False``, refreshes
-non-terminal states from that cluster only (one batched ``sacct``); a state it
+non-terminal states from that cluster only (batched: one ``sacct`` per 500
+jobs); a state it
 cannot learn is ``UNKNOWN`` with a warning. ``sacct`` asks the cluster's
 accounting database; when that cannot answer (denied, no slurmdbd, non-zero
 exit) the result is an ``unavailable`` error, never an empty success.
@@ -57,15 +58,20 @@ def job_history(
     ``sbatch`` on the cluster) are not listed, use ``sacct`` for those.
 
     With ``refresh`` (default) the jobs whose recorded status is not
-    terminal are looked up on ``cluster`` with one batched ``sacct`` and the
-    result is stored. A row whose state could not be learned (cluster
+    terminal are looked up on ``cluster`` (batched: one ``sacct`` per 500
+    jobs, at most 30 s; while an earlier query to the cluster is still
+    running none is started) and the result is stored, except for a row that
+    changed meanwhile (the stored row is shown) or a job with an open watch
+    (shown refreshed, stored by the poller). A row whose state could not be learned (cluster
     unreachable, ``sacct`` unavailable, job not reported) has ``status:
     "UNKNOWN"`` (not stored) and the reason is in ``warnings``. Every row
     carries ``state_source``: ``"history"`` (recorded value), ``"sacct"``
     (refreshed now), ``"unavailable"`` or ``"not_found"``. With
     ``refresh=False`` the tool is a pure database read.
 
-    Times are stored ISO 8601 strings, UTC (``Z``).
+    Times are the stored ISO 8601 strings: UTC (``Z``) for submission times
+    and for times this refresh wrote; an end time written by the Web poller
+    may be the cluster's local time without an offset.
 
     Args:
         cluster: Cluster name (required; see ``list_clusters``). Results are

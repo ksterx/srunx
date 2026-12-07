@@ -266,9 +266,10 @@ srunx history -j 12345
 ```
 
 `srunx history` lists the jobs srunx submitted. Before showing them it
-refreshes the jobs that are not finished: it asks each cluster once with
-`sacct` (at most 30 seconds per cluster) and saves the answer, so later runs
-and the Web UI show the current state. When a cluster cannot be reached or
+refreshes the jobs that are not finished: it asks each cluster with `sacct`,
+one call per 500 jobs and at most 30 seconds per cluster, and saves the
+answer, so later runs and the Web UI show the current state. Jobs with a
+notification watch are shown refreshed but saved by the Web poller. When a cluster cannot be reached or
 queried, or `sacct` does not report a job, that row shows `UNKNOWN` and a
 warning on stderr says why; the saved status is left unchanged.
 
@@ -278,8 +279,10 @@ srunx history --format json     # adds state_source: history / sacct / unavailab
 ```
 
 The Submitted column is your local time with its UTC offset
-(e.g. `2026-12-07 20:19 +09:00`). JSON output keeps the stored ISO 8601 UTC
-times.
+(e.g. `2026-12-07 20:19 +09:00`). JSON output keeps the stored ISO 8601
+times: UTC (`Z`) for submission times and for times `history` saved; an end
+time saved by the Web poller can be the cluster's local time without an
+offset.
 
 List all jobs:
 
