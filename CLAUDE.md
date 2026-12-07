@@ -165,7 +165,8 @@ canonical home in the mount.
 Mounts come from the project config: the project root maps to
 `[clusters.<c>] remote_dir` (default: the remote
 `$XDG_DATA_HOME/srunx/workspaces/<name>-<hash>`), plus any extra
-`[[clusters.<c>.mounts]]` (`name` / `local` / `remote` / `sync` / `exclude`).
+`[[clusters.<c>.mounts]]` (`name` / `local` / `remote` / `sync` / `exclude` /
+`gitignore`).
 
 Sync settings live under `[sync]` in the user (or system) config
 (`$XDG_CONFIG_HOME/srunx/config.toml`):
@@ -178,10 +179,36 @@ warn_dirty = true
 require_clean = false
 owner_check = true
 verify_remote_hash = false
+gitignore = true
 ```
 
 Per-invocation overrides: `srunx sbatch --sync` / `--no-sync` /
 `--force-sync`. (The old `SRUNX_SYNC_*` env vars no longer exist.)
+
+##### Git-ignored files are not pushed (#266)
+Every push of a configured mount (`cluster sync`, sbatch / `flow run`
+auto-sync, MCP `sync_files` / `inspect_mount`, Web sync routes) skips the
+untracked paths that `git -C <mount.local> ls-files --others --ignored
+--exclude-standard --directory` reports, when `mount.local` is in a git work
+tree (`.gitignore`, `.git/info/exclude` and `core.excludesFile` all apply;
+tracked files are still sent). They go to rsync as anchored, wildcard-escaped
+excludes via `--exclude-from`, so a `--delete` mirror never removes remote
+files at those paths; `pull` is unaffected. Not a work tree, or no `git`:
+no filter. A git error inside a work tree, or an ignored name containing a
+line break, fails the push with nothing sent. A mount whose root is itself
+ignored (e.g. an extra `data/` mount) is not filtered. See
+`src/srunx/sync/gitignore.py`.
+
+Setting: mount `gitignore`, else the project's `[clusters.<c>] gitignore`
+(root mount only; also allowed in the user's `[projects.<name>.clusters.<c>]`),
+else `[sync] gitignore` (default `true`). `srunx cluster sync` (incl.
+`--dry-run`) prints the count and first few skipped paths; auto-sync prints it
+once per (cluster, remote mount), remembered in
+`<state_dir>/gitignore-notices.json`; MCP `sync_files` push returns
+`gitignored_skipped` / `gitignored_sample`. The upload manifest's inventory
+uses the same filter, and its exclude fingerprint carries a fixed
+`<git-ignored paths>` marker rather than the paths, so a new ignored file does
+not reset it.
 
 ##### Configuration (TOML, layered)
 Files (see `src/srunx/common/paths.py`; `srunx config paths` lists them):
