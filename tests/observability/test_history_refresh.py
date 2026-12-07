@@ -34,9 +34,9 @@ def _no_query_left_running():
 
     yield
     deadline = time.monotonic() + 5
-    while history_refresh._in_flight and time.monotonic() < deadline:
+    while history_refresh._hung and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert not history_refresh._in_flight
+    assert not history_refresh._hung
 
 
 T0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
@@ -213,6 +213,7 @@ class TestRefreshHistoryRows:
         assert row["state_source"] == "not_found"
         assert len(result.warnings) == 1
         assert "2" in result.warnings[0]
+        assert "could not be read" in result.warnings[0]
         assert _by_id(list_recent_jobs())["2"]["status"] == "PENDING"
 
     def test_unknown_snapshot_is_never_written(self) -> None:
@@ -300,6 +301,33 @@ class TestRefreshHistoryRows:
         assert "timed out" in result.warnings[0]
         assert _by_id(list_recent_jobs())["1"]["status"] == "PENDING"
 
+    def test_overlapping_healthy_queries_to_one_cluster_both_succeed(self) -> None:
+        """Only a query past its deadline blocks the cluster, not a running one."""
+        import threading
+
+        rows = [{"job_id": "1", "status": "PENDING", "scheduler_key": "ssh:c"}]
+        both_inside = threading.Barrier(2, timeout=5)
+
+        def healthy(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
+            both_inside.wait()  # the two queries overlap for certain
+            return {"1": JobSnapshot(status="RUNNING")}
+
+        results: dict[int, object] = {}
+
+        def call(n: int) -> None:
+            results[n] = refresh_history_rows(rows, healthy, persist=False, timeout=5)
+
+        threads = [threading.Thread(target=call, args=(n,)) for n in (1, 2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+
+        for n in (1, 2):
+            result = results[n]
+            assert result.warnings == []  # type: ignore[attr-defined]
+            assert result.rows[0]["status"] == "RUNNING"  # type: ignore[attr-defined]
+
     def test_hung_cluster_is_not_queried_again_while_its_query_runs(self) -> None:
         """A long-lived MCP server must not pile up threads on a hung cluster."""
         import threading
@@ -320,7 +348,7 @@ class TestRefreshHistoryRows:
             release.set()
 
         assert "timed out" in first.warnings[0]
-        assert "previous query" in second.warnings[0]
+        assert "still running" in second.warnings[0]
         assert _by_id(second.rows)["1"]["state_source"] == "unavailable"
         assert calls == ["local"]
 

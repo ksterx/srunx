@@ -59,8 +59,8 @@ def job_history(
 
     With ``refresh`` (default) the jobs whose recorded status is not
     terminal are looked up on ``cluster`` (batched: one ``sacct`` per 500
-    jobs, at most 30 s; while an earlier query to the cluster is still
-    running none is started) and the result is stored, except for a row that
+    jobs, at most 30 s; while an earlier query to the cluster that timed
+    out is still running none is started) and the result is stored, except for a row that
     changed meanwhile (the stored row is shown) or a job with an open watch
     (shown refreshed, stored by the poller). A row whose state could not be learned (cluster
     unreachable, ``sacct`` unavailable, job not reported) has ``status:
