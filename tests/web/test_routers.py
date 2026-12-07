@@ -1269,6 +1269,44 @@ class TestWorkflowsRouter:
         assert updated is not None
         assert updated.status == "cancelled"
 
+    def test_cancel_run_skips_job_on_another_cluster(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """The adapter is the selected cluster; a job recorded on another
+        one is reported, not scancelled there."""
+        from srunx.observability.storage.connection import open_connection
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.observability.storage.repositories.workflow_runs import (
+            WorkflowRunRepository,
+        )
+
+        conn = open_connection()
+        try:
+            run_id = WorkflowRunRepository(conn).create(
+                workflow_name="cancel-other",
+                yaml_path=None,
+                args=None,
+                triggered_by="cli",
+            )
+            WorkflowRunRepository(conn).update_status(run_id, "running")
+            JobRepository(conn).record_submission(
+                job_id="48213",
+                name="step1",
+                status="RUNNING",
+                submission_source="workflow",
+                transport_type="ssh",
+                profile_name="other",
+                scheduler_key="ssh:other",
+                workflow_run_id=run_id,
+            )
+        finally:
+            conn.close()
+
+        resp = client.post(f"/api/workflows/runs/{run_id}/cancel")
+        assert resp.status_code == 200, resp.text
+        mock_adapter.cancel_job.assert_not_called()
+        assert any("ssh:other" in w for w in resp.json()["warnings"])
+
     def test_cancel_run_not_found(self, client: TestClient) -> None:
         resp = client.post("/api/workflows/runs/nonexistent/cancel")
         assert resp.status_code == 404

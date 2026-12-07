@@ -741,6 +741,49 @@ class TestSweepRunsReadAPI:
         assert sweep_status == "cancelled"
         assert resp.json()["status"] == "cancelled"
 
+    def test_cancel_skips_jobs_recorded_on_another_cluster(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """The adapter is the UI's selected cluster: a job the sweep ran on
+        another cluster must not be scancelled there (the same id may be an
+        unrelated job). The cell is still cancelled and the skip reported."""
+        from srunx.observability.storage.connection import (
+            open_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.runtime.sweep.state_service import WorkflowRunStateService
+
+        sweep_id = self._seed_sweep()
+        cell = self._seed_cell(sweep_id, args={"lr": 0.1})
+        conn = open_connection()
+        try:
+            with transaction(conn, "IMMEDIATE"):
+                assert WorkflowRunStateService.update(
+                    conn=conn,
+                    workflow_run_id=cell,
+                    from_status="pending",
+                    to_status="running",
+                )
+            JobRepository(conn).record_submission(
+                job_id="48213",
+                name="train",
+                status="RUNNING",
+                submission_source="cli",
+                transport_type="ssh",
+                profile_name="other",
+                scheduler_key="ssh:other",
+                workflow_run_id=cell,
+            )
+        finally:
+            conn.close()
+
+        resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
+        assert resp.status_code == 202, resp.text
+        mock_adapter.cancel_job.assert_not_called()
+        warnings = resp.json()["warnings"]
+        assert len(warnings) == 1 and "ssh:other" in warnings[0]
+
     def test_cancel_in_process_sweep_stops_running_cells(
         self, client: TestClient, mock_adapter: MagicMock
     ) -> None:

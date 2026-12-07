@@ -150,7 +150,8 @@ async def cancel_sweep_run(
 
     Pending cells are drained and running cells stopped (their jobs
     ``scancel``led), whether the sweep runs in this process or another one.
-    A job the selected cluster's adapter cannot cancel is reported in
+    Only jobs recorded on the selected cluster are ``scancel``led there; any
+    other job (or every job, with no cluster selected) is reported in
     ``warnings``.
     """
 
@@ -166,6 +167,7 @@ async def cancel_sweep_run(
                 sweep_run_id,
                 cancel_job=_cancel_job,
                 conn=conn,
+                scheduler_key=adapter.scheduler_key if adapter else None,
             )
         )
     except RunNotFoundError as exc:

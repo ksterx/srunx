@@ -179,11 +179,24 @@ def verify_run_target(
 
 
 def _cancel_jobs(
-    jobs: list[tuple[str, str, str]], cancel_job: Callable[[str], None]
+    jobs: list[tuple[str, str, str]],
+    cancel_job: Callable[[str], None],
+    scheduler_key: str | None = None,
 ) -> tuple[list[str], list[str]]:
+    """``cancel_job`` each job; with *scheduler_key*, only jobs recorded there.
+
+    A job recorded on another scheduler is skipped with a warning: the same
+    id on the cluster ``cancel_job`` talks to may be an unrelated job.
+    """
     cancelled: list[str] = []
     warnings: list[str] = []
-    for job_id, label, _ in jobs:
+    for job_id, label, key in jobs:
+        if scheduler_key is not None and key and key != scheduler_key:
+            warnings.append(
+                f"{label}: job {job_id} was submitted to {key}, not "
+                f"{scheduler_key}; not cancelled"
+            )
+            continue
         try:
             cancel_job(job_id)
             cancelled.append(job_id)
@@ -241,12 +254,15 @@ def cancel_workflow_run(
     control: RunControl | None = None,
     conn: sqlite3.Connection | None = None,
     terminal_statuses: frozenset[str] = TERMINAL_STATUSES,
+    scheduler_key: str | None = None,
 ) -> CancelResult:
     """Cancel a plain workflow run.
 
     With a ``control`` (the run executes in this process) its submission
     lock is taken before the job ids are collected, so a job whose
-    submission was under way is included.
+    submission was under way is included. With *scheduler_key* (the
+    scheduler ``cancel_job`` talks to) a job recorded on another one is
+    skipped and reported in ``warnings``.
 
     Raises:
         RunNotFoundError, RunAlreadyTerminalError.
@@ -270,7 +286,7 @@ def cancel_workflow_run(
             jobs += [
                 (jid, jid, "") for jid in control.submitted_ids if jid not in known
             ]
-        cancelled, warnings = _cancel_jobs(jobs, cancel_job)
+        cancelled, warnings = _cancel_jobs(jobs, cancel_job, scheduler_key)
         final = _run_status(c, "workflow", run_id) or "cancelled"
     return CancelResult(
         run_id=run_id,
@@ -286,8 +302,11 @@ def cancel_sweep_run(
     *,
     cancel_job: Callable[[str], None],
     conn: sqlite3.Connection | None = None,
+    scheduler_key: str | None = None,
 ) -> CancelResult:
     """Cancel a sweep: no new cells, running cells stopped, their jobs scancelled.
+
+    *scheduler_key* works as in :func:`cancel_workflow_run`.
 
     When the sweep does not run in this process, its running cells are moved
     to ``cancelled`` here before any ``scancel``: an owner in another process
@@ -331,7 +350,9 @@ def cancel_sweep_run(
             for cell_id in running:
                 _finalize_cancelled(c, cell_id, "running", TERMINAL_STATUSES)
         signalled = sorted(set(running_before) | set(running))
-        cancelled, warnings = _cancel_jobs(_run_jobs(c, signalled), cancel_job)
+        cancelled, warnings = _cancel_jobs(
+            _run_jobs(c, signalled), cancel_job, scheduler_key
+        )
         final = _run_status(c, "sweep", sweep_run_id) or status
     return CancelResult(
         run_id=sweep_run_id,

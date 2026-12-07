@@ -477,3 +477,25 @@ class TestCancelRace:
         assert scheduler.cancelled == ["777"]
         assert result["r"].cancelled_job_ids == ("777",)
         assert _status(run_id) == "cancelled"
+
+
+class TestCancelJobsSchedulerFilter:
+    def test_only_jobs_on_the_given_scheduler_are_cancelled(self) -> None:
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        calls: list[str] = []
+        cancelled, warnings = _cancel_jobs(
+            [("1", "a", "ssh:a"), ("2", "b", "ssh:b"), ("3", "c", "")],
+            calls.append,
+            "ssh:a",
+        )
+        assert calls == ["1", "3"]
+        assert cancelled == ["1", "3"]
+        assert len(warnings) == 1 and "ssh:b" in warnings[0]
+
+    def test_no_scheduler_key_cancels_every_job(self) -> None:
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        calls: list[str] = []
+        _cancel_jobs([("1", "a", "ssh:a"), ("2", "b", "ssh:b")], calls.append)
+        assert calls == ["1", "2"]

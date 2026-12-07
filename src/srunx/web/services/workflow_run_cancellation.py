@@ -50,6 +50,9 @@ class WorkflowRunCancellationService:
                     cancel_job=adapter.cancel_job,
                     conn=conn,
                     terminal_statuses=self._terminal,
+                    # The adapter is the UI's selected cluster; a job of the
+                    # run recorded elsewhere must not be scancelled there.
+                    scheduler_key=adapter.scheduler_key,
                 )
             )
         except RunNotFoundError as exc:
