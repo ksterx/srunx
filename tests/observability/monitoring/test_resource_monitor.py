@@ -485,11 +485,12 @@ class TestResourceMonitorSinfoDenied:
             ResourceMonitor(min_gpus=1, strict=strict).get_partition_resources()
         assert info.value.command == "sinfo"
 
-    def test_wrapper_refusal_raises_when_not_strict(self):
+    @pytest.mark.parametrize("stream", ["output", "stderr"])
+    def test_wrapper_refusal_raises_when_not_strict(self, stream):
         from srunx.common.exceptions import SchedulerCommandDeniedError
 
         err = subprocess.CalledProcessError(
-            1, ["sinfo"], stderr="sinfo: Permission denied\n"
+            1, ["sinfo"], **{stream: "sinfo: Permission denied\n"}
         )
         with (
             patch("subprocess.run", side_effect=err),

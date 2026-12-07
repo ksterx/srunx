@@ -47,6 +47,17 @@ class TestRunSinfoLocal:
             run_sinfo_local([], timeout=5)
         assert info.value.detail == "sinfo: Permission denied"
 
+    def test_wrapper_refusal_on_stdout_is_denied(self) -> None:
+        err = subprocess.CalledProcessError(
+            1, ["sinfo"], output="sinfo: Permission denied\n", stderr=""
+        )
+        with (
+            patch("srunx.slurm.partitions.subprocess.run", side_effect=err),
+            pytest.raises(SchedulerCommandDeniedError) as info,
+        ):
+            run_sinfo_local([], timeout=5)
+        assert info.value.detail == "sinfo: Permission denied"
+
     def test_other_failure_propagates_unchanged(self) -> None:
         err = subprocess.CalledProcessError(1, ["sinfo"], stderr="controller down")
         with (

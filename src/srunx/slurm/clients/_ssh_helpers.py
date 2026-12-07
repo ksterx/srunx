@@ -52,7 +52,8 @@ def _run_slurm_cmd(client: SlurmSSHClient, cmd: str) -> str:
         stdout, stderr, exit_code = client._client.slurm.execute_slurm_command(cmd)  # noqa: SLF001
     if exit_code != 0:
         command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
-        reason = denied_reason(command, stderr, exit_code)
+        # A site wrapper may print its refusal on stdout.
+        reason = denied_reason(command, f"{stdout}\n{stderr}", exit_code)
         if reason is not None:
             raise SchedulerCommandDeniedError(
                 command,

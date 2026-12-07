@@ -60,3 +60,10 @@ class TestRunSlurmCmd:
             _run_slurm_cmd(client, "scancel 1234")
         assert not isinstance(info.value, SchedulerCommandDeniedError)
         assert str(info.value) == f"Remote command failed (1): {stderr.strip()}"
+
+    def test_denial_printed_on_stdout_is_detected(self) -> None:
+        """A site wrapper may print its refusal on stdout and exit 1."""
+        client = fake_client(stdout="sinfo: Permission denied\n", exit_code=1)
+        with pytest.raises(SchedulerCommandDeniedError) as info:
+            _run_slurm_cmd(client, "sinfo -o '%P' --noheader")
+        assert info.value.detail == "sinfo: Permission denied"

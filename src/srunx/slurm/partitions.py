@@ -119,7 +119,8 @@ def run_sinfo_local(args: list[str], *, timeout: float = 30.0) -> str:
             "sinfo", detail=f"{exc.filename or 'sinfo'}: {exc.strerror}"
         ) from exc
     except subprocess.CalledProcessError as exc:
-        reason = denied_reason("sinfo", exc.stderr or "", exc.returncode)
+        output = f"{exc.stdout or ''}\n{exc.stderr or ''}"
+        reason = denied_reason("sinfo", output, exc.returncode)
         if reason is None:
             raise
         raise SchedulerCommandDeniedError("sinfo", detail=reason) from exc

@@ -1,3 +1,6 @@
+import re
+
+
 class WorkflowError(Exception):
     """Base exception for workflow errors."""
 
@@ -136,16 +139,21 @@ def denied_reason(command: str, output: str, exit_code: int | None) -> str | Non
     denied`` counts only for the capacity commands (``sinfo``): for others
     it is about one object, such as another user's job in ``scancel``, not
     about the command. Other ``Permission denied`` lines (e.g. a login
-    profile sourcing an unreadable file) do not count either.
+    profile sourcing an unreadable file) do not count either. Pass stdout
+    and stderr together: a site wrapper may print its refusal on stdout.
     """
     if exit_code == 0:
         return None
     name = command.lower()
+    # The executable itself: the command, or a path whose basename is it
+    # (``/usr/bin/sinfo``), never ``check-sinfo`` or ``mysinfo``.
+    binary_denied = re.compile(
+        rf"(?:^|[\s/]){re.escape(name)}: permission denied", re.IGNORECASE
+    )
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     for line in lines:
-        lowered = line.lower()
-        if f"{name}: permission denied" in lowered or (
-            name in _CAPACITY_COMMANDS and "access/permission denied" in lowered
+        if binary_denied.search(line) or (
+            name in _CAPACITY_COMMANDS and "access/permission denied" in line.lower()
         ):
             return line[:300]
     if exit_code == 126:

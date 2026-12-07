@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from srunx.common.exceptions import TransportSelectionError
 
 
@@ -79,6 +81,34 @@ class TestDeniedReason:
             "sinfo: error: Unable to contact slurm controller\n"
         )
         assert denied_reason("sinfo", stderr, 1) is None
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "/home/u/check-sinfo: Permission denied",
+            "mysinfo: Permission denied",
+            "bash: /opt/sinfo.d/env.sh: Permission denied",
+            "sinfo_wrapper: Permission denied",
+        ],
+    )
+    def test_other_executable_names_are_not_sinfo(self, line: str) -> None:
+        from srunx.common.exceptions import denied_reason
+
+        assert denied_reason("sinfo", line + "\n", 1) is None
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "sinfo: Permission denied",
+            "/usr/bin/sinfo: Permission denied",
+            "bash: line 1: /usr/bin/sinfo: Permission denied",
+            "bash: sinfo: Permission denied",
+        ],
+    )
+    def test_command_or_path_with_that_basename_is_denied(self, line: str) -> None:
+        from srunx.common.exceptions import denied_reason
+
+        assert denied_reason("sinfo", line + "\n", 1) == line
 
     def test_success_and_other_failures(self) -> None:
         from srunx.common.exceptions import denied_reason
