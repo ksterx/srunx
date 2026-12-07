@@ -33,7 +33,10 @@ srunx-specific commands that don't map to a SLURM binary:
 - `uv run srunx squeue -i <seconds>` - Live refresh: re-query and redraw in place every N seconds (like native `squeue -i`). Ctrl+C exits
 - `uv run srunx squeue --format json` - JSON always includes every field regardless of show flags
 - `srunx sbatch` exports `$SRUNX_CODE_DIR` (SSH: remote root of the mount holding the script, else the project's primary mount; local cluster: project root; `--snapshot`: the snapshot dir; unset without a project) so scripts can use the same paths across clusters and snapshots; per-cluster paths go in `[clusters.<c>.defaults.environment.env_vars]`
-- `uv run srunx scancel <job_id>` - Cancel a job (without `--cluster`, the job's cluster is looked up in srunx history; 0 or >1 matches is an error — same for `tail`; the banner then says `via job history`). `tail` finds logs of finished jobs via `sacct` (`StdOut`/`StdErr` when the Slurm version has them, otherwise a file named after the job ID under `WorkDir`)
+- `uv run srunx scancel <job_id>` - Cancel a job (without `--cluster`, the job's cluster is looked up in srunx history; 0 or >1 matches is an error — same for `tail`; the banner then says `via job history`)
+- `uv run srunx scancel <id> <id> ...` - Cancel several jobs, including array forms (`123` = whole array, `123_4`, `123_[1-3]`). The ids go to one native `scancel` per cluster; without `--cluster` each id is looked up in history and the ids are cancelled per cluster, and an id with 0 or >1 history matches cancels nothing (exit 2, every such id named). Each id is printed as cancelled / not found / not cancelled (scancel refused it, e.g. already finished) / error (scancel failed without naming it); exit 1 when any id was not cancelled. Parsing in `src/srunx/slurm/scancel.py`
+- `uv run srunx scancel --name <name>` / `-n`, `--state PENDING|RUNNING|SUSPENDED` / `-t` - Passed to native `scancel` on the selected cluster (normal `--cluster` resolution, not history), so they cancel exactly what native `scancel --name/--state` would there. Not combinable with ids (exit 2): scancel skips non-matching ids silently, so srunx could not report them. MCP `cancel_job` stays single-id
+- `tail` finds logs of finished jobs via `sacct` (`StdOut`/`StdErr` when the Slurm version has them, otherwise a file named after the job ID under `WorkDir`)
 - `uv run srunx sinfo` - Partition / state / nodelist listing (same columns as native SLURM `sinfo`)
 - `uv run srunx sinfo --cluster <name>` - Query a remote cluster via SSH adapter (#139)
 - `uv run srunx sinfo --partition gpu --format json` - Partition rows as JSON
@@ -688,6 +691,7 @@ src/srunx/
 │   ├── accounting.py  # sacct wrapper rows
 │   ├── logs.py        # resolve_log_paths + log reading (scontrol → squeue → sacct → WorkDir)
 │   ├── waits.py       # wait_for_terminal (shared by MCP wait tools)
+│   ├── scancel.py     # Multi-id scancel argv + per-id outcome classification (cancel_many)
 │   ├── queue_filters.py, partitions.py
 │   └── states.py      # SLURM state normalisation
 │
