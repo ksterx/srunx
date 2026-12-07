@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from srunx.observability.storage.connection import open_connection
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
@@ -93,6 +93,37 @@ def get_adapter_or_none() -> SlurmSSHClient | None:
         return adapter_for(name)
     except Exception:  # noqa: BLE001 — "none" covers every failure mode
         return None
+
+
+def job_canceller(
+    selected: SlurmSSHClient | None,
+) -> Callable[[str], Callable[[str], None]]:
+    """Scheduler key → the function that cancels a job on that scheduler.
+
+    A run's jobs may run on clusters other than the one the UI has selected,
+    and the same job id there can be an unrelated job, so each job is
+    cancelled where it was recorded: ``ssh:<cluster>`` through that cluster's
+    adapter (the selected adapter when it is that cluster), ``local`` through
+    local ``scancel``. An unknown or unusable cluster raises, which the cancel
+    service reports as a warning for that job.
+    """
+    from fastapi import HTTPException
+
+    def cancel_for(key: str) -> Callable[[str], None]:
+        if selected is not None and key == selected.scheduler_key:
+            return selected.cancel_job
+        if key == "local":
+            from srunx.slurm.clients.local import LocalClient
+
+            return LocalClient().cancel
+        if key.startswith("ssh:") and key != "ssh:":
+            try:
+                return adapter_for(key.removeprefix("ssh:")).cancel_job
+            except HTTPException as exc:
+                raise RuntimeError(str(exc.detail)) from exc
+        raise RuntimeError(f"unknown scheduler {key!r}")
+
+    return cancel_for
 
 
 def get_active_profile_name() -> str | None:
