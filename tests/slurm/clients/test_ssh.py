@@ -135,3 +135,53 @@ def test_alias_with_several_identity_files_keeps_all(monkeypatch):
     assert client._client.connection.key_filename == ("/a", "/b")
     clone = SlurmSSHClient.from_spec(client.connection_spec)
     assert clone.connection_spec.key_filename == ("/a", "/b")
+
+
+def _unreachable_client(monkeypatch):
+    client = SlurmSSHClient(
+        hostname="unreachable.invalid", username="me", key_filename="/nonexistent/key"
+    )
+    attempts: list[int] = []
+
+    def connect() -> bool:
+        attempts.append(1)
+        return False
+
+    monkeypatch.setattr(client._client, "connect", connect)
+    return client, attempts
+
+
+def test_connect_failure_is_a_typed_runtime_error(monkeypatch):
+    from srunx.common.exceptions import SSHConnectError, TransportConnectionError
+
+    client, _ = _unreachable_client(monkeypatch)
+    with pytest.raises(SSHConnectError) as info:
+        client._ensure_connected()
+    # Old ``except RuntimeError`` handlers still catch it.
+    assert isinstance(info.value, RuntimeError)
+    assert isinstance(info.value, TransportConnectionError)
+
+
+def test_typed_cancel_reports_a_connect_failure_as_connection_error(monkeypatch):
+    from srunx.common.exceptions import RemoteCommandError, TransportConnectionError
+
+    client, _ = _unreachable_client(monkeypatch)
+    with pytest.raises(TransportConnectionError) as info:
+        client.cancel("123")
+    assert not isinstance(info.value, RemoteCommandError)
+
+
+def test_cancel_service_tries_an_unreachable_cluster_once(monkeypatch):
+    """The real adapter's connect failure makes the cancel service skip the
+    rest of that cluster's jobs instead of reconnecting for each one."""
+    from srunx.runtime.workflow.cancel import _cancel_jobs
+
+    client, attempts = _unreachable_client(monkeypatch)
+    cancelled, warnings = _cancel_jobs(
+        [("1", "a", "ssh:dead"), ("2", "b", "ssh:dead")],
+        lambda _j: None,
+        cancel_for=lambda _key: client.cancel_job,
+    )
+    assert cancelled == []
+    assert len(attempts) == 1
+    assert "skipped" in warnings[1]
