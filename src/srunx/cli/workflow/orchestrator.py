@@ -24,11 +24,7 @@ from srunx.cli.workflow.guards import (
     _warn_missing_mounts,
 )
 from srunx.cli.workflow.loading import _resolve_endpoint_id
-from srunx.cli.workflow.mounts import (
-    _hold_workflow_mounts,
-    _in_place_context,
-    _resolve_sync_flag,
-)
+from srunx.cli.workflow.mounts import _hold_workflow_mounts
 from srunx.cli.workflow.notifications import _build_workflow_callbacks
 from srunx.cli.workflow.sweep import _preview_sweep_dry_run, _run_sweep
 from srunx.common.config import get_config
@@ -36,6 +32,10 @@ from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import configure_workflow_logging, get_logger
 from srunx.domain import Job, ShellJob
 from srunx.runtime.sweep.expand import parse_arg_flags, parse_sweep_flags
+from srunx.runtime.workflow.mounts import (
+    in_place_context,
+    resolve_sync_flag,
+)
 from srunx.runtime.workflow.mounts import (
     sweep_locked_mounts as _resolve_sweep_locked_mounts,
 )
@@ -250,7 +250,7 @@ def _execute_workflow(
                     workflow_for_mounts=_check_runner.workflow
                     if rt.transport_type == "ssh"
                     else None,
-                    sync_required=_resolve_sync_flag(sync),
+                    sync_required=resolve_sync_flag(sync),
                     assume_yes=yes,
                     explicit_mounts=sweep_locked_mounts
                     if rt.transport_type == "ssh"
@@ -276,7 +276,7 @@ def _execute_workflow(
                     # unsynchronised remote). Both outcomes match the
                     # safer pre-#143 sweep behaviour.
                     if rt.transport_type == "ssh" and sweep_locked_mounts:
-                        sweep_submission_context = _in_place_context(
+                        sweep_submission_context = in_place_context(
                             rt, locked_mount_names=sweep_locked_names
                         )
                     else:
@@ -358,7 +358,7 @@ def _execute_workflow(
             with _hold_workflow_mounts(
                 rt=rt,
                 workflow_for_mounts=runner.workflow,
-                sync_required=_resolve_sync_flag(sync),
+                sync_required=resolve_sync_flag(sync),
                 assume_yes=yes,
             ):
                 # Lock is held → flip ``allow_in_place`` so the SSH
@@ -367,7 +367,7 @@ def _execute_workflow(
                 # rather than re-building the runner so all the
                 # per-job state (parsed dependencies, etc.) survives.
                 if rt.transport_type == "ssh":
-                    in_place_ctx = _in_place_context(rt)
+                    in_place_ctx = in_place_context(rt)
                     if in_place_ctx is not None:
                         runner._submission_context = in_place_ctx  # noqa: SLF001
                 results = runner.run(from_job=from_job, to_job=to_job, single_job=job)

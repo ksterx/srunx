@@ -19,7 +19,6 @@ from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.config import (
     ConfigError,
     activate_config,
-    apply_unset,
     load_settings,
     use_project,
 )
@@ -28,7 +27,7 @@ from srunx.domain import Job, ShellJob
 from srunx.observability.notifications.legacy_slack import SlackCallback
 from srunx.runtime.sbatch.errors import SbatchError, SbatchUsageError
 from srunx.runtime.sbatch.options import SBATCH_ARG_OPT, SCRIPT_ARG_OPT
-from srunx.runtime.sbatch.plan import parse_env_vars, plan_sbatch
+from srunx.runtime.sbatch.plan import load_sbatch_config, parse_env_vars, plan_sbatch
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
 from srunx.sync.approval import SyncNotApprovedError
@@ -374,7 +373,7 @@ def _sbatch_in_project(
     settings = load_settings(reload=True)
     cluster_name, _transport = resolve_cluster_name(cluster=cluster)
     _, cluster_origin = settings.cluster_source(cluster)
-    config = apply_unset(settings.effective(cluster_name), unset or [])
+    config = load_sbatch_config(cluster_name, unset or [], settings=settings)
 
     with activate_config(config):
         _sbatch_with_config(

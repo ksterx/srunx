@@ -131,10 +131,6 @@ def resolve_cluster_name(
         raise _as_bad_parameter(exc) from exc
 
 
-def cluster_for_job(job_id: str, cluster: str | None) -> str:
-    return job_target(job_id, cluster)[0]
-
-
 def job_target(job_id: str, cluster: str | None) -> tuple[str, TransportSource | None]:
     """``(cluster, banner source)`` for a job-specific command.
 

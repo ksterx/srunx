@@ -67,7 +67,7 @@ spelling, same meaning, everywhere:
 - **Native sbatch options srunx doesn't model itself pass straight
   through** — `--array`, `--qos`, `--dependency`, `--output`, `--error`,
   `--exclusive`, `--mail-type`, and the rest of the table in
-  `src/srunx/cli/_helpers/sbatch_passthrough.py` (`SBATCH_OPTIONS`) are
+  `src/srunx/common/sbatch_options.py` (`SBATCH_OPTIONS`) are
   recognized in all their real forms (`--array=1-10`, `--array 1-10`,
   `-a 1-10`, `-a1-10`) and forwarded to the actual `sbatch` invocation.
   Options with an *optional* argument (`--exclusive`, `--nice`, ...) only
@@ -116,7 +116,7 @@ spelling, same meaning, everywhere:
 
 ##### Script defaults (`#SBATCH` vs config)
 `srunx sbatch script.sh` parses the script's `#SBATCH` directives (the set in
-`DIRECTIVES` in `src/srunx/cli/_helpers/sbatch_resolve.py`) and forwards a
+`DIRECTIVES` in `src/srunx/runtime/sbatch/resolve.py`) and forwards a
 configured default only for options the script does not set and the user did
 not type. Built-in defaults are never forwarded (Slurm has its own). A warning
 is printed when the script contradicts a *cluster-specific* default
@@ -745,6 +745,11 @@ srunx flow run --arg dataset=imagenet train.yaml
 # Dry-run preview (prints cell args without submitting)
 srunx flow run --sweep lr=0.001,0.01 --max-parallel 2 --dry-run train.yaml
 ```
+
+Cancelling a sweep: the first Ctrl+C in `srunx flow run` only drains the
+pending cells (cells already running finish and their jobs keep running); a
+second Ctrl+C aborts the CLI. An MCP (`cancel_workflow_run`) or Web cancel also
+stops the running cells and `scancel`s their jobs.
 
 Constraints:
 

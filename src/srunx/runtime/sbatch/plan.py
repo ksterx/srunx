@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from srunx.common.config import (
+    Settings,
     SrunxConfig,
     activate_config,
     apply_unset,
@@ -97,9 +98,18 @@ _RESOURCE_FIELDS = (
 )
 
 
-def load_sbatch_config(cluster_name: str, unset: Sequence[str] = ()) -> SrunxConfig:
-    """Effective defaults for *cluster_name* in the current project, minus *unset*."""
-    settings = load_settings(reload=True)
+def load_sbatch_config(
+    cluster_name: str,
+    unset: Sequence[str] = (),
+    *,
+    settings: Settings | None = None,
+) -> SrunxConfig:
+    """Effective defaults for *cluster_name* in the current project, minus *unset*.
+
+    Pass the *settings* the caller already loaded (it needs them for the
+    cluster's origin too) to avoid reading the files twice.
+    """
+    settings = settings or load_settings(reload=True)
     return apply_unset(settings.effective(cluster_name), list(unset))
 
 

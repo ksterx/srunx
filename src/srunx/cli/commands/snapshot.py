@@ -9,7 +9,6 @@ from rich.console import Console
 
 from srunx.cli._helpers.snapshot_gc import (
     execute_plan,
-    list_as_json,
     render_list_table,
     render_plan,
 )
@@ -27,7 +26,7 @@ from srunx.snapshot import (
     parse_duration,
     plan_snapshot,
 )
-from srunx.snapshot.gc import build_inventory_store, job_report
+from srunx.snapshot.gc import build_inventory_store, job_report, list_as_json
 from srunx.snapshot.prune import (
     DEFAULT_OLDER_THAN,
     PrunePolicy,

@@ -7,6 +7,7 @@ rule must show up here as a deliberate edit.
 from __future__ import annotations
 
 import ast
+import importlib.resources
 import re
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ import pytest
 from srunx.mcp import server  # noqa: F401 - registers every tool
 from srunx.mcp.app import mcp
 
-TOOLS_DIR = Path(__file__).resolve().parents[2] / "src" / "srunx" / "mcp" / "tools"
+TOOLS_DIR = Path(str(importlib.resources.files("srunx.mcp.tools")))
 
 # Cluster-touching: a required, non-empty ``cluster``; no ambient fallback.
 CLUSTER_TOUCHING_TOOLS = frozenset(

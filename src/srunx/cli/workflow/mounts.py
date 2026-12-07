@@ -17,8 +17,6 @@ from srunx.runtime.workflow.mounts import (
     MountEvent,
     WorkflowMountError,
     hold_workflow_mounts,
-    in_place_context,
-    resolve_sync_flag,
 )
 from srunx.sync.errors import SyncNotApprovedError
 
@@ -26,9 +24,6 @@ if TYPE_CHECKING:
     from srunx.domain import Workflow
     from srunx.ssh.core.config import MountConfig
     from srunx.transport import ResolvedTransport
-
-_resolve_sync_flag = resolve_sync_flag
-_in_place_context = in_place_context
 
 
 def _print_event(event: MountEvent) -> None:

@@ -1157,6 +1157,8 @@ class TestSyncExtraExcludes:
             delete=True,
             exclude=["keep/"],
         )
+        # preflight and the real mirror: the loop below must not be vacuous
+        assert rsync.push.call_count == 2
         for call in rsync.push.call_args_list:
             assert call.kwargs["exclude_patterns"] == ["*.log", "keep/"]
 

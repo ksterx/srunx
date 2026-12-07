@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from srunx.common.config import SrunxConfig, apply_unset, load_settings
+from srunx.common.config import SrunxConfig, load_settings
 from srunx.common.logging import get_logger
 from srunx.domain import Job
 from srunx.domain.jobs import validate_env_var_key
@@ -32,7 +32,11 @@ from srunx.mcp.helpers import (
 from srunx.mcp.tools.notifications import attach_by_endpoint_name, resolve_endpoint
 from srunx.mcp.transport import mcp_transport, open_mcp_transport
 from srunx.runtime.sbatch.errors import SbatchUsageError
-from srunx.runtime.sbatch.plan import plan_sbatch, render_plan_script
+from srunx.runtime.sbatch.plan import (
+    load_sbatch_config,
+    plan_sbatch,
+    render_plan_script,
+)
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
 from srunx.slurm.logs import LogNotFoundError, read_log, resolve_log_paths
@@ -282,7 +286,7 @@ def _plan_request(
     """Plan *request* against the effective config of the explicit *cluster*."""
     assert cluster is not None  # mcp_transport rejected a missing cluster
     settings = load_settings(reload=True)
-    config = apply_unset(settings.effective(cluster), unset or [])
+    config = load_sbatch_config(cluster, unset or [], settings=settings)
     _, origin = settings.cluster_source(cluster)
     plan = plan_sbatch(
         request,

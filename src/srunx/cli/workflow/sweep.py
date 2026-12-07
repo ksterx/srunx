@@ -57,9 +57,12 @@ def _run_sweep(
 ) -> None:
     """Drive :class:`SweepOrchestrator` under a SIGINT → request_cancel guard.
 
-    First Ctrl+C triggers :meth:`SweepOrchestrator.request_cancel` (drain
-    pending cells). A second Ctrl+C re-raises ``KeyboardInterrupt`` so
-    the user can escape a stuck orchestrator.
+    The first Ctrl+C calls :meth:`SweepOrchestrator.request_cancel`, which
+    only drains the pending cells: cells that are already running finish and
+    their jobs keep running. (An MCP or Web cancel goes through
+    ``request_cancel_all`` instead, which also stops the running cells and
+    ``scancel``s their jobs.) A second Ctrl+C re-raises ``KeyboardInterrupt``
+    so the user can escape a stuck orchestrator.
 
     The resolved transport's ``executor_factory`` and ``submission_context``
     are forwarded to the orchestrator so SSH-backed sweeps route each

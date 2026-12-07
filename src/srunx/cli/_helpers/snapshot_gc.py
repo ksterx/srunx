@@ -11,13 +11,11 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from srunx.snapshot.gc import (  # noqa: F401 - list_as_json / slurm_runner re-exported for callers
+from srunx.snapshot.gc import (
     Pruner,
     execute_prune,
     last_requested,
     leases_for,
-    list_as_json,
-    slurm_runner,
     snapshot_state,
 )
 from srunx.snapshot.inventory import Inventory, LeaseRecord

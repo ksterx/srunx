@@ -13,12 +13,9 @@ text. ``--export-file`` is genuinely unknown to 23.11.6 and is kept here
 for newer builds: an older sbatch answers "unrecognized option" and stops,
 which is a clean failure, not a silent misparse.
 
-Known limitation (not fixed here): array job IDs (``123_4``) are parsed
-with ``int()`` in ``srunx.slurm.clients._ssh_queries`` — ``int("123_4")``
-is 1234 (Python's numeric-literal digit separator), so array jobs are
-mis-tracked by ``squeue``/``history`` once ``--array`` is submitted
-through this passthrough. Accepting ``--array`` here does not fix that
-downstream bug; it is tracked separately.
+Array job IDs (``123_4``) are strings throughout srunx; the only code that
+splits them is :mod:`srunx.domain.job_ids`, so ``--array`` submissions are
+tracked per task like any other job.
 
 Design (see plan.md for the full rationale):
 

@@ -183,9 +183,10 @@ def validate_passthrough_args(
 ) -> list[str]:
     """Validate ``--sbatch-arg`` values: format (R2.6) then reject list (R2.5).
 
-    ``own`` is :data:`OWN_OPTION_SPECS` (required, with no default: an omitted
-    argument would silently skip every srunx-own option, the "quietly partial
-    source" failure this signature exists to prevent).
+    ``own`` defaults to :data:`OWN_OPTION_SPECS`, the options srunx models
+    itself. The CLI passes its own specs, derived from the live Typer options,
+    so a test can compare them with this table; a caller that passes a partial
+    sequence would skip the omitted srunx-own options.
 
     Called once, against the final ``--sbatch-arg`` list. Raises
     :class:`~srunx.runtime.sbatch.errors.SbatchUsageError` (with the option
