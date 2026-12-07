@@ -10,6 +10,7 @@ from srunx.callbacks import Callback
 from srunx.cli._helpers.job_id_args import parse_job_ids
 from srunx.cli._helpers.transport import (
     peek_scheduler_key,
+    resolve_cluster_name,
     resolve_transport,
     resolve_transport_source,
 )
@@ -347,13 +348,16 @@ def watch_resources(
             run(resource_source_for(rt), rt.label)
         return
 
+    # The selected name (``--cluster``, $SRUNX_CLUSTER, project or
+    # default_cluster), not the literal "local".
+    name, _ = resolve_cluster_name(cluster=cluster)
     emit_transport_banner(
-        label=cluster or "local",
+        label=name,
         source=resolve_transport_source(cluster=cluster),
         quiet=quiet,
         transport="local",
     )
-    run(None, cluster or "local")
+    run(None, name)
 
 
 @watch_app.command("cluster")

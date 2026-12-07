@@ -156,6 +156,27 @@ class TestWatchSinfoDenied:
         out = " ".join(result.output.split())
         assert "'sinfo' is denied to your user on cluster 'local'" in out
 
+    def test_watch_resources_local_denied_names_default_cluster(self) -> None:
+        """A local cluster picked by default_cluster is named, not 'local'."""
+        import srunx.common.config as _cfg
+        from srunx.common import paths
+
+        path = paths.user_config_path()
+        text = path.read_text().replace(
+            'default_cluster = "local"', 'default_cluster = "head"'
+        )
+        path.write_text(text.replace("[clusters.local]", "[clusters.head]"))
+        _cfg.clear_settings_cache()
+        with patch(
+            "subprocess.run",
+            side_effect=PermissionError(13, "Permission denied", "sinfo"),
+        ):
+            result = CliRunner().invoke(app, ["watch", "resources", "--min-gpus", "1"])
+        assert result.exit_code == 1
+        out = " ".join(result.output.split())
+        assert "'sinfo' is denied to your user on cluster 'head'" in out
+        assert "cluster: head" in out  # banner names it too
+
     def test_watch_cluster_denied_exits_1_with_include_hint(self) -> None:
         from contextlib import contextmanager
 
