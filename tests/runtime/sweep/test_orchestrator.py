@@ -927,3 +927,135 @@ class TestInterruptDrainsPendingOnly:
         assert row["cells_completed"] == 1
         assert row["cells_cancelled"] == 1  # the pending cell was drained
         assert row["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Run lock ownership (issue #271)
+# ---------------------------------------------------------------------------
+
+
+def _sweep_orphaned(sweep_run_id: int) -> bool | None:
+    from srunx.mcp.tools.workflow_runs import _orphaned
+
+    conn = open_connection()
+    try:
+        return _orphaned(conn, "sweep", sweep_run_id)
+    finally:
+        conn.close()
+
+
+class TestRunOwnsTheSweep:
+    """``run()`` (the CLI path) owns the sweep it materializes."""
+
+    def test_lock_held_while_cells_run_and_freed_once_final(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        orch = _build_orchestrator(tmp_path, matrix={"lr": [0.1, 0.01]})
+        during: list[tuple[bool | None, bool | None]] = []
+
+        def fake_run_cell_sync(self: SweepOrchestrator, cell: CellSpec) -> None:
+            assert self._sweep_run_id is not None
+            during.append(
+                (
+                    is_run_lock_held("sweep", self._sweep_run_id),
+                    _sweep_orphaned(self._sweep_run_id),
+                )
+            )
+            _simulate_cell(cell.workflow_run_id, final_status="completed")
+
+        monkeypatch.setattr(SweepOrchestrator, "_run_cell_sync", fake_run_cell_sync)
+
+        sweep = orch.run()
+
+        assert sweep.id is not None
+        assert during == [(True, False), (True, False)]
+        assert _read_sweep(sweep.id)["status"] == "completed"
+        assert is_run_lock_held("sweep", sweep.id) is False
+        assert _sweep_orphaned(sweep.id) is False
+
+    def test_failed_cells_end_failed_with_the_lock_free(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        orch = _build_orchestrator(tmp_path, matrix={"lr": [0.1, 0.01]})
+        monkeypatch.setattr(
+            SweepOrchestrator,
+            "_run_cell_sync",
+            lambda self, cell: _simulate_cell(
+                cell.workflow_run_id, final_status="failed", error="boom"
+            ),
+        )
+
+        sweep = orch.run()
+
+        assert sweep.id is not None
+        assert _read_sweep(sweep.id)["status"] == "failed"
+        assert is_run_lock_held("sweep", sweep.id) is False
+        assert _sweep_orphaned(sweep.id) is False
+
+    def test_crash_finalizes_failed_before_release(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        orch = _build_orchestrator(tmp_path, matrix={"lr": [0.1, 0.01]})
+
+        async def crash(self: SweepOrchestrator, sweep_run_id: int) -> Any:
+            raise RuntimeError("orchestrator crashed")
+
+        monkeypatch.setattr(SweepOrchestrator, "arun_from_materialized", crash)
+
+        with pytest.raises(RuntimeError, match="orchestrator crashed"):
+            orch.run()
+
+        sweep_id = orch._sweep_run_id
+        assert sweep_id is not None
+        row = _read_sweep(sweep_id)
+        assert row["status"] == "failed"
+        assert row["cells_pending"] == 0
+        assert is_run_lock_held("sweep", sweep_id) is False
+        assert _sweep_orphaned(sweep_id) is False
+
+    def test_cancelled_sweep_ends_cancelled_with_the_lock_free(
+        self,
+        isolated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from srunx.runtime.workflow.run_lock import is_run_lock_held
+
+        orch = _build_orchestrator(tmp_path, matrix={"lr": [0.1, 0.01]}, max_parallel=1)
+
+        def cancel_on_first(self: SweepOrchestrator, cell: CellSpec) -> None:
+            self.request_cancel()  # drain the pending cell (first Ctrl+C)
+            _simulate_cell(cell.workflow_run_id, final_status="cancelled")
+
+        monkeypatch.setattr(SweepOrchestrator, "_run_cell_sync", cancel_on_first)
+
+        sweep = orch.run()
+
+        assert sweep.id is not None
+        assert _read_sweep(sweep.id)["status"] == "cancelled"
+        assert is_run_lock_held("sweep", sweep.id) is False
+        assert _sweep_orphaned(sweep.id) is False
+
+    def test_dead_owner_reads_as_orphaned(
+        self, isolated_db: Path, tmp_path: Path
+    ) -> None:
+        orch = _build_orchestrator(tmp_path, matrix={"lr": [0.1, 0.01]})
+        sweep_id, lock = orch.materialize_owned()
+        assert _sweep_orphaned(sweep_id) is False
+        lock.release()  # the owning process died before the sweep finished
+        assert _sweep_orphaned(sweep_id) is True

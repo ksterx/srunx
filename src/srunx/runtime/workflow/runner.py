@@ -39,6 +39,12 @@ from srunx.runtime.workflow.loader import (
     _evaluate_variables,
     _find_required_variables,
 )
+from srunx.runtime.workflow.ownership import release_when_final
+from srunx.runtime.workflow.run_lock import (
+    RunLock,
+    acquire_run_lock,
+    run_creation_lock,
+)
 from srunx.runtime.workflow.transitions import _transition_workflow_run
 from srunx.slurm.local import Slurm
 from srunx.slurm.protocols import (
@@ -427,9 +433,12 @@ class WorkflowRunner:
             single_job: Execute only this specific job, ignoring all dependencies
             workflow_run_id: Pre-materialized ``workflow_runs`` row id to
                 attach this run to. When ``None`` (default), the runner
-                creates one itself via ``create_cli_workflow_run``. The
-                sweep orchestrator passes a non-None id so all cells of
-                the sweep share materialised ``workflow_runs`` rows.
+                creates one itself via ``create_cli_workflow_run`` and owns
+                it: the row is created under the run creation lock, the
+                run lock is held while the run executes and released only
+                once the row is final (see
+                :mod:`srunx.runtime.workflow.ownership`). A caller passing
+                an id (sweep cells, MCP) owns the locking itself.
             triggered_by: Origin recorded on the row the runner creates
                 itself (ignored when ``workflow_run_id`` is given).
             control: Optional cooperative cancel. Checked before each
@@ -442,13 +451,69 @@ class WorkflowRunner:
         Returns:
             Dictionary mapping job names to completed Job instances.
         """
+        run_lock: RunLock | None = None
+        if workflow_run_id is None:
+            workflow_run_id, run_lock = self._create_owned_run_row(triggered_by)
+        if run_lock is None or workflow_run_id is None:
+            return self._run_cancellable(
+                from_job, to_job, single_job, workflow_run_id, control
+            )
+        with release_when_final("workflow", workflow_run_id, run_lock):
+            return self._run_cancellable(
+                from_job, to_job, single_job, workflow_run_id, control
+            )
+
+    def _create_owned_run_row(
+        self, triggered_by: "WorkflowRunTriggeredBy"
+    ) -> tuple[int | None, RunLock | None]:
+        """Create this run's ``workflow_runs`` row and take its run lock.
+
+        Persisting the row lets CLI-submitted jobs share the identity model
+        the Web UI uses (``srunx report --workflow`` JOINs jobs to
+        ``workflow_runs``). Best-effort: a DB or lock failure must not block
+        the workflow itself, so the run then goes on without a row, or with
+        an unowned one.
+        """
+        from srunx.observability.storage.cli_helpers import create_cli_workflow_run
+
+        def create() -> int | None:
+            return create_cli_workflow_run(
+                workflow_name=self.workflow.name,
+                args=self.args or None,
+                triggered_by=triggered_by,
+            )
+
+        run_id: int | None = None
+        try:
+            with run_creation_lock():
+                run_id = create()
+                if run_id is None:
+                    return None, None
+                return run_id, acquire_run_lock("workflow", run_id)
+        except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
+            logger.warning(
+                "workflow run {} is not lock-owned: {!r}",
+                run_id if run_id is not None else "(no row yet)",
+                exc,
+            )
+            if run_id is None:
+                run_id = create()
+            return run_id, None
+
+    def _run_cancellable(
+        self,
+        from_job: str | None,
+        to_job: str | None,
+        single_job: str | None,
+        workflow_run_id: int | None,
+        control: RunControl | None,
+    ) -> dict[str, RunnableJobType]:
         try:
             return self._run(
                 from_job,
                 to_job,
                 single_job,
                 workflow_run_id=workflow_run_id,
-                triggered_by=triggered_by,
                 control=control,
             )
         except WorkflowCancelled:
@@ -498,25 +563,11 @@ class WorkflowRunner:
         single_job: str | None,
         *,
         workflow_run_id: int | None,
-        triggered_by: "WorkflowRunTriggeredBy",
         control: RunControl | None,
     ) -> dict[str, RunnableJobType]:
         # Get the jobs to execute based on options
         jobs_to_execute = self._get_jobs_to_execute(from_job, to_job, single_job)
 
-        # Persist a ``workflow_runs`` row so CLI-submitted jobs share
-        # the same identity model the Web UI uses. Without this,
-        # ``srunx report --workflow`` (which JOINs jobs to workflow_runs
-        # on ``workflow_run_id``) returns zero rows for every CLI run.
-        # Best-effort: a DB outage must not block the workflow itself.
-        if workflow_run_id is None:
-            from srunx.observability.storage.cli_helpers import create_cli_workflow_run
-
-            workflow_run_id = create_cli_workflow_run(
-                workflow_name=self.workflow.name,
-                args=self.args or None,
-                triggered_by=triggered_by,
-            )
         if workflow_run_id is not None:
             # Flip from the default ``pending`` to ``running`` up-front so
             # ``workflow_runs`` reflects the live state; the final
