@@ -2,13 +2,13 @@
 
 Phase 2 Step 4 of the SSH sweep integration. Verifies that the pool:
 
-* Reuses free clients on sequential leases.
-* Bounds concurrent leases to ``size`` and serializes extras.
+* Reuses free clients on sequential checkouts.
+* Bounds concurrent checkouts to ``size`` and serializes extras.
 * Drops broken clients instead of returning them to the free queue.
-* Preserves the single-flight ``_io_lock`` contract of the shared
-  client under concurrent executor invocations.
+* Checks a client out per remote operation, so more jobs than clients
+  can be monitored at once and a cancel is not starved (#269).
 * Renders SLURM scripts identically to the local :class:`Slurm` executor.
-* Cleans up on ``close`` + re-builds on subsequent ``lease``.
+* Cleans up on ``close`` + re-builds on subsequent checkouts.
 """
 
 from __future__ import annotations
@@ -76,10 +76,10 @@ def _bare_adapter(*, connected: bool = True) -> SlurmSSHClient:
 
 
 class TestPoolBasicLifecycle:
-    def test_lease_reuses_same_adapter_sequentially(
+    def test_checkout_reuses_same_adapter_sequentially(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Sequential leases reuse the same adapter (no session thrash)."""
+        """Sequential checkouts reuse the same adapter (no session thrash)."""
         built: list[SlurmSSHClient] = []
 
         def fake_build(self: SlurmSSHExecutorPool) -> SlurmSSHClient:
@@ -91,12 +91,13 @@ class TestPoolBasicLifecycle:
 
         pool = SlurmSSHExecutorPool(_make_spec(), size=2)
         try:
-            with pool.lease() as e1:
-                assert isinstance(e1, SSHWorkflowJobExecutor)
-                first_client = e1._client
-            with pool.lease() as e2:
-                assert isinstance(e2, SSHWorkflowJobExecutor)
-                assert e2._client is first_client
+            with pool.lease() as executor:
+                assert isinstance(executor, SSHWorkflowJobExecutor)
+            assert built == []  # a lease alone opens no session
+            with pool._checkout() as first_client:
+                pass
+            with pool._checkout() as second_client:
+                assert second_client is first_client
         finally:
             pool.close()
 
@@ -115,15 +116,18 @@ class TestPoolBasicLifecycle:
         monkeypatch.setattr(SlurmSSHExecutorPool, "_build_client", fake_build)
 
         pool = SlurmSSHExecutorPool(_make_spec(), size=2)
-        with pool.lease():
+        with pool._checkout():
             pass  # warm the pool
 
         assert build_count[0] == 1
         pool.close()
 
-        # Post-close lease must raise.
+        # Post-close lease and checkout must raise.
         with pytest.raises(RuntimeError, match="closed"):
             with pool.lease():
+                pass
+        with pytest.raises(RuntimeError, match="closed"):
+            with pool._checkout():
                 pass
 
     def test_close_is_idempotent(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,7 +146,9 @@ class TestPoolBasicLifecycle:
 
 
 class TestPoolConcurrency:
-    def test_bounded_concurrent_leases(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_bounded_concurrent_checkouts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """With ``size=2``, a 3rd thread blocks until one of the first two releases."""
         monkeypatch.setattr(
             SlurmSSHExecutorPool,
@@ -158,7 +164,7 @@ class TestPoolConcurrency:
         third_acquired = threading.Event()
 
         def hold_lease() -> None:
-            with pool.lease():
+            with pool._checkout():
                 with acquired_lock:
                     acquired_count[0] += 1
                     if acquired_count[0] == 2:
@@ -166,7 +172,7 @@ class TestPoolConcurrency:
                 hold_release.wait(timeout=5.0)
 
         def third_lease() -> None:
-            with pool.lease():
+            with pool._checkout():
                 third_acquired.set()
 
         t1 = threading.Thread(target=hold_lease)
@@ -195,7 +201,7 @@ class TestPoolConcurrency:
     def test_broken_adapter_is_discarded_on_release(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A lease that returns a disconnected adapter must drop it + rebuild.
+        """A checkout that returns a disconnected adapter must drop it + rebuild.
 
         Breaks the lease *during* its usage so the release-time health
         check fails, then asserts the next lease mints a fresh adapter
@@ -212,19 +218,17 @@ class TestPoolConcurrency:
 
         pool = SlurmSSHExecutorPool(_make_spec(), size=1)
 
-        # First lease — break the session so the release health check
+        # First checkout — break the session so the release health check
         # treats the client as unhealthy and drops it.
-        with pool.lease() as executor:
-            assert isinstance(executor, SSHWorkflowJobExecutor)
-            assert executor._client._client.connection.ssh_client is not None
-            executor._client._client.connection.ssh_client.get_transport.return_value.is_active.return_value = False
+        with pool._checkout() as client:
+            assert client._client.connection.ssh_client is not None
+            client._client.connection.ssh_client.get_transport.return_value.is_active.return_value = False
 
-        # Created counter must have been decremented; next lease mints anew.
+        # Created counter must have been decremented; next checkout mints anew.
         assert pool._created == 0
 
-        with pool.lease() as executor:
-            assert isinstance(executor, SSHWorkflowJobExecutor)
-            assert executor._client is not built[0]
+        with pool._checkout() as client:
+            assert client is not built[0]
             # Keep it healthy so release returns it cleanly.
 
         # Capacity bookkeeping: _created stays ≤ size.
@@ -232,62 +236,6 @@ class TestPoolConcurrency:
         assert len(built) == 2  # fresh build happened after the broken drop
 
         pool.close()
-
-    def test_io_lock_serializes_under_concurrent_runs(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Concurrent ``executor.run`` calls on the SAME adapter must serialize.
-
-        Models the shared-adapter code path: the pool hands out the same
-        adapter to two threads in succession, and the RLock protects the
-        SSH session from interleaving. We assert that no two threads hold
-        the lock simultaneously.
-        """
-        shared = _bare_adapter()
-        in_flight = [0]
-        max_in_flight = [0]
-        lock_probe = threading.Lock()
-
-        def fake_run(
-            job: Job,
-            *,
-            workflow_name: str | None = None,
-            workflow_run_id: int | None = None,
-            submission_context: object = None,
-        ) -> Job:
-            # Simulate the real ``SlurmSSHClient.run`` wrapping the work
-            # inside ``self._io_lock``.
-            with shared._io_lock:
-                with lock_probe:
-                    in_flight[0] += 1
-                    max_in_flight[0] = max(max_in_flight[0], in_flight[0])
-                time.sleep(0.05)
-                with lock_probe:
-                    in_flight[0] -= 1
-            job.status = JobStatus.COMPLETED
-            return job
-
-        shared.run = fake_run  # type: ignore[method-assign,assignment]
-
-        executor = SSHWorkflowJobExecutor(shared)
-
-        threads: list[threading.Thread] = []
-        for i in range(4):
-            job = Job(
-                name=f"t{i}",
-                command=["echo", "hi"],
-                log_dir="",
-                work_dir="",
-            )
-            t = threading.Thread(target=executor.run, args=(job,))
-            threads.append(t)
-
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=3.0)
-
-        assert max_in_flight[0] == 1, "_io_lock must serialize run calls"
 
 
 class TestRenderParity:
@@ -356,3 +304,244 @@ class TestRenderParity:
         assert result.status == JobStatus.COMPLETED
         assert "script" in captured
         assert captured["script"] == expected
+
+
+class _FakeCluster:
+    """Remote SLURM shared by every pooled client of one test.
+
+    Jobs stay ``RUNNING`` until ``release_after`` jobs were submitted (or
+    the job is scancelled), so a test can require several jobs to be
+    monitored at the same time.
+    """
+
+    def __init__(self, release_after: int) -> None:
+        self.release_after = release_after
+        self.submitted: list[str] = []
+        self.cancelled: list[str] = []
+        self.max_in_flight = 0
+        self._in_flight = 0
+        self._lock = threading.Lock()
+
+    def _operation(self) -> None:
+        """Count the operations running at once."""
+        with self._lock:
+            self._in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self._in_flight)
+        time.sleep(0.005)
+        with self._lock:
+            self._in_flight -= 1
+
+    def submit(self, script_content: str, **_kwargs: object) -> MagicMock:
+        self._operation()
+        with self._lock:
+            job_id = str(100 + len(self.submitted))
+            self.submitted.append(job_id)
+        result = MagicMock()
+        result.job_id = job_id
+        return result
+
+    def status(self, job_id: str) -> str:
+        self._operation()
+        with self._lock:
+            if job_id in self.cancelled:
+                return "CANCELLED"
+            if len(self.submitted) >= self.release_after:
+                return "COMPLETED"
+            return "RUNNING"
+
+    def command(self, cmd: str) -> tuple[str, str, int]:
+        assert cmd.startswith("scancel ")
+        with self._lock:
+            self.cancelled.append(cmd.split()[-1])
+        return "", "", 0
+
+
+@pytest.fixture
+def fake_cluster(monkeypatch: pytest.MonkeyPatch) -> _FakeCluster:
+    """Pool clients talk to one :class:`_FakeCluster`; polls are fast."""
+    cluster = _FakeCluster(release_after=1)
+
+    def build(self: SlurmSSHExecutorPool) -> SlurmSSHClient:
+        adapter = _bare_adapter()
+        adapter._client.slurm.submit_sbatch_job = cluster.submit
+        adapter._client.slurm.get_job_status = cluster.status
+        adapter._client.slurm.execute_slurm_command = cluster.command
+        return adapter
+
+    monkeypatch.setattr(SlurmSSHExecutorPool, "_build_client", build)
+    monkeypatch.setattr("srunx.slurm.clients.ssh.MONITOR_POLL_INTERVAL", 0.01)
+    # A starved monitor must not hang the suite.
+    monkeypatch.setenv("SRUNX_SSH_MONITOR_TIMEOUT", "5")
+    monkeypatch.setattr(
+        SlurmSSHClient, "_record_job_submission", staticmethod(lambda *a, **k: None)
+    )
+    monkeypatch.setattr(SlurmSSHClient, "_record_completion_safe", lambda *a, **k: None)
+    return cluster
+
+
+def _job(name: str, tmp_path: Path) -> Job:
+    return Job(
+        name=name,
+        command=["echo", name],
+        log_dir=str(tmp_path / "logs"),
+        work_dir=str(tmp_path),
+    )
+
+
+class TestPoolStarvation:
+    """#269: a job holds a pooled client only per remote operation."""
+
+    def test_more_monitored_jobs_than_clients_all_complete(
+        self, fake_cluster: _FakeCluster, tmp_path: Path
+    ) -> None:
+        """Six jobs monitored at once share a pool of two clients.
+
+        Every job stays RUNNING until all six were submitted, so a job
+        that held its client while monitoring would starve the others
+        until the lease timeout fails them.
+        """
+        fake_cluster.release_after = 6
+        pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
+        jobs = [_job(f"j{i}", tmp_path) for i in range(6)]
+        errors: list[BaseException] = []
+
+        def run(job: Job) -> None:
+            try:
+                with pool.lease() as executor:
+                    executor.run(job)
+            except BaseException as exc:  # noqa: BLE001 — reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+        finally:
+            pool.close()
+
+        assert errors == []
+        assert [job.status for job in jobs] == [JobStatus.COMPLETED] * 6
+        assert len(fake_cluster.submitted) == 6
+        # The pool still bounds the sessions and the operations in flight.
+        assert fake_cluster.max_in_flight <= 2
+
+    def test_cancel_is_prompt_while_every_client_monitors(
+        self, fake_cluster: _FakeCluster, tmp_path: Path
+    ) -> None:
+        """A cancel gets a client while the pool's only client's job runs."""
+        fake_cluster.release_after = 99  # runs until scancelled
+        pool = SlurmSSHExecutorPool(_make_spec(), size=1, lease_timeout=0.5)
+        job = _job("long", tmp_path)
+        outcome: list[BaseException | None] = []
+
+        def run() -> None:
+            try:
+                with pool.lease() as executor:
+                    executor.run(job)
+                outcome.append(None)
+            except BaseException as exc:  # noqa: BLE001 — asserted below
+                outcome.append(exc)
+
+        t = threading.Thread(target=run)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not fake_cluster.submitted and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert fake_cluster.submitted, "job was never submitted"
+            time.sleep(0.05)  # the job is now in its monitor loop
+
+            with pool.lease() as executor:
+                executor.cancel(fake_cluster.submitted[0])
+            t.join(timeout=5.0)
+        finally:
+            pool.close()
+
+        assert fake_cluster.cancelled == [fake_cluster.submitted[0]]
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], RuntimeError)
+        assert "CANCELLED" in str(outcome[0])
+
+    def test_busy_pool_skips_a_poll_instead_of_failing_the_job(
+        self,
+        fake_cluster: _FakeCluster,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A poll that finds no free client waits for the next poll.
+
+        The job is already on the cluster: failing it would make the
+        runner retry (resubmit) a job that is still running.
+        """
+        monkeypatch.setattr("srunx.slurm.clients.ssh.MONITOR_POLL_INTERVAL", 0.05)
+        skipped: list[str] = []
+        poll = SSHWorkflowJobExecutor._poll_status
+
+        def recording_poll(self: SSHWorkflowJobExecutor, job_id: str) -> str | None:
+            status = poll(self, job_id)
+            if status is None:
+                skipped.append(job_id)
+            return status
+
+        monkeypatch.setattr(SSHWorkflowJobExecutor, "_poll_status", recording_poll)
+        fake_cluster.release_after = 99
+        pool = SlurmSSHExecutorPool(_make_spec(), size=1, lease_timeout=0.1)
+        job = _job("held", tmp_path)
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                with pool.lease() as executor:
+                    executor.run(job)
+            except BaseException as exc:  # noqa: BLE001 — asserted below
+                errors.append(exc)
+
+        t = threading.Thread(target=run)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not fake_cluster.submitted and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert fake_cluster.submitted, "job was never submitted"
+
+            # Hold the only client across several lease timeouts.
+            with pool._checkout():
+                time.sleep(0.5)
+                fake_cluster.release_after = 1
+            t.join(timeout=5.0)
+        finally:
+            pool.close()
+
+        assert errors == []
+        assert skipped, "no poll waited out the lease timeout"
+        assert job.status == JobStatus.COMPLETED
+
+    def test_closed_pool_fails_the_monitor(
+        self, fake_cluster: _FakeCluster, tmp_path: Path
+    ) -> None:
+        """Closing the pool under a monitored job fails it at the next poll."""
+        fake_cluster.release_after = 99
+        pool = SlurmSSHExecutorPool(_make_spec(), size=1, lease_timeout=0.5)
+        job = _job("orphan", tmp_path)
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                with pool.lease() as executor:
+                    executor.run(job)
+            except BaseException as exc:  # noqa: BLE001 — asserted below
+                errors.append(exc)
+
+        t = threading.Thread(target=run)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        while not fake_cluster.submitted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        pool.close()
+        t.join(timeout=5.0)
+
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+        assert "closed" in str(errors[0])
