@@ -371,3 +371,27 @@ def test_flow_run_rsync_failure_aborts_workflow(
     # The runner must NOT have started submitting jobs after the
     # sync failure.
     executor.run.assert_not_called()
+
+
+def test_flow_run_refuses_a_gitignored_in_place_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_repo
+) -> None:
+    """#266: the mount sync skips git-ignored files, so the job would run a
+    stale remote copy. Refused before any sync or submission, exit 2."""
+    mount_local = make_repo(tmp_path / "ml-project", ["local.sbatch"], "local.sbatch\n")
+    script = mount_local / "local.sbatch"
+    yaml_path = tmp_path / "wf.yaml"
+    _write_workflow(yaml_path, ("step1", str(script)))
+
+    profile = _stub_profile(tmp_path, mount_local=mount_local, remote="/r/ml")
+    executor = _patch_workflow_transport(monkeypatch, profile)
+    rsync = MagicMock()
+    monkeypatch.setattr("srunx.sync.service.sync_mount_by_name", rsync)
+
+    result = CliRunner().invoke(
+        app, ["flow", "run", str(yaml_path), "--cluster", "ml-cluster"]
+    )
+
+    assert result.exit_code == 2, result.stdout + result.stderr
+    rsync.assert_not_called()
+    executor.run.assert_not_called()

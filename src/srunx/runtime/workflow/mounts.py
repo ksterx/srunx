@@ -105,8 +105,25 @@ def touched_mounts(
     else:
         from srunx.runtime.submission_plan import collect_touched_mounts
 
-        mounts = collect_touched_mounts(workflow_for_mounts, profile)
+        with _git_failure_as_mount_error():
+            mounts = collect_touched_mounts(workflow_for_mounts, profile)
     return _in_lock_order(profile, mounts)
+
+
+@contextlib.contextmanager
+def _git_failure_as_mount_error() -> Iterator[None]:
+    """A git failure while checking for git-ignored job scripts (#266).
+
+    Raised while collecting mounts, before any sync, so it is reported like a
+    sync failure. A git-ignored in-place script itself raises
+    ``GitIgnoredScriptError``, a ``WorkflowValidationError``, unchanged.
+    """
+    from srunx.sync.gitignore import GitIgnoreError
+
+    try:
+        yield
+    except GitIgnoreError as exc:
+        raise WorkflowMountError(str(exc)) from exc
 
 
 @contextlib.contextmanager
@@ -199,4 +216,5 @@ def sweep_locked_mounts(
     profile = _profile_for(rt)
     if profile is None:
         return []
-    return collect_touched_mounts_across_cells(yaml_file, None, cell_args, profile)
+    with _git_failure_as_mount_error():
+        return collect_touched_mounts_across_cells(yaml_file, None, cell_args, profile)

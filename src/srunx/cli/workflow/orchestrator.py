@@ -31,6 +31,7 @@ from srunx.common.config import get_config
 from srunx.common.exceptions import WorkflowValidationError
 from srunx.common.logging import configure_workflow_logging, get_logger
 from srunx.domain import Job, ShellJob
+from srunx.runtime.submission_plan import GitIgnoredScriptError
 from srunx.runtime.sweep.expand import parse_arg_flags, parse_sweep_flags
 from srunx.runtime.workflow.mounts import (
     in_place_context,
@@ -379,6 +380,10 @@ def _execute_workflow(
                 else:
                     logger.info(f"  {task_name}: {job_result}")
 
+    except GitIgnoredScriptError as e:
+        # A usage error, like ``srunx sbatch`` on the same script (exit 2).
+        logger.error(f"❌ {e}")
+        sys.exit(2)
     except WorkflowValidationError as e:
         logger.error(f"❌ Workflow validation error: {e}")
         sys.exit(1)
