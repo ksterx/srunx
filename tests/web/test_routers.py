@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1269,11 +1269,13 @@ class TestWorkflowsRouter:
         assert updated is not None
         assert updated.status == "cancelled"
 
-    def test_cancel_run_skips_job_on_another_cluster(
+    def test_cancel_run_cancels_job_on_its_own_cluster(
         self, client: TestClient, mock_adapter: MagicMock
     ) -> None:
-        """The adapter is the selected cluster; a job recorded on another
-        one is reported, not scancelled there."""
+        """The UI's selected cluster is not where every job runs: a job
+        recorded on another cluster is cancelled through that cluster's
+        adapter, never through the selected one (the same id there may be an
+        unrelated job)."""
         from srunx.observability.storage.connection import open_connection
         from srunx.observability.storage.repositories.jobs import JobRepository
         from srunx.observability.storage.repositories.workflow_runs import (
@@ -1302,10 +1304,14 @@ class TestWorkflowsRouter:
         finally:
             conn.close()
 
-        resp = client.post(f"/api/workflows/runs/{run_id}/cancel")
+        other = MagicMock()
+        with patch("srunx.web.deps.adapter_for", return_value=other) as af:
+            resp = client.post(f"/api/workflows/runs/{run_id}/cancel")
         assert resp.status_code == 200, resp.text
+        af.assert_called_once_with("other")
+        other.cancel_job.assert_called_once_with("48213")
         mock_adapter.cancel_job.assert_not_called()
-        assert any("ssh:other" in w for w in resp.json()["warnings"])
+        assert "warnings" not in resp.json()
 
     def test_cancel_run_not_found(self, client: TestClient) -> None:
         resp = client.post("/api/workflows/runs/nonexistent/cancel")
