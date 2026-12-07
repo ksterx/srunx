@@ -69,8 +69,9 @@ single directory.
 **Git snapshots** — for reproducible jobs  
 `sbatch --snapshot` pushes a commit to a bare repo on the cluster and checks it
 out as a read-only tree, so later syncs cannot change the code under pending or
-requeued jobs. Each submission writes a lease file; `snapshot prune` deletes
-only trees that no job can still use. The logic lives in `srunx.snapshot`.
+requeued jobs. Each submission writes a lease file (`snapshot lease` writes one
+for a job submitted with plain `sbatch`); `snapshot prune` deletes only trees
+that no job can still use. The logic lives in `srunx.snapshot`.
 
 ## Web UI Architecture
 

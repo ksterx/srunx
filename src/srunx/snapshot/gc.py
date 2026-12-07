@@ -134,6 +134,7 @@ def list_as_json(inventory: Inventory, jobs: JobStateReport) -> dict[str, Any]:
                         "job_id": lease.job_id,
                         "profile": lease.profile,
                         "cluster": lease.cluster,
+                        "source": lease.source,
                         "created_at": lease.created_at,
                         "bound_at": lease.bound_at,
                         "mtime": rec.mtime,
