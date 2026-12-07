@@ -452,6 +452,20 @@ class TestSinfoDenied:
             result = get_resources(partition=partition, cluster="prod")
         self._assert_denied(result, "prod")
 
+    def test_get_resources_ssh_node_query_denied_after_listing(self):
+        from srunx.slurm.clients._ssh_resources import list_partition_resources
+        from tests.slurm.clients.test__ssh_resources import list_ok_nodes_denied
+
+        rt = MagicMock()
+        rt.transport_type = "ssh"
+        fake = list_ok_nodes_denied()
+        rt.job_ops.get_resources.side_effect = lambda p=None: list_partition_resources(
+            fake, p
+        )
+        with patch("srunx.mcp.tools.resources.mcp_transport", _fake_transport(rt)):
+            result = get_resources(cluster="prod")
+        self._assert_denied(result, "prod")
+
     def test_get_resources_local(self):
         with (
             patch(

@@ -302,3 +302,18 @@ class TestResourcesSectionSinfoDenied:
         with pytest.raises(SchedulerCommandDeniedError):
             reporter.run()
         reporter.scheduler.start.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "method", ["_get_job_stats", "_get_user_stats", "_get_running_jobs"]
+    )
+    def test_denied_queue_is_not_reported_as_zero_jobs(self, method) -> None:
+        """A denied command must not turn into an empty / zero section."""
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        reporter = self._reporter()
+        reporter.config.user = "alice"
+        reporter.client.queue.side_effect = SchedulerCommandDeniedError(  # type: ignore[attr-defined]
+            "squeue", cluster="prod"
+        )
+        with pytest.raises(SchedulerCommandDeniedError):
+            getattr(reporter, method)()

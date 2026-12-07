@@ -240,6 +240,9 @@ class ScheduledReporter:
         try:
             # Get all jobs in queue
             all_jobs = self.client.queue()
+        except SchedulerCommandDeniedError:
+            # A denied command is not "no jobs"; let the report fail.
+            raise
         except (RuntimeError, ValueError, ConnectionError, OSError) as e:
             logger.warning(f"Failed to retrieve job queue: {e}")
             return JobStats(
@@ -440,6 +443,9 @@ class ScheduledReporter:
         try:
             # Get user's jobs
             user_jobs = self.client.queue(user=target_user) if target_user else []
+        except SchedulerCommandDeniedError:
+            # A denied command is not "no jobs"; let the report fail.
+            raise
         except (RuntimeError, ValueError, ConnectionError, OSError) as e:
             logger.warning(f"Failed to retrieve user jobs for {target_user}: {e}")
             return JobStats(
@@ -534,6 +540,9 @@ class ScheduledReporter:
             logger.info(f"Returning {len(running_jobs)} running jobs for report")
             return running_jobs
 
+        except SchedulerCommandDeniedError:
+            # A denied command is not "no jobs"; let the report fail.
+            raise
         except (RuntimeError, ValueError, ConnectionError, OSError) as e:
             logger.warning(f"Failed to retrieve job list: {e}")
             return []
