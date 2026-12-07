@@ -11,6 +11,7 @@ This replaces the dual-write helpers that lived inside
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from srunx.common.logging import get_logger
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
         TransportType,
         WorkflowRunTriggeredBy,
     )
+    from srunx.slurm.protocols import JobSnapshot
 
 logger = get_logger(__name__)
 
@@ -221,6 +223,78 @@ def record_completion(
                 )
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.debug(f"record_completion failed: {exc}")
+
+
+def record_refreshed_states(
+    scheduler_key: str, snapshots: dict[str, JobSnapshot]
+) -> None:
+    """Store states that ``srunx history`` read from the scheduler.
+
+    Updates the ``jobs`` row (status, start / end, duration) and appends a
+    ``cli_monitor`` transition when the status changed. A job with an open
+    watch gets only the ``jobs`` update: the watch's notification is emitted
+    by the poller when it sees a transition, and a transition written here
+    would make it see none. ``UNKNOWN`` is never stored.
+
+    Best-effort like the other recorders: errors are logged at debug.
+    """
+    try:
+        from srunx.observability.storage.connection import (
+            initialized_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.observability.storage.repositories.watches import WatchRepository
+
+        with initialized_connection() as conn:
+            jobs = JobRepository(conn)
+            transitions = JobStateTransitionRepository(conn)
+            watches = WatchRepository(conn)
+            with transaction(conn, "IMMEDIATE"):
+                for job_id, snap in snapshots.items():
+                    if snap.status == "UNKNOWN":
+                        continue
+                    if jobs.get(job_id, scheduler_key=scheduler_key) is None:
+                        continue
+                    latest = transitions.latest_for_job(
+                        job_id, scheduler_key=scheduler_key
+                    )
+                    latest_status = latest.to_status if latest is not None else None
+                    watched = bool(
+                        watches.list_by_target("job", f"job:{scheduler_key}:{job_id}")
+                    )
+                    if latest_status != snap.status and not watched:
+                        transitions.insert(
+                            job_id=job_id,
+                            from_status=latest_status,
+                            to_status=snap.status,
+                            source="cli_monitor",
+                            scheduler_key=scheduler_key,
+                        )
+                    jobs.update_status(
+                        job_id,
+                        snap.status,
+                        scheduler_key=scheduler_key,
+                        started_at=_utc_iso(snap.started_at),
+                        completed_at=_utc_iso(snap.completed_at),
+                        duration_secs=snap.duration_secs,
+                    )
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug(f"record_refreshed_states failed: {exc}")
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    """``now_iso``'s format (UTC, ``Z``); a naive value is taken as UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return (
+        value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    )
 
 
 def record_job_metadata(

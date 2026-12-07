@@ -236,3 +236,67 @@ class TestRecordJobMetadata:
             "srunx.observability.storage.connection.initialized_connection", boom
         )
         record_job_metadata("1", {"array": True}, scheduler_key="local")  # no raise
+
+
+class TestRecordRefreshedStates:
+    """``srunx history`` refresh write-back (#257)."""
+
+    @staticmethod
+    def _latest(job_id: str):
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.job_state_transitions import (
+            JobStateTransitionRepository,
+        )
+
+        with initialized_connection() as conn:
+            return JobStateTransitionRepository(conn).latest_for_job(
+                job_id, scheduler_key="local"
+            )
+
+    def test_updates_row_and_appends_cli_monitor_transition(self, _isolated_db):
+        from datetime import UTC, datetime
+
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 5))
+        end = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+        record_refreshed_states(
+            "local",
+            {"5": JobSnapshot(status="FAILED", completed_at=end, duration_secs=42)},
+        )
+
+        row = list_recent_jobs(job_ids=["5"])[0]
+        assert row["status"] == "FAILED"
+        assert row["duration_seconds"] == 42
+        assert row["completed_at"] == "2026-12-01T10:00:00.000Z"
+        latest = self._latest("5")
+        assert latest is not None
+        assert (latest.to_status, latest.source) == ("FAILED", "cli_monitor")
+
+    def test_unknown_and_unrecorded_ids_are_ignored(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 6))
+        record_refreshed_states(
+            "local",
+            {"6": JobSnapshot(status="UNKNOWN"), "999": JobSnapshot(status="RUNNING")},
+        )
+        assert list_recent_jobs(job_ids=["6"])[0]["status"] == "PENDING"
+        assert list_recent_jobs(job_ids=["999"]) == []
+
+    def test_open_watch_gets_no_transition(self, _isolated_db):
+        from srunx.observability.storage.cli_helpers import record_refreshed_states
+        from srunx.observability.storage.connection import initialized_connection
+        from srunx.observability.storage.repositories.watches import WatchRepository
+        from srunx.slurm.protocols import JobSnapshot
+
+        record_submission_from_job(_make_job("a", 7))
+        with initialized_connection() as conn:
+            WatchRepository(conn).create(kind="job", target_ref="job:local:7")
+        record_refreshed_states("local", {"7": JobSnapshot(status="COMPLETED")})
+
+        assert list_recent_jobs(job_ids=["7"])[0]["status"] == "COMPLETED"
+        latest = self._latest("7")
+        assert latest is not None and latest.to_status == "PENDING"
