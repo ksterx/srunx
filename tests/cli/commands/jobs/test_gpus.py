@@ -442,3 +442,62 @@ class TestGpusSshParity:
         mock_monitor_class.assert_called_once_with(
             min_gpus=0, partition=None, source=None
         )
+
+
+def _denied_ssh_handle(profile: str = "prod"):
+    """A transport whose real SSH adapter gets the shell's sinfo denial."""
+    import threading
+
+    from srunx.slurm.clients.ssh import SlurmSSHClient
+    from srunx.transport.registry import TransportHandle
+
+    adapter = object.__new__(SlurmSSHClient)
+    adapter._profile_name = profile
+    adapter._io_lock = threading.RLock()
+    adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+    adapter._client = MagicMock()
+    adapter._client.slurm.execute_slurm_command.return_value = (
+        "",
+        "bash: line 1: /usr/bin/sinfo: Permission denied\n",
+        126,
+    )
+    return TransportHandle(
+        scheduler_key=f"ssh:{profile}",
+        profile_name=profile,
+        transport_type="ssh",
+        job_ops=adapter,
+        queue_client=adapter,
+        executor_factory=MagicMock(),
+        submission_context=None,
+    )
+
+
+class TestGpusSinfoDenied:
+    """#256: a cluster that denies sinfo fails with a clear message."""
+
+    @pytest.mark.parametrize("partition", [[], ["--partition", "gpu"]])
+    def test_ssh_denied_names_command_and_cluster(self, runner, partition):
+        with patch(
+            "srunx.transport.registry._build_ssh_handle",
+            return_value=(_denied_ssh_handle(), None),
+        ):
+            result = runner.invoke(app, ["gpus", "--cluster", "prod", *partition])
+
+        assert result.exit_code == 1
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        out = " ".join(result.stdout.split())
+        assert "'sinfo' is denied to your user on cluster 'prod'" in out
+        assert "/usr/bin/sinfo: Permission denied" in out
+        assert "squeue- and sacct-based commands still work" in out
+        assert "Traceback" not in result.stdout
+
+    def test_local_denied_names_local_cluster(self, runner):
+        with patch(
+            "subprocess.run",
+            side_effect=PermissionError(13, "Permission denied", "sinfo"),
+        ):
+            result = runner.invoke(app, ["gpus", "--cluster", "local"])
+
+        assert result.exit_code == 1
+        out = " ".join(result.stdout.split())
+        assert "'sinfo' is denied to your user on cluster 'local'" in out

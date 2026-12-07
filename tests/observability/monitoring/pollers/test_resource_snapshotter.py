@@ -203,6 +203,83 @@ class TestFailurePropagation:
         assert _all_rows(conn) == []
 
 
+class TestSinfoDenied:
+    """#256: a cluster that denies sinfo must not crash or spam the poller."""
+
+    @staticmethod
+    def _denied():
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        return SchedulerCommandDeniedError(
+            "sinfo", cluster="prod", detail="/usr/bin/sinfo: Permission denied"
+        )
+
+    @staticmethod
+    def _capture() -> tuple[list[str], int]:
+        from loguru import logger
+
+        messages: list[str] = []
+        sink = logger.add(
+            lambda m: messages.append(m.record["level"].name + " " + str(m)),
+            level="DEBUG",
+        )
+        return messages, sink
+
+    def test_denied_cycles_log_one_warning_and_return(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        from loguru import logger
+
+        conn, db_path = tmp_srunx_db
+        monitor = _StubMonitor(exception=self._denied())
+        poller = ResourceSnapshotter(monitor, db_path=db_path)
+
+        messages, sink = self._capture()
+        try:
+            for _ in range(3):
+                anyio.run(poller.run_cycle)  # does not raise
+        finally:
+            logger.remove(sink)
+
+        assert monitor.calls == 3
+        assert _all_rows(conn) == []
+        warnings = [m for m in messages if m.startswith("WARNING")]
+        assert len(warnings) == 1
+        assert "'sinfo' is denied to your user on cluster 'prod'" in warnings[0]
+
+    def test_warning_rearms_after_a_successful_cycle(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        from loguru import logger
+
+        _, db_path = tmp_srunx_db
+        snapshot = MonitorResourceSnapshot(
+            partition=None,
+            total_gpus=1,
+            gpus_in_use=0,
+            gpus_available=1,
+            jobs_running=0,
+            nodes_total=1,
+            nodes_idle=1,
+            nodes_down=0,
+        )
+        denied = _StubMonitor(exception=self._denied())
+        ok = _StubMonitor(snapshot=snapshot)
+        poller = ResourceSnapshotter(denied, db_path=db_path)
+
+        messages, sink = self._capture()
+        try:
+            anyio.run(poller.run_cycle)
+            poller.resource_monitor = ok
+            anyio.run(poller.run_cycle)
+            poller.resource_monitor = denied
+            anyio.run(poller.run_cycle)
+        finally:
+            logger.remove(sink)
+
+        assert len([m for m in messages if m.startswith("WARNING")]) == 2
+
+
 class TestProtocolShape:
     def test_implements_poller_protocol(self) -> None:
         from srunx.observability.monitoring.pollers.supervisor import Poller

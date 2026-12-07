@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from srunx.common.exceptions import SchedulerCommandDeniedError, denied_reason
+
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
     from srunx.ssh.core.config import MountConfig
@@ -38,7 +40,9 @@ def _run_slurm_cmd(client: SlurmSSHClient, cmd: str) -> str:
     ``client._client.slurm.execute_slurm_command`` (which handles SLURM
     path resolution, environment setup, and login-shell wrapping).
 
-    Raises :class:`RuntimeError` if the command fails.
+    Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
+    when the cluster refuses the command to this user (e.g. ``sinfo`` is
+    not executable), else :class:`RuntimeError` if the command fails.
 
     Runs under the client's ``_io_lock`` so concurrent workflow / sweep
     threads cannot interleave SSH I/O on the shared paramiko session.
@@ -47,6 +51,15 @@ def _run_slurm_cmd(client: SlurmSSHClient, cmd: str) -> str:
         client._ensure_connected()
         stdout, stderr, exit_code = client._client.slurm.execute_slurm_command(cmd)  # noqa: SLF001
     if exit_code != 0:
+        command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
+        # A site wrapper may print its refusal on stdout.
+        reason = denied_reason(command, f"{stdout}\n{stderr}", exit_code)
+        if reason is not None:
+            raise SchedulerCommandDeniedError(
+                command,
+                cluster=client._profile_name,  # noqa: SLF001
+                detail=reason,
+            )
         raise RuntimeError(f"Remote command failed ({exit_code}): {stderr.strip()}")
     return stdout
 

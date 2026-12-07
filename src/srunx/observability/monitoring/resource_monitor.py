@@ -10,6 +10,7 @@ from srunx.observability.monitoring.base import BaseMonitor
 from srunx.observability.monitoring.resource_source import ResourceSource
 from srunx.observability.monitoring.types import MonitorConfig, ResourceSnapshot
 from srunx.slurm.parsing import GPU_TRES_RE
+from srunx.slurm.partitions import run_sinfo_local
 
 
 class ResourceMonitor(BaseMonitor):
@@ -155,28 +156,23 @@ class ResourceMonitor(BaseMonitor):
             Tuple of (nodes_total, nodes_idle, nodes_down, total_gpus).
 
         Raises:
-            SlurmError: If SLURM command fails.
+            SchedulerCommandDeniedError: This user may not run ``sinfo``.
         """
         try:
-            # Build sinfo command
-            cmd = ["sinfo", "-o", "%n %G %T", "--noheader"]
+            args = ["-o", "%n %G %T", "--noheader"]
             if self.partition:
-                cmd.extend(["-p", self.partition])
+                args.extend(["-p", self.partition])
 
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
+            # A denied ``sinfo`` raises SchedulerCommandDeniedError even when
+            # not strict: zeros would read as "no GPUs" on every poll.
+            stdout = run_sinfo_local(args, timeout=30)
 
             nodes_total = 0
             nodes_idle = 0
             nodes_down = 0
             total_gpus = 0
 
-            for line in result.stdout.strip().split("\n"):
+            for line in stdout.strip().split("\n"):
                 if not line.strip():
                     continue
 

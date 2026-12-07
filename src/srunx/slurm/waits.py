@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import anyio
 import anyio.to_thread
 
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.common.logging import get_logger
 from srunx.slurm.protocols import JobSnapshot
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
@@ -57,7 +58,8 @@ async def poll_until[T](
 
     A ``None`` result means "nothing observed yet" and never satisfies *done*.
     The first query's error propagates (a bad cluster or transport should
-    fail at once); an error in a later poll is logged and the wait continues,
+    fail at once), and so does a denied command on any poll (retrying cannot
+    help); another error in a later poll is logged and the wait continues,
     so one SSH hiccup does not end a long wait. On timeout the last observed
     value is returned with ``timed_out=True``.
 
@@ -77,7 +79,7 @@ async def poll_until[T](
         try:
             observed = await anyio.to_thread.run_sync(query)
         except Exception as exc:  # noqa: BLE001 - tolerated after the first poll
-            if first:
+            if first or isinstance(exc, SchedulerCommandDeniedError):
                 raise
             logger.warning("wait poll for {} failed: {}", what, exc)
         else:
