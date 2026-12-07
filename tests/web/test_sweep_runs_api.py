@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from srunx.observability.storage.connection import init_db
 from srunx.web.app import create_app
-from srunx.web.deps import get_adapter
+from srunx.web.deps import get_adapter, get_adapter_or_none
 
 MOUNT = "test-project"
 
@@ -73,6 +73,7 @@ def client(  # type: ignore[misc]
 
     app = create_app()
     app.dependency_overrides[get_adapter] = lambda: mock_adapter
+    app.dependency_overrides[get_adapter_or_none] = lambda: mock_adapter
 
     with patch(
         "srunx.web.services._submission_common.get_current_profile",
@@ -681,6 +682,88 @@ class TestSweepRunsReadAPI:
         assert sweep_row["cells_cancelled"] == 2
         assert sweep_row["cancel_requested_at"] is not None
         assert sorted(cell_statuses) == ["cancelled", "cancelled"]
+
+    def test_cancel_stops_running_cells_and_scancels_their_jobs(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """A Web cancel of a sweep owned by another process stops its running
+        cells (rows move to ``cancelled`` so the owner sees the cancel) and
+        scancels their jobs, not only the pending ones."""
+        from srunx.observability.storage.connection import (
+            open_connection,
+            transaction,
+        )
+        from srunx.observability.storage.repositories.jobs import JobRepository
+        from srunx.runtime.sweep.state_service import WorkflowRunStateService
+
+        sweep_id = self._seed_sweep()
+        running_cell = self._seed_cell(sweep_id, args={"lr": 0.1})
+        self._seed_cell(sweep_id, args={"lr": 0.01})
+
+        conn = open_connection()
+        try:
+            with transaction(conn, "IMMEDIATE"):
+                assert WorkflowRunStateService.update(
+                    conn=conn,
+                    workflow_run_id=running_cell,
+                    from_status="pending",
+                    to_status="running",
+                )
+            JobRepository(conn).record_submission(
+                job_id="555_2",
+                name="train",
+                status="RUNNING",
+                submission_source="web",
+                workflow_run_id=running_cell,
+            )
+        finally:
+            conn.close()
+
+        resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
+        assert resp.status_code == 202, resp.text
+
+        mock_adapter.cancel_job.assert_called_once_with("555_2")
+        conn = open_connection()
+        try:
+            statuses = {
+                r["id"]: r["status"]
+                for r in conn.execute(
+                    "SELECT id, status FROM workflow_runs WHERE sweep_run_id = ?",
+                    (sweep_id,),
+                ).fetchall()
+            }
+            sweep_status = conn.execute(
+                "SELECT status FROM sweep_runs WHERE id = ?", (sweep_id,)
+            ).fetchone()["status"]
+        finally:
+            conn.close()
+        assert set(statuses.values()) == {"cancelled"}
+        assert sweep_status == "cancelled"
+        assert resp.json()["status"] == "cancelled"
+
+    def test_cancel_in_process_sweep_stops_running_cells(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        """With the orchestrator in this process the route signals every
+        running cell (``request_cancel_all``), not only the pending drain."""
+        sweep_id = self._seed_sweep()
+        orch = MagicMock()
+        with patch(
+            "srunx.runtime.sweep.orchestrator.get_active_orchestrator",
+            return_value=orch,
+        ):
+            resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
+        assert resp.status_code == 202, resp.text
+        orch.request_cancel_all.assert_called_once_with()
+        orch.request_cancel.assert_not_called()
+
+    def test_cancel_terminal_sweep_is_422(self, client: TestClient) -> None:
+        sweep_id = self._seed_sweep()
+        self._seed_cell(sweep_id, args={"lr": 0.1})
+        self._seed_cell(sweep_id, args={"lr": 0.01})
+        assert client.post(f"/api/sweep_runs/{sweep_id}/cancel").status_code == 202
+        resp = client.post(f"/api/sweep_runs/{sweep_id}/cancel")
+        assert resp.status_code == 422, resp.text
 
     def test_cancel_404(self, client: TestClient) -> None:
         resp = client.post("/api/sweep_runs/424242/cancel")
