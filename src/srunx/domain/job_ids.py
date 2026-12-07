@@ -54,3 +54,19 @@ def is_array_range(job_id: str) -> bool:
     """True for a range row such as ``123_[1-5]``."""
     task = array_task(job_id)
     return task is not None and task.startswith("[")
+
+
+_RANGE_ELEMENT_RE = re.compile(r"(\d+)(?:-(\d+))?")
+
+
+def is_well_formed_task_range(task: str) -> bool:
+    """True for ``[1-3]`` / ``[1,4-6]``: comma-separated ids or ``start-end`` with start <= end."""
+    if not (task.startswith("[") and task.endswith("]")):
+        return False
+    for element in task[1:-1].split(","):
+        match = _RANGE_ELEMENT_RE.fullmatch(element)
+        if match is None:
+            return False
+        if match[2] is not None and int(match[1]) > int(match[2]):
+            return False
+    return True

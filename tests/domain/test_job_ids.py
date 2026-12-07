@@ -72,3 +72,19 @@ class TestHasPositiveBase:
 
         assert not has_positive_base("0")
         assert not has_positive_base("000_4")
+
+
+class TestIsWellFormedTaskRange:
+    @pytest.mark.parametrize("task", ["[1-3]", "[0]", "[1,4-6]", "[3-3]", "[007-9]"])
+    def test_accepts(self, task: str) -> None:
+        from srunx.domain.job_ids import is_well_formed_task_range
+
+        assert is_well_formed_task_range(task)
+
+    @pytest.mark.parametrize(
+        "task", ["[3-1]", "[1--3]", "[-3]", "[1,,3]", "[]", "[1-]", "[1-3", "4"]
+    )
+    def test_rejects(self, task: str) -> None:
+        from srunx.domain.job_ids import is_well_formed_task_range
+
+        assert not is_well_formed_task_range(task)
