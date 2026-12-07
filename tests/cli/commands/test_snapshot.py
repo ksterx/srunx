@@ -531,3 +531,145 @@ def test_snapshot_prune_finished_job_removes_snapshot_and_its_lease(
     ((_, targets),) = gc["store"].prune_calls
     assert targets[0].lease_ids == (lease.lease_id,)
     assert gc["query_calls"][0][0] == [100]
+
+
+# ------------------------------------------------------- snapshot lease (#253)
+
+from srunx.snapshot import (  # noqa: E402
+    Lease,
+    LeasedSnapshot,
+    SnapshotNotFoundError,
+    SnapshotTarget,
+)
+
+LEASE_REPO = "repo-123456789abc"
+LEASE_PATH = f"/r/{LEASE_REPO}/trees/{SHA}"
+
+
+class _LeaseService:
+    calls: list[tuple[SnapshotTarget, list[str]]] = []
+    kw: dict[str, Any] = {}
+    error: Exception | None = None
+
+    def __init__(self, **kw: Any) -> None:
+        _LeaseService.kw = kw
+
+    def lease_jobs(self, target: SnapshotTarget, job_ids: list[str]) -> LeasedSnapshot:
+        _LeaseService.calls.append((target, list(job_ids)))
+        if _LeaseService.error is not None:
+            raise _LeaseService.error
+        leases = tuple(
+            Lease.new_external(
+                repo_id=LEASE_REPO,
+                sha=SHA,
+                snapshot_path=LEASE_PATH,
+                profile="p",
+                job_id=jid,
+                cluster="clusterA",
+            )
+            for jid in (123, 7)
+        )
+        return LeasedSnapshot(
+            path=LEASE_PATH,
+            repo_id=LEASE_REPO,
+            sha=SHA,
+            leases=leases,
+            lease_paths=tuple(
+                f"/r/{LEASE_REPO}/leases/{x.lease_id}.json" for x in leases
+            ),
+        )
+
+
+@pytest.fixture
+def lease_env(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    _LeaseService.calls = []
+    _LeaseService.kw = {}
+    _LeaseService.error = None
+    monkeypatch.setattr("srunx.cli.commands.snapshot.SnapshotService", _LeaseService)
+    return env
+
+
+def _lease(*args: str) -> Any:
+    return CliRunner().invoke(app, ["snapshot", "lease", *args, "--cluster", "p"])
+
+
+def test_snapshot_lease_by_path_prints_one_lease_path_per_job(
+    lease_env: dict[str, Any],
+) -> None:
+    result = _lease(LEASE_PATH, "123_4", "7")
+    assert result.exit_code == 0, result.output
+    target, ids = _LeaseService.calls[0]
+    assert target == SnapshotTarget(repo_id=LEASE_REPO, sha=SHA, root="/r")
+    assert ids == ["123_4", "7"]
+    lines = result.stdout.splitlines()
+    assert len(lines) == 2 and all(
+        ln.startswith(f"/r/{LEASE_REPO}/leases/") for ln in lines
+    )
+    assert "123_4 leases its whole array 123" in result.stderr
+    assert "to job 123 (cluster: clusterA)" in result.stderr
+    # the job states come from the cluster's own SLURM runner
+    assert _LeaseService.kw["slurm_execute"] is not None
+
+
+def test_snapshot_lease_by_revision_resolves_in_cwd(
+    lease_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake(*, start: Path, rev: str | None) -> tuple[str, str]:
+        seen.update(start=start, rev=rev)
+        return LEASE_REPO, SHA
+
+    monkeypatch.setattr("srunx.snapshot.service.resolve_snapshot_id", fake)
+    result = _lease("v1", "5")
+    assert result.exit_code == 0, result.output
+    assert seen == {"start": Path.cwd(), "rev": "v1"}
+    assert _LeaseService.calls[0][0] == SnapshotTarget(repo_id=LEASE_REPO, sha=SHA)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (LEASE_PATH, "abc"),
+        (LEASE_PATH, "123_[1-3]"),
+        (f"/r/{LEASE_REPO}/trees/{SHA[:12]}", "5"),
+        (f"/r/../{LEASE_REPO}/trees/{SHA}", "5"),
+        (LEASE_PATH,),
+    ],
+)
+def test_snapshot_lease_bad_input_exits_2_before_any_remote_call(
+    lease_env: dict[str, Any], args: tuple[str, ...]
+) -> None:
+    result = _lease(*args)
+    assert result.exit_code == 2, result.output
+    assert _LeaseService.calls == []
+
+
+def test_snapshot_lease_rejects_local_transport(lease_env: dict[str, Any]) -> None:
+    lease_env["transport"] = "local"
+    result = _lease(LEASE_PATH, "5")
+    assert result.exit_code == 2
+    assert _LeaseService.calls == []
+
+
+def test_snapshot_lease_missing_snapshot_or_job_exits_1_and_prints_nothing(
+    lease_env: dict[str, Any],
+) -> None:
+    _LeaseService.error = SnapshotNotFoundError("job(s) 7 not found on this cluster")
+    result = _lease(LEASE_PATH, "5", "7")
+    assert result.exit_code == 1
+    assert "job(s) 7 not found" in result.stderr
+    assert result.stdout == ""
+
+
+def test_snapshot_lease_root_mismatch_exits_2(lease_env: dict[str, Any]) -> None:
+    _LeaseService.error = SnapshotValidationError("/r is not this cluster's root")
+    result = _lease(LEASE_PATH, "5")
+    assert result.exit_code == 2
+
+
+def test_snapshot_lease_remote_failure_exits_1(lease_env: dict[str, Any]) -> None:
+    _LeaseService.error = SnapshotLockTimeoutError("could not acquire the lock")
+    result = _lease(LEASE_PATH, "5")
+    assert result.exit_code == 1
+    assert "could not acquire the lock" in result.stderr
