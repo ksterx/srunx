@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from srunx.sync.rsync import RsyncClient, RsyncResult
+from tests.sync.conftest import tree
 
 # GNU rsync --help output stub that includes --protect-args and --mkpath
 _GNU_RSYNC_HELP = "--protect-args --mkpath"
@@ -1507,3 +1508,161 @@ class TestEffectiveExcludes:
         cmd = mock_run.call_args[0][0]
         passed = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--exclude"]
         assert passed == client.effective_excludes(extra)
+
+
+# ---------------------------------------------------------------------------
+# gitignore (#266)
+# ---------------------------------------------------------------------------
+
+
+def _exclude_from_contents(cmd: list[str]) -> list[str]:
+    """The lines of the ``--exclude-from`` file named in *cmd*."""
+    arg = next(a for a in cmd if a.startswith("--exclude-from="))
+    return Path(arg.split("=", 1)[1]).read_text().splitlines()
+
+
+class TestPushGitignore:
+    def test_ignored_paths_go_through_an_exclude_from_file(self, tmp_path):
+        client = _make_rsync_client(hostname="h", username="u")
+        captured: dict[str, list[str]] = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            # The file only exists while rsync runs, so read it here.
+            captured["lines"] = _exclude_from_contents(cmd)
+            captured["cmd"] = cmd
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch(
+                "srunx.sync.gitignore.ignored_paths",
+                return_value=[".env", "build/", "we*ird.log"],
+            ),
+            patch("srunx.sync.rsync.subprocess.run", side_effect=fake_run),
+        ):
+            result = client.push(tmp_path, "~/dst/", gitignore=True)
+
+        assert captured["lines"] == ["/.env", "/build/", "/we\\*ird.log"]
+        assert result.gitignored == [".env", "build/", "we*ird.log"]
+        # Removed once rsync is done.
+        arg = next(a for a in captured["cmd"] if a.startswith("--exclude-from="))
+        assert not Path(arg.split("=", 1)[1]).exists()
+
+    def test_off_by_default_never_asks_git(self, tmp_path):
+        client = _make_rsync_client(hostname="h", username="u")
+        with (
+            patch("srunx.sync.gitignore.ignored_paths") as ignored,
+            patch("srunx.sync.rsync.subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            client.push(tmp_path, "~/dst/")
+        ignored.assert_not_called()
+        assert not any(a.startswith("--exclude-from") for a in mock_run.call_args[0][0])
+
+    def test_no_ignored_paths_adds_no_flag(self, tmp_path):
+        client = _make_rsync_client(hostname="h", username="u")
+        with (
+            patch("srunx.sync.gitignore.ignored_paths", return_value=None),
+            patch("srunx.sync.rsync.subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            client.push(tmp_path, "~/dst/", gitignore=True)
+        assert not any(a.startswith("--exclude-from") for a in mock_run.call_args[0][0])
+
+    def test_newline_name_fails_closed_before_anything_runs(self, tmp_path):
+        from srunx.sync.gitignore import GitIgnoreError
+
+        client = _make_rsync_client(hostname="h", username="u")
+        client._supports_mkpath = False  # would otherwise mkdir on the remote
+        with (
+            patch("srunx.sync.gitignore.ignored_paths", return_value=["bad\nname.log"]),
+            patch("srunx.sync.rsync.subprocess.run") as mock_run,
+            pytest.raises(GitIgnoreError, match="bad"),
+        ):
+            client.push(tmp_path, "~/dst/", gitignore=True)
+        mock_run.assert_not_called()
+
+    def test_real_newline_name_fails_closed_and_sends_nothing(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        from srunx.sync.gitignore import GitIgnoreError
+
+        repo = make_repo(tmp_path / "r", ["code.py", "bad\nname.log"], "*.log\n")
+        dst = tmp_path / "dst"
+        with pytest.raises(GitIgnoreError, match="bad"):
+            local_rsync.push(repo, str(dst) + "/", gitignore=True)
+        assert not dst.exists() or not any(dst.iterdir())
+
+    def test_mirror_keeps_remote_files_at_ignored_paths(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        """REQ-3: excluded paths are protected from ``--delete``."""
+        repo = make_repo(tmp_path / "r", [".env", "code.py"], ".env\nbuild/\n")
+        dst = tmp_path / "dst"
+        (dst / "build").mkdir(parents=True)
+        (dst / "build" / "remote-output.bin").write_text("job output\n")
+        (dst / ".env").write_text("remote copy\n")
+        (dst / "stale.py").write_text("old\n")
+        # ``build/`` is ignored but absent locally, so git cannot list it; it is
+        # protected only if it exists locally. Create it to exercise the rule.
+        (repo / "build").mkdir()
+        (repo / "build" / "local.o").write_text("o\n")
+
+        result = local_rsync.push(repo, str(dst) + "/", delete=True, gitignore=True)
+        assert result.success, result.stderr
+
+        assert (dst / "build" / "remote-output.bin").exists()
+        assert (dst / ".env").read_text() == "remote copy\n"
+        assert not (dst / "stale.py").exists()
+        assert (dst / "code.py").exists()
+
+
+class TestPullGitignore:
+    def test_pull_brings_back_remote_files_at_ignored_paths(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        """REQ-4: outputs in ignored directories can still be pulled."""
+        repo = make_repo(tmp_path / "r", ["code.py"], "outputs/\n")
+        remote = tmp_path / "remote"
+        (remote / "outputs").mkdir(parents=True)
+        (remote / "outputs" / "result.csv").write_text("1,2\n")
+
+        result = local_rsync.pull(str(remote) + "/", repo)
+        assert result.success, result.stderr
+        assert (repo / "outputs" / "result.csv").exists()
+
+
+class TestListLocalFilesGitignore:
+    def test_inventory_uses_the_same_filter_as_the_push(
+        self, tmp_path, make_repo, local_rsync
+    ):
+        repo = make_repo(
+            tmp_path / "r",
+            [".env", "code.py", "build/x.o", "keep.log"],
+            ".env\nbuild/\n*.log\n",
+            tracked=["keep.log"],
+        )
+        listed = set(local_rsync.list_local_files(repo, gitignore=True))
+        assert {"code.py", "keep.log", ".gitignore"} <= listed
+        assert ".env" not in listed
+        assert not any(p.startswith("build/") for p in listed)
+
+        # And it matches what a push actually sends.
+        dst = tmp_path / "dst"
+        assert local_rsync.push(repo, str(dst) + "/", gitignore=True).success
+        sent = {p for p in tree(dst) if not p.endswith("/")}
+        assert listed == sent
+
+    def test_off_lists_ignored_files(self, tmp_path, make_repo, local_rsync):
+        repo = make_repo(tmp_path / "r", [".env", "code.py"], ".env\n")
+        assert ".env" in local_rsync.list_local_files(repo)
+
+
+class TestEffectiveExcludesGitignore:
+    def test_marker_appended_when_on(self):
+        from srunx.sync.gitignore import GITIGNORE_FILTER_MARKER
+
+        client = _make_rsync_client(hostname="h", username="u")
+        on = client.effective_excludes(["data/"], gitignore=True)
+        off = client.effective_excludes(["data/"])
+        assert on == [*off, GITIGNORE_FILTER_MARKER]
+        assert GITIGNORE_FILTER_MARKER not in client.exclude_patterns
