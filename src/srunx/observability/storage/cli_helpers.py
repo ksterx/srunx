@@ -227,7 +227,7 @@ def record_completion(
 
 def record_refreshed_states(
     scheduler_key: str, updates: dict[str, tuple[str, JobSnapshot]]
-) -> dict[str, str]:
+) -> dict[str, dict[str, Any]]:
     """Store states that a history refresh read from the scheduler.
 
     *updates* maps a job id to ``(status the row was read with, snapshot)``.
@@ -237,19 +237,24 @@ def record_refreshed_states(
     monitor) wrote after the read, its value may be newer than this ``sacct``
     answer, and it is kept.
 
+    A job with an open watch is not written at all: the ActiveWatchPoller
+    owns it. A status stored here without a transition would be put back by
+    the poller's own older observation, and a transition stored here would
+    stop the poller from emitting the watch's notification.
+
     A write updates the ``jobs`` row (status, start / end, duration) and
     appends a ``poller`` transition when the status changed: the refresh is a
     one-shot poll of the scheduler, the same kind of observation the
-    ActiveWatchPoller records. A job with an open watch gets only the ``jobs``
-    update: the poller emits the watch's notification when it sees a
-    transition, and one written here would make it see none. ``UNKNOWN`` is
-    never stored.
+    ActiveWatchPoller records. ``UNKNOWN`` is never stored.
 
-    Returns ``{job id: stored status}`` for the rows left alone because they
-    changed since the read. Best-effort like the other recorders: errors are
-    logged at debug and an empty dict is returned.
+    Returns, for each row left alone because it changed since the read, the
+    stored ``status`` / ``completed_at`` / ``duration_seconds`` (the
+    :meth:`JobRepository.list_recent_as_dict` names) so the caller can show
+    the stored row as a whole. Best-effort like the other recorders: errors
+    are logged at debug and an empty dict is returned.
     """
     try:
+        from srunx.domain.job_ids import normalize_job_id
         from srunx.observability.history_refresh import TERMINAL_STATES
         from srunx.observability.storage.connection import (
             initialized_connection,
@@ -261,7 +266,7 @@ def record_refreshed_states(
         from srunx.observability.storage.repositories.jobs import JobRepository
         from srunx.observability.storage.repositories.watches import WatchRepository
 
-        kept: dict[str, str] = {}
+        kept: dict[str, dict[str, Any]] = {}
         with initialized_connection() as conn:
             jobs = JobRepository(conn)
             transitions = JobStateTransitionRepository(conn)
@@ -270,21 +275,28 @@ def record_refreshed_states(
                 for job_id, (read_status, snap) in updates.items():
                     if snap.status == "UNKNOWN":
                         continue
-                    row = jobs.get(job_id, scheduler_key=scheduler_key)
+                    if watches.list_by_target("job", f"job:{scheduler_key}:{job_id}"):
+                        continue
+                    row = conn.execute(
+                        "SELECT status, completed_at, duration_secs FROM jobs "
+                        "WHERE scheduler_key = ? AND job_id = ?",
+                        (scheduler_key, normalize_job_id(job_id)),
+                    ).fetchone()
                     if row is None:
                         continue
-                    stored = str(row.status)
+                    stored = str(row["status"])
                     if stored != read_status or stored in TERMINAL_STATES:
-                        kept[job_id] = stored
+                        kept[job_id] = {
+                            "status": stored,
+                            "completed_at": row["completed_at"],
+                            "duration_seconds": row["duration_secs"],
+                        }
                         continue
                     latest = transitions.latest_for_job(
                         job_id, scheduler_key=scheduler_key
                     )
                     latest_status = latest.to_status if latest is not None else None
-                    watched = bool(
-                        watches.list_by_target("job", f"job:{scheduler_key}:{job_id}")
-                    )
-                    if latest_status != snap.status and not watched:
+                    if latest_status != snap.status:
                         transitions.insert(
                             job_id=job_id,
                             from_status=latest_status,

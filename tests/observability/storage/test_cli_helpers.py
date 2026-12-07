@@ -296,7 +296,10 @@ class TestRecordRefreshedStates:
         assert list_recent_jobs(job_ids=["6"])[0]["status"] == "PENDING"
         assert list_recent_jobs(job_ids=["999"]) == []
 
-    def test_open_watch_gets_no_transition(self, _isolated_db):
+    def test_open_watch_row_is_left_to_the_poller(self, _isolated_db):
+        """No write at all: a status without a transition would be reverted by
+        the poller's older observation (and a transition would suppress its
+        notification)."""
         from srunx.observability.storage.cli_helpers import record_refreshed_states
         from srunx.observability.storage.connection import initialized_connection
         from srunx.observability.storage.repositories.watches import WatchRepository
@@ -309,7 +312,7 @@ class TestRecordRefreshedStates:
             "local", {"7": ("PENDING", JobSnapshot(status="COMPLETED"))}
         )
 
-        assert list_recent_jobs(job_ids=["7"])[0]["status"] == "COMPLETED"
+        assert list_recent_jobs(job_ids=["7"])[0]["status"] == "PENDING"
         latest = self._latest("7")
         assert latest is not None and latest.to_status == "PENDING"
 
@@ -336,7 +339,15 @@ class TestRecordRefreshedStates:
                 source="poller",
                 scheduler_key="local",
             )
-            JobRepository(conn).update_status("900", newer, scheduler_key="local")
+            JobRepository(conn).update_status(
+                "900",
+                newer,
+                scheduler_key="local",
+                completed_at=(
+                    "2026-12-01T10:00:00.000Z" if newer == "COMPLETED" else None
+                ),
+                duration_secs=60,
+            )
 
         # Read as PENDING; the lagging sacct answer is older than the poller's.
         stale = "RUNNING" if newer == "COMPLETED" else "PENDING"
@@ -344,7 +355,16 @@ class TestRecordRefreshedStates:
             "local", {"900": ("PENDING", JobSnapshot(status=stale))}
         )
 
-        assert changed == {"900": newer}
+        # The stored row comes back whole, so the display stays consistent.
+        assert changed == {
+            "900": {
+                "status": newer,
+                "completed_at": (
+                    "2026-12-01T10:00:00.000Z" if newer == "COMPLETED" else None
+                ),
+                "duration_seconds": 60,
+            }
+        }
         assert list_recent_jobs(job_ids=["900"])[0]["status"] == newer
         latest = self._latest("900")
         assert latest is not None and latest.to_status == newer
@@ -362,5 +382,5 @@ class TestRecordRefreshedStates:
         changed = record_refreshed_states(
             "local", {"901": ("FAILED", JobSnapshot(status="RUNNING"))}
         )
-        assert changed == {"901": "FAILED"}
+        assert changed["901"]["status"] == "FAILED"
         assert list_recent_jobs(job_ids=["901"])[0]["status"] == "FAILED"

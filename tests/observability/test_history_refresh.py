@@ -24,6 +24,21 @@ from srunx.observability.storage.repositories.jobs import JobRepository
 from srunx.observability.storage.repositories.watches import WatchRepository
 from srunx.slurm.protocols import JobSnapshot
 
+
+@pytest.fixture(autouse=True)
+def _no_query_left_running():
+    """Wait for queries a test cut off, so the next test can ask the cluster."""
+    import time
+
+    from srunx.observability import history_refresh
+
+    yield
+    deadline = time.monotonic() + 5
+    while history_refresh._in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not history_refresh._in_flight
+
+
 T0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
 T1 = datetime(2026, 12, 1, 10, 1, 30, tzinfo=UTC)
 
@@ -209,21 +224,23 @@ class TestRefreshHistoryRows:
         assert _by_id(result.rows)["50"]["status"] == "UNKNOWN"
         assert _by_id(list_recent_jobs())["50"]["status"] == "PENDING"
 
-    def test_watched_job_leaves_the_transition_to_the_poller(self) -> None:
-        """A transition row would stop the poller from notifying the watch."""
+    def test_watched_job_is_shown_refreshed_but_left_to_the_poller(self) -> None:
+        """The poller owns watched rows: history displays, never writes them."""
         _record("1")
         with initialized_connection() as conn:
             WatchRepository(conn).create(kind="job", target_ref="job:local:1")
         query = _FakeQuery({"local": {"1": JobSnapshot(status="COMPLETED")}})
 
-        refresh_history_rows(list_recent_jobs(), query)
+        result = refresh_history_rows(list_recent_jobs(), query)
 
+        row = _by_id(result.rows)["1"]
+        assert (row["status"], row["state_source"]) == ("COMPLETED", "sacct")
         with initialized_connection() as conn:
             latest = JobStateTransitionRepository(conn).latest_for_job(
                 "1", scheduler_key="local"
             )
         assert latest is not None and latest.to_status == "PENDING"
-        assert _by_id(list_recent_jobs())["1"]["status"] == "COMPLETED"
+        assert _by_id(list_recent_jobs())["1"]["status"] == "PENDING"
 
     def test_persist_false_writes_nothing(self) -> None:
         _record("1")
@@ -239,13 +256,23 @@ class TestRefreshHistoryRows:
         _record("1")
 
         def query(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
-            _set_status("1", "COMPLETED")
-            return {"1": JobSnapshot(status="RUNNING")}
+            with initialized_connection() as conn:
+                JobRepository(conn).update_status(
+                    "1",
+                    "COMPLETED",
+                    scheduler_key="local",
+                    completed_at="2026-12-01T10:05:00.000Z",
+                    duration_secs=300,
+                )
+            return {"1": JobSnapshot(status="RUNNING", duration_secs=120)}
 
         result = refresh_history_rows(list_recent_jobs(), query)
 
         row = _by_id(result.rows)["1"]
         assert (row["status"], row["state_source"]) == ("COMPLETED", "history")
+        # The stored end and duration are shown with the stored status.
+        assert row["completed_at"] == "2026-12-01T10:05:00.000Z"
+        assert row["duration_seconds"] == 300
         assert _by_id(list_recent_jobs())["1"]["status"] == "COMPLETED"
         with initialized_connection() as conn:
             latest = JobStateTransitionRepository(conn).latest_for_job(
@@ -272,6 +299,46 @@ class TestRefreshHistoryRows:
         assert (row["status"], row["state_source"]) == ("UNKNOWN", "unavailable")
         assert "timed out" in result.warnings[0]
         assert _by_id(list_recent_jobs())["1"]["status"] == "PENDING"
+
+    def test_hung_cluster_is_not_queried_again_while_its_query_runs(self) -> None:
+        """A long-lived MCP server must not pile up threads on a hung cluster."""
+        import threading
+
+        _record("1")
+        release = threading.Event()
+        calls: list[str] = []
+
+        def hung(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
+            calls.append(scheduler_key)
+            release.wait(5)
+            return {"1": JobSnapshot(status="RUNNING")}
+
+        try:
+            first = refresh_history_rows(list_recent_jobs(), hung, timeout=0.1)
+            second = refresh_history_rows(list_recent_jobs(), hung, timeout=0.1)
+        finally:
+            release.set()
+
+        assert "timed out" in first.warnings[0]
+        assert "previous query" in second.warnings[0]
+        assert _by_id(second.rows)["1"]["state_source"] == "unavailable"
+        assert calls == ["local"]
+
+        # Once the stuck query ends, the cluster is asked again.
+        import time
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            third = refresh_history_rows(
+                list_recent_jobs(),
+                _FakeQuery({"local": {"1": JobSnapshot(status="RUNNING")}}),
+                timeout=1,
+            )
+            if not third.warnings:
+                break
+            time.sleep(0.05)
+        assert third.warnings == []
+        assert _by_id(third.rows)["1"]["status"] == "RUNNING"
 
 
 class TestArrayAndTaskIds:

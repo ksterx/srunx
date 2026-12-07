@@ -3,8 +3,9 @@
 ``srunx history`` reads srunx's own SQLite, where a job keeps the status
 recorded at submission until something observes it again. Before display,
 the rows that are not terminal are grouped by cluster (``scheduler_key``) and
-each cluster is asked once, via :func:`srunx.slurm.accounting.query_job_states`
-(one batched ``sacct``), within :data:`REFRESH_TIMEOUT_SECONDS`. What it
+each cluster is asked via :func:`srunx.slurm.accounting.query_job_states`
+(batched: one ``sacct`` per 500 jobs), within :data:`REFRESH_TIMEOUT_SECONDS`
+and never while an earlier query to it is still running. What it
 reports is stored back into the DB so later reads (and the Web UI) see it,
 with compare-and-set: a row another observer changed since it was read keeps
 (and shows) the stored value (see
@@ -53,7 +54,7 @@ cluster could not be asked."""
 TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
 
 _MAX_IDS_IN_WARNING = 10
-# Wall-clock budget per cluster for connecting and running the one ``sacct``
+# Wall-clock budget per cluster for connecting and running its ``sacct`` calls
 # (which is itself bounded remotely by STATE_QUERY_TIMEOUT, see accounting).
 REFRESH_TIMEOUT_SECONDS = 30.0
 
@@ -85,8 +86,10 @@ def refresh_history_rows(
     is reported in ``warnings``.
 
     A row the DB changed between the read and the write (the poller or a CLI
-    monitor stored a state meanwhile) keeps that stored state, shown with
-    ``state_source: "history"``: it may be newer than this ``sacct`` answer.
+    monitor stored a state meanwhile) keeps that stored state, shown with its
+    stored end and duration and ``state_source: "history"``: it may be newer
+    than this ``sacct`` answer. A watched job is shown refreshed but not
+    stored (the poller owns it).
     """
     out = [{**row, "state_source": "history"} for row in rows]
     pending: dict[str, list[dict[str, Any]]] = {}
@@ -110,7 +113,7 @@ def refresh_history_rows(
                 _mark_unknown(row, "unavailable")
             continue
 
-        kept: dict[str, str] = {}
+        kept: dict[str, dict[str, Any]] = {}
         if persist:
             kept = record_refreshed_states(
                 scheduler_key,
@@ -126,7 +129,7 @@ def refresh_history_rows(
             jid = str(row["job_id"])
             snap = states.get(jid)
             if jid in kept:
-                row["status"] = kept[jid]
+                row.update(kept[jid])
                 continue
             if snap is None or snap.status == "UNKNOWN":
                 _mark_unknown(row, "not_found")
@@ -151,6 +154,13 @@ def refresh_history_rows(
     return RefreshResult(rows=out, warnings=warnings)
 
 
+# Scheduler keys whose refresh query is still running (cut off by the deadline
+# or not). A long-lived MCP server would otherwise start a new thread and SSH
+# connection on every call against a hung cluster.
+_in_flight: set[str] = set()
+_in_flight_lock = threading.Lock()
+
+
 def _call_with_deadline(
     query: StateQuery, scheduler_key: str, ids: list[str], timeout: float
 ) -> dict[str, JobSnapshot]:
@@ -159,8 +169,15 @@ def _call_with_deadline(
     The SSH connect has no timeout of its own, so a black-holed host would
     otherwise hold the command for the OS TCP timeout. A query cut off here
     keeps running in its daemon thread (it cannot be interrupted) but its
-    answer is discarded and it does not keep the process alive.
+    answer is discarded and it does not keep the process alive. While it
+    runs, no second query is started for the same cluster: the call fails at
+    once and the cluster is reported unavailable.
     """
+    with _in_flight_lock:
+        if scheduler_key in _in_flight:
+            raise RuntimeError("a previous query to this cluster is still running")
+        _in_flight.add(scheduler_key)
+
     box: dict[str, Any] = {}
     done = threading.Event()
     ctx = contextvars.copy_context()
@@ -171,11 +188,18 @@ def _call_with_deadline(
         except BaseException as exc:  # noqa: BLE001 — re-raised by the caller
             box["error"] = exc
         finally:
+            with _in_flight_lock:
+                _in_flight.discard(scheduler_key)
             done.set()
 
-    threading.Thread(
-        target=target, name=f"history-refresh-{scheduler_key}", daemon=True
-    ).start()
+    try:
+        threading.Thread(
+            target=target, name=f"history-refresh-{scheduler_key}", daemon=True
+        ).start()
+    except BaseException:
+        with _in_flight_lock:
+            _in_flight.discard(scheduler_key)
+        raise
     if not done.wait(timeout):
         raise TimeoutError(f"timed out after {timeout:g} s")
     if "error" in box:
