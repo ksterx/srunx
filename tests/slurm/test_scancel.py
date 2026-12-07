@@ -61,6 +61,13 @@ class TestScancelArgv:
             "--user=1000",
         ]
 
+    @pytest.mark.parametrize(
+        "name", ["a\nscancel: Terminating job 9", "a\rb", "a\x00", "a\x7f"]
+    )
+    def test_name_with_control_characters_is_refused(self, name: str) -> None:
+        with pytest.raises(ValueError, match="control"):
+            scancel_argv([], name=name, user="1000")
+
     def test_filters_without_an_owner_are_refused(self) -> None:
         with pytest.raises(ValueError, match="owner"):
             scancel_argv([], name="train")
@@ -92,6 +99,9 @@ class TestValidateScancelJobId:
             "123_[3-1]",
             "123_[1--3]",
             "123_[1,,3]",
+            "4294967419",
+            "123_4294967419",
+            "0123",
         ],
     )
     def test_rejects_other_forms(self, job_id: str) -> None:
@@ -276,6 +286,10 @@ class TestTerminatedJobIds:
 
     def test_nothing_matched(self) -> None:
         assert terminated_job_ids("") == []
+
+    def test_range_lines_count_once_and_odd_ids_are_ignored(self) -> None:
+        stderr = _term("123_[0-99%4]") + _term("999;rm") + _term("7")
+        assert terminated_job_ids(stderr) == ["123_[0-99%4]", "7"]
 
 
 def test_kill_errors_and_other_errors() -> None:

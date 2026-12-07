@@ -45,12 +45,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 from srunx.domain.job_ids import (
-    array_task,
     base_job_id,
-    has_positive_base,
-    is_array_range,
-    is_well_formed_task_range,
+    is_slurm_job_id_in_range,
     normalize_job_id,
+    try_parse_job_id,
 )
 
 CancelStatus = Literal["cancelled", "not_found", "refused", "unknown"]
@@ -66,6 +64,7 @@ _KILL_ERROR_RE = re.compile(
     r"^scancel: error: Kill job error on job id (?P<id>\S+?): (?P<reason>.*\S)$"
 )
 _UID_RE = re.compile(r"\d+")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 # ``SLURM_CLUSTERS`` picks the clusters scancel acts on (opt.c ``_opt_env``),
@@ -121,16 +120,12 @@ def validate_scancel_job_id(value: str) -> str:
     """*value* if scancel can act on it as a job id; ``ValueError`` otherwise.
 
     Checked before any scancel runs, so a bad id never leaves a multi-cluster
-    cancel half done: a positive job id, and a task range of comma-separated
-    ids or ``start-end`` spans with start <= end.
+    cancel half done: job id 1..4294967293, task ids 0..4000000 (a larger
+    number wraps in Slurm's uint32 and names another job), no leading zeros,
+    and a task range of comma-separated ids or ``start-end`` with start <= end.
     """
     job_id = normalize_job_id(value)
-    task = array_task(job_id)
-    if (
-        not _SCANCEL_ID_RE.fullmatch(job_id)
-        or not has_positive_base(job_id)
-        or (is_array_range(job_id) and not is_well_formed_task_range(task or ""))
-    ):
+    if not _SCANCEL_ID_RE.fullmatch(job_id) or not is_slurm_job_id_in_range(job_id):
         raise ValueError(f"Invalid job id for scancel: {value!r}")
     return job_id
 
@@ -158,6 +153,10 @@ def scancel_argv(
     reaches other users' jobs.
     """
     ids = [validate_scancel_job_id(j) for j in job_ids]
+    if name is not None and _CONTROL_RE.search(name):
+        # scancel echoes the name into its own stderr lines, so a newline
+        # could forge a "Terminating job" line.
+        raise ValueError("--name must not contain control characters")
     has_filter = name is not None or state is not None
     if not ids and not has_filter:
         raise ValueError("scancel needs a job id, a name or a state")
@@ -220,7 +219,7 @@ def _parse(stderr: str) -> _Parsed:
         line = raw.strip()
         if not line:
             continue
-        if match := _TERMINATING_RE.match(line):
+        if (match := _TERMINATING_RE.match(line)) and try_parse_job_id(match["id"]):
             parsed.terminating.append(match["id"])
         elif match := _KILL_ERROR_RE.match(line):
             parsed.errors.setdefault(match["id"], []).append(match["reason"])
@@ -285,7 +284,8 @@ def classify_scancel(
 
 
 def terminated_job_ids(stderr: str) -> list[str]:
-    """Jobs a filter-only ``scancel -v`` signalled with no error reported for them."""
+    """Job ids / array ranges a filter-only ``scancel -v`` signalled with no
+    error reported for them (a range such as ``123_[0-99]`` is one entry)."""
     parsed = _parse(stderr)
     seen = dict.fromkeys(parsed.terminating)
     return [j for j in seen if j not in parsed.errors]

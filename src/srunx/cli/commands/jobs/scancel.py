@@ -122,7 +122,8 @@ def _cancel_by_filter(
         raise typer.Exit(code=1)
     if cancelled:
         Console().print(
-            f"✅ Cancelled {len(cancelled)} of your jobs: {', '.join(cancelled)}"
+            f"✅ Cancelled {len(cancelled)} of your jobs or array ranges: "
+            f"{', '.join(cancelled)}"
         )
     errors = kill_errors(result.stderr)
     for job_id, reason in errors:
@@ -179,6 +180,8 @@ def scancel(
     ids = _parse_ids(job_ids or [])
     if name is not None and not name.strip():
         _usage_error("--name must not be empty")
+    if name is not None and any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        _usage_error("--name must not contain control characters")
     if state is not None:
         try:
             state = normalize_state_filter(state)

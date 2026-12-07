@@ -88,3 +88,32 @@ class TestIsWellFormedTaskRange:
         from srunx.domain.job_ids import is_well_formed_task_range
 
         assert not is_well_formed_task_range(task)
+
+
+class TestIsSlurmJobIdInRange:
+    @pytest.mark.parametrize(
+        "job_id", ["1", "4294967293", "123_0", "123_4000000", "123_[0-3,7]"]
+    )
+    def test_accepts(self, job_id: str) -> None:
+        from srunx.domain.job_ids import is_slurm_job_id_in_range
+
+        assert is_slurm_job_id_in_range(job_id)
+
+    @pytest.mark.parametrize(
+        "job_id",
+        [
+            "0",
+            "4294967294",  # NO_VAL
+            "4294967419",  # wraps to 123 as a uint32
+            "123_4000001",
+            "123_4294967419",
+            "123_[1-4294967419]",
+            "0123",
+            "123_04",
+            "123_[01-3]",
+        ],
+    )
+    def test_rejects(self, job_id: str) -> None:
+        from srunx.domain.job_ids import is_slurm_job_id_in_range
+
+        assert not is_slurm_job_id_in_range(job_id)

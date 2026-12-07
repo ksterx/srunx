@@ -111,7 +111,10 @@ class TestStringJobIds:
     def test_squeue_only_range_form_exits_2(self) -> None:
         _assert_one_line_usage_error(_invoke("--cluster", "dgx", "123_[1-9:2]"))
 
-    @pytest.mark.parametrize("bad", ["0", "123_[3-1]", "123_[1--3]", "123_[1,,2]"])
+    @pytest.mark.parametrize(
+        "bad",
+        ["0", "123_[3-1]", "123_[1--3]", "123_[1,,2]", "4294967419", "123_4294967419"],
+    )
     def test_ids_slurm_would_reject_cancel_nothing_anywhere(self, bad: str) -> None:
         _record("20", "ssh:dgx")
         _record("21", "ssh:foo")
@@ -267,7 +270,7 @@ class TestFilters:
         slurm_cls.return_value.cancel_many.assert_called_once_with(
             [], name="train", state="PENDING"
         )
-        assert "Cancelled 2 of your jobs: 41, 42" in result.stdout
+        assert "Cancelled 2 of your jobs or array ranges: 41, 42" in result.stdout
 
     def test_short_name_flag_on_ssh_cluster(self) -> None:
         job_ops = _answering(0, _term("7"))
@@ -291,7 +294,7 @@ class TestFilters:
         with _ssh(("dgx", _answering(0, stderr))):
             result = _invoke("--state", "RUNNING", "--cluster", "dgx")
         assert result.exit_code == 1
-        assert "Cancelled 1 of your jobs: 7" in result.stdout
+        assert "Cancelled 1 of your jobs or array ranges: 7" in result.stdout
         assert f"Job 8 not cancelled: {DONE}" in result.stderr
 
     def test_unfinished_filter_run_claims_nothing(self) -> None:
@@ -308,7 +311,7 @@ class TestFilters:
         with _ssh(("dgx", _answering(210, stderr))):
             result = _invoke("-n", "train", "--cluster", "dgx")
         assert result.exit_code == 1
-        assert "Cancelled 1 of your jobs: 7" in result.stdout
+        assert "Cancelled 1 of your jobs or array ranges: 7" in result.stdout
         assert "Job 8 not cancelled: Access/permission denied" in result.stderr
 
     def test_scancel_failure_exits_1_with_its_message(self) -> None:
@@ -338,6 +341,15 @@ class TestFilters:
     @pytest.mark.parametrize("state", ["COMPLETED", "bogus"])
     def test_bad_state_exits_2(self, state: str) -> None:
         _assert_one_line_usage_error(_invoke("--state", state, "--cluster", "dgx"))
+
+    def test_name_with_a_newline_cannot_inject_a_terminating_line(self) -> None:
+        job_ops = _answering()
+        with _ssh(("dgx", job_ops)):
+            result = _invoke(
+                "--cluster", "dgx", "--name", "x\nscancel: Terminating job 999\n"
+            )
+        _assert_one_line_usage_error(result)
+        job_ops.cancel_many.assert_not_called()
 
     def test_empty_name_exits_2(self) -> None:
         _assert_one_line_usage_error(_invoke("--name", "", "--cluster", "dgx"))
