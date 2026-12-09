@@ -525,14 +525,15 @@ settings per cluster control this:
 
 | Key | Default | What it limits |
 |----|----|----|
-| `connect_timeout` | 15 | Each step of opening a connection: TCP connect, SSH banner, key exchange, authentication, opening a channel. With `ProxyJump` it applies to both hops. |
-| `command_timeout` | 60 | How long a remote command or a file upload may send nothing. A command that keeps printing output is not cut off. |
+| `connect_timeout` | 15 | Each step of opening a connection (TCP connect, SSH banner, key exchange, authentication; with `ProxyJump`, both hops) and of starting a command or a file transfer (opening a channel, the server's answer to the request). |
+| `command_timeout` | 60 | How long a running command may send nothing on stdout or stderr, and how long a file upload may wait for an answer. Output on either stream resets it, so a command that keeps printing is not cut off. |
 
-`sbatch` submissions, `srunx sacct` over SSH and the `find` that searches for
-log files can stay silent for minutes, so they wait at least 300 seconds (or
-`command_timeout` when it is larger). When a limit passes, srunx closes the
-connection and reports an error that names the host and the limit; the next
-command opens a new connection. Values are positive seconds:
+`sbatch` submissions, `srunx sacct` over SSH, the `find` that searches for
+log files and the job-state query of `srunx snapshot list` / `prune` can stay
+silent for minutes, so they wait at least 300 seconds (or `command_timeout`
+when it is larger). When a limit passes, srunx closes the connection and
+reports an error that names the host and the limit; the next command opens a
+new connection. Values are positive seconds:
 
 ``` bash
 srunx cluster update gpu --connect-timeout 30 --command-timeout 120
@@ -542,6 +543,13 @@ srunx config delete command_timeout --cluster gpu   # back to the default
 
 rsync, `git push` for snapshots and the snapshot scripts run through the
 OpenSSH client and keep their own timeouts.
+
+When `sbatch` was sent but its answer never came back, srunx cannot tell
+whether the job was queued. It reports the submission outcome as unknown
+instead of a rejection, and a workflow does not retry that job: check
+`srunx squeue` before you submit it again. A job that is already running is
+not resubmitted when the cluster stops answering: the workflow keeps polling
+its state until the cluster answers again.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.

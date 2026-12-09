@@ -123,7 +123,7 @@ class ServerProfile(BaseModel):
         None, description="Seconds for each phase of opening the connection"
     )
     command_timeout: float | None = Field(
-        None, description="Seconds a remote command may send no output"
+        None, description="Seconds a remote command may send nothing (stdout or stderr)"
     )
 
     @field_validator("snapshot_root")

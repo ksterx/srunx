@@ -54,8 +54,8 @@ ConnectTimeoutOpt = Annotated[
     typer.Option(
         "--connect-timeout",
         metavar="SECONDS",
-        help="SSH: limit for each step of opening the connection "
-        f"(default {DEFAULT_CONNECT_TIMEOUT:g})",
+        help="SSH: limit for each step of opening the connection or "
+        f"starting a command (default {DEFAULT_CONNECT_TIMEOUT:g})",
     ),
 ]
 CommandTimeoutOpt = Annotated[
@@ -63,9 +63,9 @@ CommandTimeoutOpt = Annotated[
     typer.Option(
         "--command-timeout",
         metavar="SECONDS",
-        help="SSH: how long a remote command may send no output "
-        f"(default {DEFAULT_COMMAND_TIMEOUT:g}; sbatch, sacct and log "
-        "searches get at least 300)",
+        help="SSH: how long a remote command may send nothing on stdout or "
+        f"stderr (default {DEFAULT_COMMAND_TIMEOUT:g}; sbatch, sacct, log "
+        "searches and snapshot job-state queries get at least 300)",
     ),
 ]
 

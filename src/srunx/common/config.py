@@ -266,11 +266,13 @@ def _strip_unset(value: Any) -> Any:
     return value
 
 
-#: Seconds each phase of opening an SSH connection may take (TCP connect,
-#: banner, key exchange, authentication, opening a channel).
+#: Seconds each step of opening an SSH connection (TCP connect, banner, key
+#: exchange, authentication) or of starting a command / the SFTP session
+#: (channel open, request answer) may take.
 DEFAULT_CONNECT_TIMEOUT = 15.0
-#: Seconds a remote command may go without sending output before srunx gives
-#: up and closes the connection.
+#: Seconds a remote command may go without output on stdout or stderr (or an
+#: SFTP request without an answer) before srunx gives up and closes the
+#: connection.
 DEFAULT_COMMAND_TIMEOUT = 60.0
 
 _SSH_ONLY_KEYS = ("connect_timeout", "command_timeout")
@@ -303,7 +305,8 @@ class ClusterConfig(BaseModel):
         gt=0,
         allow_inf_nan=False,
         strict=True,
-        description="Seconds a remote command may send no output (default 60)",
+        description="Seconds a remote command may send nothing on stdout or "
+        "stderr (default 60)",
     )
     defaults: dict[str, Any] = Field(default_factory=dict)
 
