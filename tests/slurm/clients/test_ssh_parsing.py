@@ -976,8 +976,8 @@ class TestArrayParentState:
         assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
 
 
-# What squeue / sacct print for a long array without ``SLURM_BITSTR_LEN``:
-# the task expression is cut at 64 bytes (#284).
+# Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
+# unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).
 SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
 SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
 

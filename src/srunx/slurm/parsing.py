@@ -16,8 +16,9 @@ from srunx.slurm.protocols import (
 SQUEUE_STATUS_FORMAT = "%i|%T|%S|%M|%N|%r|%j"
 # sacct counterpart; again the name is last.
 SACCT_STATUS_FORMAT = "JobID,State,Start,End,Elapsed,NodeList,ExitCode,JobName"
-# Without it squeue / sacct cut array task expressions (``123_[5-9,...``) at
-# 64 bytes and the row no longer parses; 0 prints them in full.
+# Without it a long array task expression no longer parses: sacct cuts it at
+# 64 bytes and marks the cut with ``...``, squeue's ``%i`` is cut at 31 bytes
+# and loses its ``]``. Any value switches both to the full expression.
 FULL_ARRAY_ENV: Mapping[str, str] = {"SLURM_BITSTR_LEN": "0"}
 
 # Shared regex for parsing GPU counts from SLURM TRES/Gres strings.
@@ -61,7 +62,7 @@ def sacct_status_snapshot(job_id: str, parts: list[str]) -> JobSnapshot:
     )
 
 
-_STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
+STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
 _ARRAY_ROW_RE = re.compile(r"^(\d+)_")
 
 
@@ -76,7 +77,7 @@ def _status_rows(
     for line in stdout.strip().splitlines():
         parts = line.split("|")
         raw_id = parts[0].strip()
-        if _STEP_ID_RE.match(raw_id):
+        if STEP_ID_RE.match(raw_id):
             continue
         jid = try_parse_job_id(raw_id)
         if jid is None or len(parts) < min_fields:

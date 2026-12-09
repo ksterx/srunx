@@ -27,6 +27,7 @@ from srunx.domain.job_ids import (
     normalize_job_id,
     try_parse_job_id,
 )
+from srunx.slurm.parsing import STEP_ID_RE
 from srunx.slurm.protocols import JobSnapshot, parse_slurm_duration
 
 if TYPE_CHECKING:
@@ -385,7 +386,6 @@ def _epoch(value: str) -> datetime | None:
     return datetime.fromtimestamp(int(value), tz=UTC)
 
 
-_STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
 _LEADING_ID_RE = re.compile(r"^(\d+)")
 
 
@@ -405,7 +405,7 @@ def parse_state_rows(
         if not line.strip():
             continue
         parts = [p.strip() for p in line.split("|")]
-        if _STEP_ID_RE.match(parts[0]):
+        if STEP_ID_RE.match(parts[0]):
             continue
         job_id = try_parse_job_id(parts[0])
         if (
