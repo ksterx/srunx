@@ -246,8 +246,16 @@ class TestCancelJobScancelVerdicts:
             client, "5", "srunx-scancel-exit=0\n", "scancel: Terminating job 5\n"
         )
         assert resp.status_code == 204
-        assert len(commands) == 1 and "scancel -v 5" in commands[0]
-        assert "unset SLURM_CLUSTERS" in commands[0]
+        from srunx.slurm.scancel import remote_scancel_command
+
+        assert commands == [remote_scancel_command(["scancel", "-v", "5"])]
+
+    def test_several_slurm_clusters_is_502(self, client: TestClient) -> None:
+        resp, _ = self._delete(
+            client, "5", "srunx-scancel-refused=SLURM_CLUSTERS\n", ""
+        )
+        assert resp.status_code == 502
+        assert "SLURM_CLUSTERS" in resp.json()["detail"]
 
     @pytest.mark.parametrize(
         ("reason", "exit_code", "status"),

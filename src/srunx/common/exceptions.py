@@ -175,8 +175,28 @@ class JobAlreadyTerminalError(Exception):
 
 
 class JobCancelRefusedError(Exception):
-    """scancel answered and refused to cancel the job for another reason,
-    for example ``Access/permission denied`` (another user's job)."""
+    """The cancel was refused: by scancel for a reason other than the job
+    having ended (for example ``Access/permission denied``, another user's
+    job), or by srunx before scancel ran (:class:`AmbiguousClustersError`)."""
+
+
+class AmbiguousClustersError(JobCancelRefusedError):
+    """srunx did not run scancel: ``SLURM_CLUSTERS`` names several clusters.
+
+    scancel would act on each of them, and the cluster that holds the job
+    (where sbatch put it) cannot be known. ``value`` is the variable's value
+    when srunx could read it (``None`` on an SSH cluster).
+    """
+
+    def __init__(self, value: str | None = None) -> None:
+        shown = f"={value!r}" if value is not None else ""
+        super().__init__(
+            f"SLURM_CLUSTERS{shown} names several clusters, so scancel would "
+            "act on each of them and the job's cluster is unknown; nothing was "
+            "cancelled. Set it to the one cluster the jobs run on, or unset it, "
+            "where srunx runs scancel (on an SSH cluster: the login profile)."
+        )
+        self.value = value
 
 
 class SubmissionError(Exception):

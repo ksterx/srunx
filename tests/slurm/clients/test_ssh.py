@@ -280,6 +280,18 @@ class TestCancelMany:
             adapter.cancel_many([], name="train")
         assert commands == [UID_COMMAND]
 
+    def test_several_remote_clusters_are_refused(self):
+        """The remote shell found SLURM_CLUSTERS listing several clusters (after
+        the login profile) and stopped before scancel."""
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        adapter, commands = self._adapter(
+            ("srunx-scancel-refused=SLURM_CLUSTERS\n", "", 0)
+        )
+        with pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"):
+            adapter.cancel_many(["1", "2"])
+        assert commands == [remote_scancel_command(["scancel", "-v", "1", "2"])]
+
     def test_ssh_failure_is_a_transport_error(self):
         import paramiko
 
@@ -361,6 +373,14 @@ class TestSingleCancel:
         adapter, _ = self._adapter(stdout, stderr, code)
         with pytest.raises(SchedulerUnavailableError):
             adapter.cancel("5")
+
+    @pytest.mark.parametrize("method", ["cancel", "cancel_job"])
+    def test_several_remote_clusters_are_a_refusal(self, method):
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        adapter, _ = self._adapter("srunx-scancel-refused=SLURM_CLUSTERS\n", "")
+        with pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"):
+            getattr(adapter, method)("5")
 
     @pytest.mark.parametrize("bad", ["0", "4294967294", "5_[3-1]"])
     def test_ids_scancel_cannot_take_are_rejected_before_any_command(self, bad):

@@ -81,6 +81,7 @@ from srunx.slurm.scancel import (
     ScancelResult,
     classify_scancel,
     parse_scancel_exit,
+    parse_scancel_refusal,
     parse_uid,
     raise_unless_cancelled,
     remote_scancel_command,
@@ -866,17 +867,20 @@ class SlurmSSHClient:
     ) -> ScancelResult:
         """Cancel *job_ids* (and/or the remote user's jobs matching the filters).
 
-        One remote ``scancel -v`` with ``SLURM_CLUSTERS`` and ``SCANCEL_*``
-        unset, followed by a completion marker
-        (:func:`~srunx.slurm.scancel.remote_scancel_command`); filters carry ``--user=<uid>`` where the uid is read with
-        ``id -u`` first (a failure there cancels nothing and raises
-        :class:`RemoteCommandError`). scancel's answer never raises:
-        each id's outcome is in the result. SSH-layer failures raise
+        One remote ``scancel -v`` with ``SCANCEL_*`` unset, followed by a
+        completion marker (:func:`~srunx.slurm.scancel.remote_scancel_command`);
+        filters carry ``--user=<uid>`` where the uid is read with ``id -u``
+        first (a failure there cancels nothing and raises
+        :class:`RemoteCommandError`). One remote ``SLURM_CLUSTERS`` cluster is
+        kept; when it names several, the remote shell does not run scancel and
+        :class:`AmbiguousClustersError` is raised. scancel's answer never
+        raises: each id's outcome is in the result. SSH-layer failures raise
         :class:`TransportError` subclasses, like :meth:`cancel`.
         """
         import paramiko
 
         from srunx.common.exceptions import (
+            AmbiguousClustersError,
             RemoteCommandError,
             TransportAuthError,
             TransportConnectionError,
@@ -904,6 +908,8 @@ class SlurmSSHClient:
             raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
         except paramiko.SSHException as exc:
             raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
+        if parse_scancel_refusal(stdout) == "SLURM_CLUSTERS":
+            raise AmbiguousClustersError()
         # The marker is printed only once scancel has returned; without it the
         # remote side may have stopped between "Terminating" and the kill.
         scancel_exit = parse_scancel_exit(stdout)

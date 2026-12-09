@@ -512,14 +512,17 @@ class LocalClient:
         """Cancel *job_ids* (and/or this user's jobs matching the filters).
 
         One ``scancel -v``; filters carry ``--user=<this process's uid>``.
-        ``SLURM_CLUSTERS`` and ``SCANCEL_*`` are not passed on (see
-        :data:`srunx.slurm.scancel.SCANCEL_ENV_VARS`).
+        ``SCANCEL_*`` are not passed on; one ``SLURM_CLUSTERS`` cluster is
+        (see :func:`srunx.slurm.scancel.scancel_env`).
         Never raises for scancel's answer: each id's outcome is in the result.
-        Raises ``ValueError`` for a malformed id or state before running anything.
+        Raises ``ValueError`` for a malformed id or state, and
+        :class:`~srunx.common.exceptions.AmbiguousClustersError` when
+        ``SLURM_CLUSTERS`` names several clusters, before running anything.
         """
         has_filter = name is not None or state is not None
         user = str(os.getuid()) if has_filter else None
         argv = scancel_argv(job_ids, name=name, state=state, user=user)
+        env = scancel_env(os.environ)
         ids = list(job_ids)
         logger.info(f"Running {' '.join(argv)}")
         try:
@@ -528,7 +531,7 @@ class LocalClient:
                 capture_output=True,
                 text=True,
                 check=False,
-                env=scancel_env(os.environ),
+                env=env,
             )
             returncode, stderr = proc.returncode, proc.stderr or ""
             # A negative return code is death by signal: scancel may have

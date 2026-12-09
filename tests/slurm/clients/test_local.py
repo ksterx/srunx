@@ -392,12 +392,14 @@ class TestArrayJobIds:
         with pytest.raises(ValueError):
             LocalClient().queue_by_ids(["12a"])
 
-    def test_cancel_runs_verbose_scancel_without_inherited_targets(self) -> None:
-        """#283: the single-id cancel is the same ``scancel -v`` as cancel_many."""
+    def test_cancel_runs_verbose_scancel_on_the_inherited_cluster(self) -> None:
+        """#283: the single-id cancel is the same ``scancel -v`` as cancel_many;
+        one inherited ``SLURM_CLUSTERS`` cluster (where sbatch put the job) is
+        kept, ``SCANCEL_*`` options are not."""
         with (
             patch.dict(
                 os.environ,
-                {"SLURM_CLUSTERS": "a,b", "SCANCEL_STATE": "PD", "SRUNX_KEEP": "1"},
+                {"SLURM_CLUSTERS": "gpu", "SCANCEL_STATE": "PD", "SRUNX_KEEP": "1"},
             ),
             patch(
                 "srunx.slurm.clients.local.subprocess.run",
@@ -408,9 +410,25 @@ class TestArrayJobIds:
         run.assert_called_once()
         assert run.call_args.args[0] == ["scancel", "-v", "123_4"]
         env = run.call_args.kwargs["env"]
-        assert "SLURM_CLUSTERS" not in env
+        assert env["SLURM_CLUSTERS"] == "gpu"
         assert "SCANCEL_STATE" not in env
         assert env["SRUNX_KEEP"] == "1"
+
+    @pytest.mark.parametrize("method", ["cancel", "cancel_many"])
+    def test_several_inherited_clusters_are_refused_before_scancel(
+        self, method: str
+    ) -> None:
+        """scancel would act on every listed cluster, and the job's is unknown."""
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        arg = "5" if method == "cancel" else ["5"]
+        with (
+            patch.dict(os.environ, {"SLURM_CLUSTERS": "gpu,cpu"}),
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"),
+        ):
+            getattr(LocalClient(), method)(arg)
+        run.assert_not_called()
 
     @pytest.mark.parametrize(
         ("reason", "returncode", "error"),
@@ -510,11 +528,11 @@ class TestArrayJobIds:
         assert result.outcomes == []
         assert result.returncode == 0
 
-    def test_cancel_many_drops_inherited_cluster_and_scancel_variables(self) -> None:
+    def test_cancel_many_keeps_one_cluster_and_drops_scancel_variables(self) -> None:
         with (
             patch.dict(
                 os.environ,
-                {"SLURM_CLUSTERS": "a,b", "SCANCEL_NAME": "x", "SRUNX_KEEP": "1"},
+                {"SLURM_CLUSTERS": "gpu", "SCANCEL_NAME": "x", "SRUNX_KEEP": "1"},
             ),
             patch(
                 "srunx.slurm.clients.local.subprocess.run",
@@ -523,7 +541,7 @@ class TestArrayJobIds:
         ):
             LocalClient().cancel_many(["1"])
         env = run.call_args.kwargs["env"]
-        assert "SLURM_CLUSTERS" not in env
+        assert env["SLURM_CLUSTERS"] == "gpu"
         assert "SCANCEL_NAME" not in env
         assert env["SRUNX_KEEP"] == "1"
 

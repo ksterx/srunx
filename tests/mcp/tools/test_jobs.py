@@ -1084,6 +1084,16 @@ class TestCancelJobScancelVerdicts:
         assert result["success"] is False
         assert result["error_code"] == "unavailable"
 
+    def test_several_slurm_clusters_is_a_refusal(self):
+        """The remote shell stopped before scancel: SLURM_CLUSTERS lists several."""
+        rt = _make_rt("ssh")
+        rt.job_ops = _ssh_ops("srunx-scancel-refused=SLURM_CLUSTERS\n", "")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == "submit_failed"
+        assert "SLURM_CLUSTERS" in result["error"]
+
     def test_confirmed_cancel_succeeds(self):
         rt = _make_rt("ssh")
         rt.job_ops = _ssh_ops("srunx-scancel-exit=0\n", _scancel_answer(None))

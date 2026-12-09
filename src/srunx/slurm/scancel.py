@@ -35,6 +35,11 @@ Filters (``--name`` / ``--state``) always carry ``--user=<uid>``: native
 scancel only limits filters to the caller with ``--me`` / ``--user`` (``--me``
 needs Slurm 22.05; ``--user`` with a numeric uid is what ``--me`` sends).
 
+scancel runs with one inherited ``SLURM_CLUSTERS`` cluster kept (sbatch used
+it too) and is not run at all when the variable names several clusters
+(:class:`~srunx.common.exceptions.AmbiguousClustersError`); see
+:data:`SCANCEL_ENV_PREFIX`.
+
 The single-id ``cancel()`` of both clients runs the same call for one id and
 turns its outcome into an exception with :func:`raise_unless_cancelled`.
 """
@@ -48,6 +53,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from srunx.common.exceptions import (
+    AmbiguousClustersError,
     JobAlreadyTerminalError,
     JobCancelRefusedError,
     JobNotFoundError,
@@ -76,17 +82,26 @@ _UID_RE = re.compile(r"\d+")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
+# ``SCANCEL_*`` add filters (NAME, USER, STATE, ...) or change behaviour
+# (INTERACTIVE prompts, BATCH, FULL, CTLD, ...); none selects clusters. They
+# are removed for scancel, by prefix.
 # ``SLURM_CLUSTERS`` picks the clusters scancel acts on (opt.c ``_opt_env``),
-# so an inherited ``a,b`` would cancel on ``b`` too; ``SCANCEL_*`` add filters
-# (NAME, USER, STATE, ...) or change behaviour (INTERACTIVE prompts, BATCH,
-# FULL, CTLD, ...). Both are removed for scancel, by prefix.
+# and sbatch / squeue / sacct honour it too, so one cluster is kept: it is
+# where sbatch put the job. Several (``a,b``) or ``all`` would make scancel act
+# on each of them while the job's cluster is unknown, so srunx refuses
+# (:class:`AmbiguousClustersError`); an empty value is dropped.
 # Remote form (bash, as commands run under ``bash -l -c``): runs after srunx's
-# environment setup (secrets file, login profile), so nothing exported there
-# reaches scancel either.
-SCANCEL_UNSET_PREFIX = (
-    'for v in $(compgen -e); do case $v in SCANCEL_*) unset "$v";; esac; '
-    "done; unset SLURM_CLUSTERS; "
+# environment setup (secrets file, login profile), so it judges what scancel
+# would see, and a refusal prints :data:`SCANCEL_REFUSED_MARKER` and exits
+# instead of running scancel.
+SCANCEL_REFUSED_MARKER = "srunx-scancel-refused"
+SCANCEL_ENV_PREFIX = (
+    'for v in $(compgen -e); do case $v in SCANCEL_*) unset "$v";; esac; done; '
+    'case "${SLURM_CLUSTERS-}" in '
+    f"*,*|[Aa][Ll][Ll]) printf '{SCANCEL_REFUSED_MARKER}=SLURM_CLUSTERS\\n'; "
+    "exit 0;; '') unset SLURM_CLUSTERS;; esac; "
 )
+_REFUSED_LINE_RE = re.compile(rf"{SCANCEL_REFUSED_MARKER}=(\w+)")
 SCANCEL_EXIT_MARKER = "srunx-scancel-exit"
 _EXIT_LINE_RE = re.compile(rf"{SCANCEL_EXIT_MARKER}=(\d+)")
 
@@ -96,11 +111,18 @@ _UID_LINE_RE = re.compile(r"srunx-uid=(\d+)")
 
 
 def scancel_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """*environ* without ``SLURM_CLUSTERS`` and any ``SCANCEL_*`` variable."""
+    """*environ* for scancel: without ``SCANCEL_*`` and an empty ``SLURM_CLUSTERS``.
+
+    Raises :class:`AmbiguousClustersError` when ``SLURM_CLUSTERS`` names
+    several clusters (or ``all``).
+    """
+    clusters = environ.get("SLURM_CLUSTERS")
+    if clusters is not None and ("," in clusters or clusters.lower() == "all"):
+        raise AmbiguousClustersError(clusters)
     return {
         key: value
         for key, value in environ.items()
-        if key != "SLURM_CLUSTERS" and not key.startswith("SCANCEL_")
+        if not key.startswith("SCANCEL_") and (key != "SLURM_CLUSTERS" or value)
     }
 
 
@@ -196,10 +218,11 @@ def parse_uid(stdout: str) -> str:
 
 
 def remote_scancel_command(argv: Sequence[str]) -> str:
-    """Shell command for *argv* on the cluster: scancel's environment cleaned,
-    then :data:`SCANCEL_EXIT_MARKER` with scancel's exit status on stdout."""
+    """Shell command for *argv* on the cluster: scancel's environment checked
+    and cleaned (:data:`SCANCEL_ENV_PREFIX`), then :data:`SCANCEL_EXIT_MARKER`
+    with scancel's exit status on stdout."""
     return (
-        SCANCEL_UNSET_PREFIX
+        SCANCEL_ENV_PREFIX
         + shlex.join(argv)
         + f"; printf '{SCANCEL_EXIT_MARKER}=%s\\n' \"$?\""
     )
@@ -213,6 +236,15 @@ def parse_scancel_exit(stdout: str) -> int | None:
         if (match := _EXIT_LINE_RE.fullmatch(line.strip()))
     ]
     return int(codes[0]) if len(codes) == 1 else None
+
+
+def parse_scancel_refusal(stdout: str) -> str | None:
+    """The variable the remote shell refused to run scancel with
+    (:data:`SCANCEL_REFUSED_MARKER` on a line of its own), or ``None``."""
+    for line in stdout.splitlines():
+        if match := _REFUSED_LINE_RE.fullmatch(line.strip()):
+            return match[1]
+    return None
 
 
 @dataclass
@@ -294,7 +326,12 @@ def classify_scancel(
 
 _ALREADY_DONE = "already completing or completed"
 # slurm_strerror texts for a kill request that may not have reached slurmctld.
-_NOT_REACHED = ("unable to contact slurm controller", "socket timed out")
+_NOT_REACHED = (
+    "unable to contact slurm controller",
+    "socket timed out",
+    "backup controller in standby mode",
+    "zero bytes were transmitted or received",
+)
 
 
 def raise_unless_cancelled(outcome: CancelOutcome) -> None:
