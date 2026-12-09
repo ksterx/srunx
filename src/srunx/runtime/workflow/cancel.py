@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 from srunx.common.logging import get_logger
@@ -100,31 +100,43 @@ def _cell_ids(
     return [int(r[0]) for r in rows]
 
 
-def _run_jobs(
+def _run_job_rows(
     conn: sqlite3.Connection, run_ids: Iterable[int]
-) -> list[tuple[str, str, str]]:
-    """``(job_id, label, scheduler_key)`` of every job the runs are known to have.
+) -> list[tuple[str, str, str, str]]:
+    """``(job_id, label, scheduler_key, recorded status)`` of every job the runs
+    are known to have.
 
     Memberships first (their job names label warnings), then
     ``jobs.workflow_run_id`` rows; each job id once.
     """
-    found: dict[str, tuple[str, str]] = {}
+    found: dict[str, tuple[str, str, str]] = {}
     for run_id in run_ids:
         rows = conn.execute(
-            "SELECT j.job_id, wrj.job_name, j.scheduler_key "
+            "SELECT j.job_id, wrj.job_name, j.scheduler_key, j.status "
             "FROM workflow_run_jobs wrj JOIN jobs j ON j.id = wrj.jobs_row_id "
             "WHERE wrj.workflow_run_id = ? ORDER BY wrj.id",
             (run_id,),
         ).fetchall()
         rows += conn.execute(
-            "SELECT job_id, name, scheduler_key FROM jobs "
+            "SELECT job_id, name, scheduler_key, status FROM jobs "
             "WHERE workflow_run_id = ? ORDER BY id",
             (run_id,),
         ).fetchall()
-        for job_id, label, key in rows:
+        for job_id, label, key, status in rows:
             if job_id is not None and str(job_id) not in found:
-                found[str(job_id)] = (str(label or job_id), str(key or ""))
-    return [(jid, label, key) for jid, (label, key) in found.items()]
+                found[str(job_id)] = (
+                    str(label or job_id),
+                    str(key or ""),
+                    str(status or ""),
+                )
+    return [(jid, label, key, status) for jid, (label, key, status) in found.items()]
+
+
+def _run_jobs(
+    conn: sqlite3.Connection, run_ids: Iterable[int]
+) -> list[tuple[str, str, str]]:
+    """``(job_id, label, scheduler_key)`` of :func:`_run_job_rows`."""
+    return [(jid, label, key) for jid, label, key, _ in _run_job_rows(conn, run_ids)]
 
 
 def verify_run_target(
@@ -188,6 +200,7 @@ def _cancel_jobs(
     scheduler_key: str | None = None,
     *,
     cancel_for: CancelFor | None = None,
+    recorded: Mapping[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Cancel each job on the scheduler it was recorded on.
 
@@ -200,7 +213,10 @@ def _cancel_jobs(
 
     A job that had already ended is neither cancelled nor a warning: scancel
     reports it as completing / completed, or as an unknown id once the
-    controller has forgotten it.
+    controller has forgotten it. An unknown id counts as ended only when
+    *recorded* (job id -> last recorded status) says the job ended; otherwise
+    it is a warning, since scancel may be asking another cluster than the one
+    the job was submitted to.
     """
     from srunx.common.exceptions import (
         JobAlreadyTerminalError,
@@ -209,6 +225,7 @@ def _cancel_jobs(
         TransportConnectionError,
         TransportTimeoutError,
     )
+    from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
     unreachable = (TransportConnectionError, TransportAuthError, TransportTimeoutError)
     cancelled: list[str] = []
@@ -236,8 +253,18 @@ def _cancel_jobs(
         try:
             canceller(job_id)
             cancelled.append(job_id)
-        except (JobAlreadyTerminalError, JobNotFoundError) as exc:
+        except JobAlreadyTerminalError as exc:
             logger.info("{}: job {} had already ended: {}", label, job_id, exc)
+        except JobNotFoundError as exc:
+            status = (recorded or {}).get(job_id, "")
+            if status.upper() in SLURM_TERMINAL_JOB_STATES:
+                logger.info("{}: job {} had already ended: {}", label, job_id, exc)
+            else:
+                last = f"last recorded {status}" if status else "no recorded status"
+                warnings.append(
+                    f"{label}: the scheduler does not know job {job_id} ({last}); "
+                    "it was not cancelled"
+                )
         except unreachable as exc:
             if key:
                 down[key] = str(exc)
@@ -324,14 +351,19 @@ def cancel_workflow_run(
         _finalize_cancelled(c, run_id, status, terminal_statuses)
         if control is not None:
             control.request_cancel()  # waits out an in-flight submission
-        jobs = _run_jobs(c, [run_id])
+        rows = _run_job_rows(c, [run_id])
+        jobs = [(jid, label, key) for jid, label, key, _ in rows]
         if control is not None:
             known = {jid for jid, _, _ in jobs}
             jobs += [
                 (jid, jid, "") for jid in control.submitted_ids if jid not in known
             ]
         cancelled, warnings = _cancel_jobs(
-            jobs, cancel_job, scheduler_key, cancel_for=cancel_for
+            jobs,
+            cancel_job,
+            scheduler_key,
+            cancel_for=cancel_for,
+            recorded={jid: status for jid, _, _, status in rows},
         )
         final = _run_status(c, "workflow", run_id) or "cancelled"
     return CancelResult(
@@ -397,8 +429,13 @@ def cancel_sweep_run(
             for cell_id in running:
                 _finalize_cancelled(c, cell_id, "running", TERMINAL_STATUSES)
         signalled = sorted(set(running_before) | set(running))
+        rows = _run_job_rows(c, signalled)
         cancelled, warnings = _cancel_jobs(
-            _run_jobs(c, signalled), cancel_job, scheduler_key, cancel_for=cancel_for
+            [(jid, label, key) for jid, label, key, _ in rows],
+            cancel_job,
+            scheduler_key,
+            cancel_for=cancel_for,
+            recorded={jid: status for jid, _, _, status in rows},
         )
         final = _run_status(c, "sweep", sweep_run_id) or status
     return CancelResult(

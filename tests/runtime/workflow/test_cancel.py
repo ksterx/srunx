@@ -58,7 +58,14 @@ def _run(status: str = "running", sweep_run_id: int | None = None) -> int:
     return run_id
 
 
-def _job(job_id: str, run_id: int, *, name: str = "j", key: str = "ssh:pyxis") -> None:
+def _job(
+    job_id: str,
+    run_id: int,
+    *,
+    name: str = "j",
+    key: str = "ssh:pyxis",
+    status: str = "RUNNING",
+) -> None:
     from srunx.observability.storage.repositories.jobs import JobRepository
 
     conn = _conn()
@@ -66,7 +73,7 @@ def _job(job_id: str, run_id: int, *, name: str = "j", key: str = "ssh:pyxis") -
         JobRepository(conn).record_submission(
             job_id=job_id,
             name=name,
-            status="RUNNING",
+            status=status,
             submission_source="mcp",
             workflow_run_id=run_id,
             transport_type="ssh" if key.startswith("ssh:") else "local",
@@ -255,9 +262,10 @@ class TestCancelWorkflowRun:
     def test_jobs_that_already_ended_do_not_fail_the_cancel(self) -> None:
         """#283: with ``scancel -v`` an ended job is reported, not cancelled.
 
-        A job purged from the controller (``Invalid job id``) and one that is
-        completing or completed are neither cancelled nor warnings; the run
-        still ends ``cancelled`` and the running job is cancelled.
+        A job recorded as finished that the controller has forgotten
+        (``Invalid job id``) and one that is completing or completed are
+        neither cancelled nor warnings; the run still ends ``cancelled`` and
+        the running job is cancelled.
         """
         import subprocess
         from unittest.mock import patch
@@ -265,7 +273,7 @@ class TestCancelWorkflowRun:
         from srunx.slurm.clients.local import LocalClient
 
         run_id = _run()
-        _job("10", run_id, name="a", key="local")
+        _job("10", run_id, name="a", key="local", status="COMPLETED")
         _job("11", run_id, name="b", key="local")
         _job("12", run_id, name="c", key="local")
         ended = {
@@ -292,6 +300,32 @@ class TestCancelWorkflowRun:
         assert result.cancelled_job_ids == ("12",)
         assert result.warnings == ()
         assert result.status == "cancelled"
+        assert _status(run_id) == "cancelled"
+
+    def test_unknown_job_last_recorded_running_is_a_warning(self) -> None:
+        """scancel may be asking another cluster than sbatch used, so an id it
+        does not know only counts as ended when the run recorded it ended."""
+        import subprocess
+        from unittest.mock import patch
+
+        from srunx.slurm.clients.local import LocalClient
+
+        run_id = _run()
+        _job("10", run_id, name="a", key="local", status="RUNNING")
+        answer = subprocess.CompletedProcess(
+            ["scancel"],
+            0,
+            "",
+            "scancel: Terminating job 10\n"
+            "scancel: error: Kill job error on job id 10: Invalid job id specified\n",
+        )
+        with patch("srunx.slurm.clients.local.subprocess.run", return_value=answer):
+            result = cancel_workflow_run(run_id, cancel_job=LocalClient().cancel)
+        assert result.cancelled_job_ids == ()
+        assert len(result.warnings) == 1
+        warning = result.warnings[0]
+        assert warning.startswith("a: ") and "10" in warning
+        assert "RUNNING" in warning and "does not know" in warning
         assert _status(run_id) == "cancelled"
 
     def test_an_unconfirmed_cancel_is_a_warning(self) -> None:
@@ -590,6 +624,23 @@ class TestCancelJobsPerScheduler:
         )
         assert cancelled == []
         assert len(warnings) == 1 and "ssh:gone" in warnings[0]
+
+    def test_unknown_job_counts_as_ended_only_when_recorded_ended(self) -> None:
+        from srunx.common.exceptions import JobNotFoundError
+        from srunx.runtime.workflow.cancel import _cancel_jobs
+
+        def unknown(job_id: str) -> None:
+            raise JobNotFoundError(f"Job {job_id} not found")
+
+        cancelled, warnings = _cancel_jobs(
+            [("1", "a", "ssh:a"), ("2", "b", "ssh:a"), ("3", "c", "")],
+            unknown,
+            recorded={"1": "COMPLETED", "2": "RUNNING"},
+        )
+        assert cancelled == []
+        assert len(warnings) == 2
+        assert warnings[0].startswith("b: ") and "job 2" in warnings[0]
+        assert warnings[1].startswith("c: ") and "job 3" in warnings[1]
 
     def test_an_unreachable_scheduler_is_tried_once(self) -> None:
         from srunx.common.exceptions import TransportConnectionError
