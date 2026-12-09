@@ -4,8 +4,10 @@
 recorded at submission until something observes it again. Before display,
 the rows that are not terminal are grouped by cluster (``scheduler_key``) and
 each cluster is asked via :func:`srunx.slurm.accounting.query_job_states`
-(batched: one ``sacct`` per 500 jobs), within :data:`REFRESH_TIMEOUT_SECONDS`
-and never while an earlier query to it that timed out is still running. What it
+(batched: one ``sacct`` per 500 jobs). Each query is bounded by its transport:
+over SSH by the cluster's ``connect_timeout`` and ``command_timeout`` (#282),
+locally by the runner's subprocess timeout, and on both by ``timeout`` around
+``sacct`` where the machine has it. What it
 reports is stored back into the DB so later reads (and the Web UI) see it,
 with compare-and-set: a row another observer changed since it was read keeps
 (and shows) the stored value (see
@@ -26,8 +28,6 @@ refreshed), ``"sacct"`` (refreshed now), ``"unavailable"`` or ``"not_found"``.
 
 from __future__ import annotations
 
-import contextvars
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -54,9 +54,6 @@ cluster could not be asked."""
 TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
 
 _MAX_IDS_IN_WARNING = 10
-# Wall-clock budget per cluster for connecting and running its ``sacct`` calls
-# (which is itself bounded remotely by STATE_QUERY_TIMEOUT, see accounting).
-REFRESH_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass
@@ -75,15 +72,14 @@ def refresh_history_rows(
     query: StateQuery,
     *,
     persist: bool = True,
-    timeout: float = REFRESH_TIMEOUT_SECONDS,
 ) -> RefreshResult:
     """Return *rows* with non-terminal states refreshed; see the module docstring.
 
     *rows* are :meth:`JobRepository.list_recent_as_dict` dicts (they carry
     ``scheduler_key``); they are copied, not modified. *query* is called once
-    per ``scheduler_key`` that has non-terminal rows and is given *timeout*
-    seconds; an exception or the deadline marks that cluster unavailable and
-    is reported in ``warnings``.
+    per ``scheduler_key`` that has non-terminal rows, in the caller's thread
+    (the transport bounds how long it takes); an exception marks that cluster
+    unavailable and is reported in ``warnings``.
 
     A row the DB changed between the read and the write (the poller or a CLI
     monitor stored a state meanwhile) keeps that stored state, shown with its
@@ -103,7 +99,7 @@ def refresh_history_rows(
         read_status = {str(r["job_id"]): str(r.get("status")) for r in group}
         ids = list(read_status)
         try:
-            states = _call_with_deadline(query, scheduler_key, ids, timeout)
+            states = query(scheduler_key, ids)
         except Exception as exc:  # noqa: BLE001 — contained to this cluster
             warnings.append(
                 f"Could not refresh job states on cluster {label!r}: "
@@ -153,69 +149,6 @@ def refresh_history_rows(
             )
 
     return RefreshResult(rows=out, warnings=warnings)
-
-
-# Scheduler keys with a refresh query that passed its deadline and has not
-# ended yet, with how many such queries there are. A long-lived MCP server
-# would otherwise start a new thread and SSH connection on every call against
-# a hung cluster. Queries still within their deadline do not count, so
-# concurrent healthy calls to one cluster all run.
-_hung: dict[str, int] = {}
-_hung_lock = threading.Lock()
-
-
-def _call_with_deadline(
-    query: StateQuery, scheduler_key: str, ids: list[str], timeout: float
-) -> dict[str, JobSnapshot]:
-    """Run *query* in a daemon thread and give up after *timeout* seconds.
-
-    The SSH connect has no timeout of its own, so a black-holed host would
-    otherwise hold the command for the OS TCP timeout. A query cut off here
-    keeps running in its daemon thread (it cannot be interrupted) but its
-    answer is discarded and it does not keep the process alive. Until it
-    ends, new calls for the same cluster fail at once and the cluster is
-    reported unavailable.
-    """
-    with _hung_lock:
-        if _hung.get(scheduler_key):
-            raise RuntimeError(
-                "an earlier query to this cluster timed out and is still running"
-            )
-
-    box: dict[str, Any] = {}
-    marked_hung = False
-    done = threading.Event()
-    ctx = contextvars.copy_context()
-
-    def target() -> None:
-        try:
-            box["value"] = ctx.run(query, scheduler_key, ids)
-        except BaseException as exc:  # noqa: BLE001 — re-raised by the caller
-            box["error"] = exc
-        finally:
-            # ``done`` is set under the lock so the caller's "still running?"
-            # check and this release cannot interleave.
-            with _hung_lock:
-                if marked_hung:
-                    left = _hung.get(scheduler_key, 0) - 1
-                    if left > 0:
-                        _hung[scheduler_key] = left
-                    else:
-                        _hung.pop(scheduler_key, None)
-                done.set()
-
-    threading.Thread(
-        target=target, name=f"history-refresh-{scheduler_key}", daemon=True
-    ).start()
-    if not done.wait(timeout):
-        with _hung_lock:
-            if not done.is_set():
-                marked_hung = True
-                _hung[scheduler_key] = _hung.get(scheduler_key, 0) + 1
-                raise TimeoutError(f"timed out after {timeout:g} s")
-    if "error" in box:
-        raise box["error"]
-    return box["value"]  # type: ignore[no-any-return]
 
 
 def _mark_unknown(row: dict[str, Any], source: StateSource) -> None:
