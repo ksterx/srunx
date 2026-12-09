@@ -54,9 +54,6 @@ class RemoteFileManager:
 
     def upload_file(self, local_path: str, remote_path: str | None = None) -> str:
         """Upload a local file to the server and return the remote path."""
-        if not self._conn.sftp_client:
-            raise ConnectionError("SFTP client is not connected")
-
         local_path_obj = Path(local_path)
         if not local_path_obj.exists():
             raise FileNotFoundError(f"Local file not found: {local_path}")
@@ -70,7 +67,7 @@ class RemoteFileManager:
 
         try:
             with self._conn.sftp_guard():
-                self._conn.sftp_client.put(str(local_path_obj), remote_path)
+                self._conn.sftp().put(str(local_path_obj), remote_path)
             if local_path_obj.suffix in [".sh", ".py", ".pl", ".r"]:
                 self._conn.execute_command(f"chmod +x {shlex.quote(remote_path)}")
             if self._conn.verbose:
@@ -100,11 +97,9 @@ class RemoteFileManager:
 
     def write_remote_file(self, remote_path: str, content: str) -> None:
         """Write content to a remote file via SFTP."""
-        if not self._conn.sftp_client:
-            raise ConnectionError("SFTP client is not connected")
         with (
             self._conn.sftp_guard(),
-            self._conn.sftp_client.open(remote_path, "w") as f,
+            self._conn.sftp().open(remote_path, "w") as f,
         ):
             f.write(content)
 

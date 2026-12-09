@@ -42,8 +42,9 @@ class TestWriteRemoteFile:
 
     def test_no_connection(self, client):
         client.connection.sftp_client = None
+        client.connection.ssh_client = None  # SFTP opens lazily on the session
 
-        with pytest.raises(ConnectionError, match="SFTP client is not connected"):
+        with pytest.raises(ConnectionError, match="not connected"):
             client.files.write_remote_file("/remote/path/file.txt", "content")
 
 

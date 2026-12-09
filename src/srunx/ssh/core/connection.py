@@ -5,12 +5,20 @@ protocol.  SLURM-specific initialization is deliberately excluded --
 that responsibility belongs to :class:`SlurmRemoteClient`.
 
 Every wait on the network is bounded (#282). ``connect_timeout`` limits each
-phase of opening the connection (TCP connect, SSH banner, key exchange,
-authentication, opening a channel); ``command_timeout`` limits how long a
-remote command, or an SFTP request, may go without sending anything. A host
-that stops answering (dropped VPN, sleeping laptop) therefore fails within
-those limits instead of the OS TCP timeout. After a timeout the connection is
-closed, so the next call opens a new one rather than reusing a dead transport.
+step of opening the connection (TCP connect, SSH banner, key exchange,
+authentication) and each step of starting a command or the SFTP session
+(opening the channel, the server's answer to the exec / subsystem request,
+the SFTP version handshake). ``command_timeout`` limits how long a running
+command may go without output on stdout or stderr, how long its exit status
+may take after the output ends, and how long an SFTP request may go
+unanswered. A host that stops answering (dropped VPN, sleeping laptop)
+therefore fails within those limits instead of the OS TCP timeout. After a
+timeout the connection is closed, so the next call opens a new one rather
+than reusing a dead transport.
+
+paramiko waits for the answer to an exec or subsystem request with no limit
+of its own; :class:`_ReplyWatchdog` closes the channel when the answer is
+late, which wakes that wait.
 """
 
 from __future__ import annotations
@@ -18,9 +26,11 @@ from __future__ import annotations
 import contextlib
 import getpass
 import os
+import select
 import shlex
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 import paramiko  # type: ignore
@@ -39,9 +49,56 @@ if TYPE_CHECKING:
 _logger = get_logger(__name__)
 
 #: Lower bound for remote commands that normally print nothing for minutes:
-#: ``sbatch`` retrying a busy controller, ``sacct`` over a long range, a
-#: recursive ``find`` for log files. A larger ``command_timeout`` still wins.
+#: ``sbatch`` retrying a busy controller, ``sacct`` over a long range or many
+#: jobs, a recursive ``find`` for log files. A larger ``command_timeout``
+#: still wins.
 LONG_COMMAND_TIMEOUT = 300.0
+
+_READ_CHUNK = 32768
+
+
+def _close_quietly(channel: paramiko.Channel) -> None:
+    """Close *channel*; a transport torn down meanwhile is not an error."""
+    try:
+        channel.close()
+    except Exception as exc:  # noqa: BLE001 — sending the close message failed
+        _logger.debug("Closing SSH channel failed: {}", exc)
+
+
+class _ReplyWatchdog:
+    """Close *channel* if the ``with`` block is still running after *limit* s.
+
+    paramiko's ``Channel.exec_command`` / ``invoke_subsystem`` wait for the
+    server's answer on an event with no timeout; closing the channel sets
+    that event, so the wait ends with an ``SSHException``. :attr:`fired`
+    then says the close was ours.
+    """
+
+    def __init__(self, channel: paramiko.Channel, limit: float) -> None:
+        self._channel = channel
+        self._lock = threading.Lock()
+        self._done = False
+        self.fired = False
+        self._timer = threading.Timer(limit, self._expire)
+        self._timer.daemon = True
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self.fired = True
+        # Marks the channel closed (which ends the wait) before it sends the
+        # close message, so a send failure there changes nothing.
+        _close_quietly(self._channel)
+
+    def __enter__(self) -> _ReplyWatchdog:
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._timer.cancel()
+        with self._lock:
+            self._done = True
 
 
 class SSHConnection:
@@ -108,7 +165,12 @@ class SSHConnection:
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Establish SSH + SFTP transport (no SLURM init)."""
+        """Establish the SSH transport (no SLURM init).
+
+        The SFTP session is opened on first use (:meth:`sftp`): most work
+        (``squeue``, ``sacct``, log reads) never needs it, and a stalled
+        ``sftp-server`` (a hung home directory) must not block the connect.
+        """
         started = time.monotonic()
         try:
             if self.proxy_jump:
@@ -160,11 +222,6 @@ class SSHConnection:
                     connect_kwargs["sock"] = self._proxy_sock
                 self.ssh_client.connect(**connect_kwargs)
 
-            # Create SFTP client for file transfers. A stalled SFTP request
-            # then raises instead of waiting forever (see ``sftp_guard``).
-            self.sftp_client = self.ssh_client.open_sftp()
-            self.sftp_client.get_channel().settimeout(self.command_timeout)
-
             # Create temp directory on server
             self.execute_command(f"mkdir -p {shlex.quote(self.temp_dir)}")
 
@@ -197,10 +254,16 @@ class SSHConnection:
         The TCP connect raises ``TimeoutError``. paramiko reports its other
         waits (banner, key exchange, authentication, channel open) as a plain
         ``SSHException``, so those count when the connect lasted at least
-        ``connect_timeout``. A command that timed out after the connection
-        was up is already a :class:`TransportTimeoutError` with its own text.
+        ``connect_timeout``. A rejected key or host key is an answer, however
+        long it took, and a command that timed out after the connection was
+        up is already a :class:`TransportTimeoutError` with its own text.
         """
-        if isinstance(error, TransportTimeoutError):
+        answered = (
+            TransportTimeoutError,
+            paramiko.AuthenticationException,
+            paramiko.BadHostKeyException,
+        )
+        if isinstance(error, answered):
             return False
         if isinstance(error, TimeoutError):
             return True
@@ -269,54 +332,156 @@ class SSHConnection:
         """Run *command* remotely; return ``(stdout, stderr, exit code)``.
 
         *timeout* (default :attr:`command_timeout`) is how long the command
-        may go without sending output, and how long its exit status may take
-        after the output ends; a command that keeps printing is never cut
-        off. Opening the channel is bounded by :attr:`connect_timeout` too.
+        may go without output on stdout or stderr (output on either resets
+        it), and how long its exit status may take after the output ends; a
+        command that keeps printing is never cut off. Opening the channel and
+        the server's answer to the exec request are bounded by
+        :attr:`connect_timeout` too.
 
         Raises:
             TransportTimeoutError: A limit passed. The connection has been
                 closed, so the next call reconnects.
         """
+        limit = self.command_timeout if timeout is None else timeout
+        start_limit = min(limit, self.connect_timeout)
+        channel = self._open_channel(start_limit)
+        try:
+            self._await_reply(
+                channel,
+                start_limit,
+                "command start",
+                lambda: channel.exec_command(command),
+            )
+            try:
+                stdout, stderr = self._read_until_eof(channel, limit)
+                if not channel.status_event.wait(limit):
+                    raise TimeoutError("no exit status")
+            except TimeoutError as exc:
+                raise self._timed_out("command", limit, "command_timeout") from exc
+            exit_code = channel.recv_exit_status()
+        finally:
+            _close_quietly(channel)  # also frees the pipe behind ``fileno()``
+
+        return (
+            stdout.decode("utf-8", errors="replace"),
+            stderr.decode("utf-8", errors="replace"),
+            exit_code,
+        )
+
+    def _open_channel(self, limit: float) -> paramiko.Channel:
+        """Open a session channel; give up after *limit* seconds."""
         if not self.ssh_client:
             raise ConnectionError("SSH client is not connected")
-        limit = self.command_timeout if timeout is None else timeout
-        open_limit = min(limit, self.connect_timeout)
-
+        transport = self.ssh_client.get_transport()
+        if transport is None or not transport.is_active():
+            raise paramiko.SSHException("SSH session not active")
         started = time.monotonic()
         try:
-            _stdin, stdout, stderr = self.ssh_client.exec_command(
-                command, timeout=open_limit
-            )
+            return transport.open_session(timeout=limit)
         except paramiko.SSHException as exc:
-            # paramiko gives up opening the channel with a plain SSHException
-            # ("Timeout opening channel."); only the elapsed time says why.
-            if time.monotonic() - started < open_limit:
+            # paramiko gives up with a plain SSHException ("Timeout opening
+            # channel."); only the elapsed time says why.
+            if time.monotonic() - started < limit:
                 raise
-            raise self._timed_out(
-                "channel open", open_limit, "connect_timeout"
-            ) from exc
+            raise self._timed_out("channel open", limit, "connect_timeout") from exc
 
-        channel = stdout.channel
+    def _await_reply(
+        self,
+        channel: paramiko.Channel,
+        limit: float,
+        what: str,
+        request: Callable[[], object],
+    ) -> None:
+        """Send *request* on *channel*; time out if its answer is late."""
+        watchdog = _ReplyWatchdog(channel, limit)
         try:
-            channel.settimeout(limit)
-            stdout_data = stdout.read().decode("utf-8", errors="replace")
-            stderr_data = stderr.read().decode("utf-8", errors="replace")
-            if not channel.status_event.wait(limit):
-                raise TimeoutError("no exit status")
-        except TimeoutError as exc:  # ``socket.timeout`` from a channel read
-            raise self._timed_out("command", limit, "command_timeout") from exc
-        exit_code = channel.recv_exit_status()
+            with watchdog:
+                request()
+        except Exception as exc:
+            if watchdog.fired:
+                raise self._timed_out(what, limit, "connect_timeout") from exc
+            raise
+        if watchdog.fired:  # answered just as the watchdog closed the channel
+            raise self._timed_out(what, limit, "connect_timeout")
 
-        return stdout_data, stderr_data, exit_code
+    @staticmethod
+    def _read_until_eof(channel: paramiko.Channel, limit: float) -> tuple[bytes, bytes]:
+        """Read stdout and stderr until EOF.
+
+        Raises ``TimeoutError`` after *limit* seconds without data on either
+        stream. ``fileno()`` is readable while either stream has data and
+        after EOF, so the wait between chunks is a ``select``, not a poll.
+        """
+        stdout, stderr = bytearray(), bytearray()
+        ready = channel.fileno()
+        deadline = time.monotonic() + limit
+        while True:
+            # Read EOF first: data that came before it is buffered by now.
+            at_eof = bool(channel.eof_received) or channel.closed
+            got = False
+            while channel.recv_ready():
+                stdout += channel.recv(_READ_CHUNK)
+                got = True
+            while channel.recv_stderr_ready():
+                stderr += channel.recv_stderr(_READ_CHUNK)
+                got = True
+            if at_eof:
+                return bytes(stdout), bytes(stderr)
+            if got:
+                deadline = time.monotonic() + limit
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no output")
+            select.select([ready], [], [], remaining)
+
+    def sftp(self) -> paramiko.SFTPClient:
+        """The SFTP session, opened on first use.
+
+        Opening it is bounded like starting a command (``connect_timeout``
+        for the channel, the subsystem request and the version handshake);
+        its requests then carry :attr:`command_timeout` (see
+        :meth:`sftp_guard`).
+
+        Raises:
+            ConnectionError: Not connected.
+            TransportTimeoutError: The SFTP server did not start in time. The
+                connection has been closed.
+        """
+        if self.sftp_client is None:
+            if not self.ssh_client:
+                raise ConnectionError("SFTP client is not connected")
+            self.sftp_client = self._open_sftp()
+        return self.sftp_client
+
+    def _open_sftp(self) -> paramiko.SFTPClient:
+        limit = self.connect_timeout
+        channel = self._open_channel(limit)
+        try:
+            self._await_reply(
+                channel, limit, "SFTP start", lambda: channel.invoke_subsystem("sftp")
+            )
+            channel.settimeout(limit)
+            try:
+                # The version handshake is a channel read: bounded by the
+                # channel timeout.
+                client = paramiko.SFTPClient(channel)
+            except TimeoutError as exc:
+                raise self._timed_out("SFTP start", limit, "connect_timeout") from exc
+        except BaseException:
+            _close_quietly(channel)
+            raise
+        channel.settimeout(self.command_timeout)
+        return client
 
     @contextlib.contextmanager
     def sftp_guard(self) -> Iterator[None]:
         """Report a stalled SFTP request inside the block as a timeout.
 
         The SFTP channel carries :attr:`command_timeout` (set in
-        :meth:`connect`), so a request with no answer raises
-        ``TimeoutError``; this closes the connection and raises
-        :class:`TransportTimeoutError` instead.
+        :meth:`sftp`), so a request with no answer raises ``TimeoutError``;
+        this closes the connection and raises :class:`TransportTimeoutError`
+        instead.
         """
         try:
             yield
