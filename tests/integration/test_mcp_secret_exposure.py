@@ -1,8 +1,9 @@
 """No MCP tool output carries secret material (REQ-H6).
 
 Sentinels are planted where srunx can reach them: a secrets-file value on the
-fake remote, an endpoint webhook URL in the DB, and the contents of a key
-file. Every read tool is called and the serialized output is searched.
+fake remote, an endpoint webhook URL in the DB, the contents of a key file and
+a configured ``env_vars`` value. Every read tool is called and the serialized
+output is searched.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from srunx.mcp.tools.history import job_history
 from srunx.mcp.tools.jobs import submit_job
 from srunx.mcp.tools.notifications import attach_notification, list_endpoints
 from srunx.mcp.tools.workflow_runs import get_workflow_run
+from srunx.mcp.tools.workflows import get_workflow, validate_workflow
 
 SECRET_FILE_VALUE = "SENTINEL-secrets-file-3f9a1c"
 WEBHOOK_URL = "https://hooks.slack.com/services/TSENTINEL/BSENTINEL/SENTINELtoken9z"
@@ -35,6 +37,7 @@ SENTINELS = (
     "SENTINELtoken9z",
     "TSENTINEL",
     KEY_FILE_CONTENT,
+    ENV_VAR_VALUE,
 )
 
 
@@ -57,7 +60,13 @@ def planted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         'default_cluster = "local"\n\n'
         '[clusters.local]\ntransport = "local"\n\n'
         '[clusters.ssh1]\ntransport = "ssh"\nhostname = "h.example.com"\n'
-        f'username = "u"\nkey_filename = "{key}"\n'
+        f'username = "u"\nkey_filename = "{key}"\n\n'
+        f'[defaults.environment.env_vars]\nAPI_KEY = "{ENV_VAR_VALUE}"\n'
+    )
+    # A command job without its own environment inherits the configured
+    # env_vars when the workflow loads.
+    (tmp_path / "wf.yaml").write_text(
+        "name: w\njobs:\n  - name: a\n    command: [echo, hi]\n"
     )
     clear_settings_cache()
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -100,10 +109,13 @@ def _fake_transport(cluster: str, **_kw: Any) -> Iterator[MagicMock]:
     yield _ssh_rt()
 
 
-def _all_outputs() -> dict[str, Any]:
+def _all_outputs(planted: Path) -> dict[str, Any]:
     env = RemoteEnv("/home/u", "/home/u/.local/share", "/home/u/.config")
+    workflow = str(planted.parent / "wf.yaml")
     outputs: dict[str, Any] = {}
     outputs["get_config"] = get_config(cluster="ssh1")
+    outputs["get_workflow"] = get_workflow(workflow, cluster="ssh1")
+    outputs["validate_workflow"] = validate_workflow(workflow, cluster="ssh1")
     outputs["list_clusters"] = list_clusters()
     outputs["show_cluster"] = show_cluster(cluster="ssh1")
     outputs["config_paths"] = config_paths()
@@ -123,7 +135,7 @@ def _all_outputs() -> dict[str, Any]:
 
 
 def test_no_tool_output_contains_a_sentinel(planted: Path) -> None:
-    outputs = _all_outputs()
+    outputs = _all_outputs(planted)
     # a tool that failed early would pass the search below for the wrong reason
     failed = {n: o.get("error") for n, o in outputs.items() if not o.get("success")}
     assert not failed
@@ -134,9 +146,12 @@ def test_no_tool_output_contains_a_sentinel(planted: Path) -> None:
 
 
 def test_planted_values_are_reachable_by_the_tools(planted: Path) -> None:
-    outputs = _all_outputs()
+    outputs = _all_outputs(planted)
     assert [e["name"] for e in outputs["list_endpoints"]["endpoints"]] == ["ops"]
     assert outputs["show_cluster"]["key_file"] == str(planted)
+    assert outputs["get_config"]["environment"]["env_var_names"] == ["API_KEY"]
+    job = outputs["get_workflow"]["jobs"][0]
+    assert job["environment"]["env_var_names"] == ["API_KEY"]
 
 
 def test_show_cluster_reports_env_var_names_only(planted: Path) -> None:
@@ -149,6 +164,20 @@ def test_show_cluster_reports_env_var_names_only(planted: Path) -> None:
     out = show_cluster(cluster="ssh1")
     assert out["defaults"]["environment"]["env_var_names"] == ["API_KEY"]
     assert ENV_VAR_VALUE not in json.dumps(out, default=str)
+
+
+def test_get_config_reports_env_var_names_only(planted: Path) -> None:
+    cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+    cfg.write_text(
+        cfg.read_text()
+        + f'\n[clusters.ssh1.defaults.environment.env_vars]\nAPI_KEY = "{ENV_VAR_VALUE}"\n'
+    )
+    clear_settings_cache()
+    out = get_config(cluster="ssh1")
+    assert out["success"], out
+    assert out["environment"]["env_var_names"] == ["API_KEY"]
+    assert "env_vars" not in out["environment"]
+    assert ENV_VAR_VALUE not in json.dumps(out, default=str) + repr(out)
 
 
 CONTAINER_ENV_VALUE = "SENTINEL-container-env-91ac3d"
