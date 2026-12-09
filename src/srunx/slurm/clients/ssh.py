@@ -46,7 +46,7 @@ from srunx.domain.job_ids import normalize_job_id
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
 # are referenced in default-value position on ``_record_job_submission``,
 # which ``from __future__ import annotations`` does not defer.
-from srunx.slurm.clients._ssh_helpers import _MountsOnly, _run_slurm_cmd
+from srunx.slurm.clients._ssh_helpers import _MountsOnly
 from srunx.slurm.clients._ssh_queries import (
     get_job as _get_job,
 )
@@ -81,7 +81,9 @@ from srunx.slurm.scancel import (
     ScancelResult,
     classify_scancel,
     parse_scancel_exit,
+    parse_scancel_refusal,
     parse_uid,
+    raise_unless_cancelled,
     remote_scancel_command,
     scancel_argv,
     validate_scancel_job_id,
@@ -442,17 +444,13 @@ class SlurmSSHClient:
     # ── Legacy aliases retained for pre-Protocol callers ──
 
     def cancel_job(self, job_id: str) -> None:
-        """Cancel a SLURM job via scancel.
+        """Cancel a SLURM job: the same as :meth:`cancel`.
 
         Legacy alias retained for pre-Protocol callers
         (``web.routers.jobs`` / ``web.routers.workflows``). New code
-        should call :meth:`cancel` instead, which raises typed
-        transport exceptions and aligns with
-        :class:`~srunx.slurm.protocols.JobOperations`. This
-        alias will remain until the remaining web router call sites
-        are migrated.
+        should call :meth:`cancel`.
         """
-        _run_slurm_cmd(self, f"scancel {shlex.quote(normalize_job_id(job_id))}")
+        self.cancel(job_id)
 
     def submit_job(
         self,
@@ -849,45 +847,16 @@ class SlurmSSHClient:
         return job
 
     def cancel(self, job_id: str) -> None:
-        """Cancel *job_id* on the remote cluster.
+        """Cancel *job_id* on the remote cluster: :meth:`cancel_many` for one id.
 
-        Raises :class:`~srunx.common.exceptions.JobNotFoundError` when ``scancel``
-        reports the job is missing, :class:`TransportError` subclasses
-        for SSH-layer failures. The legacy :meth:`cancel_job` API is
-        preserved below as a no-op alias for backwards compat.
+        Raises ``ValueError`` for an id scancel cannot take (before any remote
+        call); :class:`~srunx.common.exceptions.JobNotFoundError`,
+        ``JobAlreadyTerminalError``, ``JobCancelRefusedError`` or
+        ``SchedulerUnavailableError`` when scancel did not confirm the cancel
+        (:func:`~srunx.slurm.scancel.raise_unless_cancelled`);
+        :class:`TransportError` subclasses for SSH-layer failures.
         """
-
-        import paramiko
-
-        from srunx.common.exceptions import (
-            JobNotFoundError,
-            RemoteCommandError,
-            TransportAuthError,
-            TransportConnectionError,
-            TransportTimeoutError,
-        )
-
-        try:
-            _run_slurm_cmd(self, f"scancel {shlex.quote(normalize_job_id(job_id))}")
-        except paramiko.AuthenticationException as exc:
-            raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
-        except TimeoutError as exc:
-            raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
-        except paramiko.SSHException as exc:
-            raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
-        except TransportConnectionError:
-            raise  # the session could not be opened: not a scancel answer
-        except RuntimeError as exc:
-            # ``_run_slurm_cmd`` wraps non-zero-exit stderr into RuntimeError.
-            # SLURM's scancel emits "Invalid job id specified" for unknown
-            # ids; surface that as JobNotFoundError so callers can handle it as
-            # a user-level condition rather than a transport failure.
-            msg = str(exc).lower()
-            if "invalid job id" in msg or "invalid job specification" in msg:
-                raise JobNotFoundError(
-                    f"Job {job_id} not found on remote cluster"
-                ) from exc
-            raise RemoteCommandError(str(exc)) from exc
+        raise_unless_cancelled(self.cancel_many([job_id]).outcomes[0])
 
     def cancel_many(
         self,
@@ -898,17 +867,20 @@ class SlurmSSHClient:
     ) -> ScancelResult:
         """Cancel *job_ids* (and/or the remote user's jobs matching the filters).
 
-        One remote ``scancel -v`` with ``SLURM_CLUSTERS`` and ``SCANCEL_*``
-        unset, followed by a completion marker
-        (:func:`~srunx.slurm.scancel.remote_scancel_command`); filters carry ``--user=<uid>`` where the uid is read with
-        ``id -u`` first (a failure there cancels nothing and raises
-        :class:`RemoteCommandError`). scancel's answer never raises:
-        each id's outcome is in the result. SSH-layer failures raise
+        One remote ``scancel -v`` with ``SCANCEL_*`` unset, followed by a
+        completion marker (:func:`~srunx.slurm.scancel.remote_scancel_command`);
+        filters carry ``--user=<uid>`` where the uid is read with ``id -u``
+        first (a failure there cancels nothing and raises
+        :class:`RemoteCommandError`). One remote ``SLURM_CLUSTERS`` cluster is
+        kept; when it names several, the remote shell does not run scancel and
+        :class:`AmbiguousClustersError` is raised. scancel's answer never
+        raises: each id's outcome is in the result. SSH-layer failures raise
         :class:`TransportError` subclasses, like :meth:`cancel`.
         """
         import paramiko
 
         from srunx.common.exceptions import (
+            AmbiguousClustersError,
             RemoteCommandError,
             TransportAuthError,
             TransportConnectionError,
@@ -936,6 +908,8 @@ class SlurmSSHClient:
             raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
         except paramiko.SSHException as exc:
             raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
+        if parse_scancel_refusal(stdout) == "SLURM_CLUSTERS":
+            raise AmbiguousClustersError()
         # The marker is printed only once scancel has returned; without it the
         # remote side may have stopped between "Terminating" and the kill.
         scancel_exit = parse_scancel_exit(stdout)

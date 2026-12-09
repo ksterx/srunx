@@ -146,7 +146,15 @@ class JobOperations(Protocol):
         ...
 
     def cancel(self, job_id: str) -> None:
-        """Cancel *job_id*. Raises :class:`JobNotFoundError` if unknown."""
+        """Cancel *job_id*: :meth:`cancel_many` for one id.
+
+        Returns only when scancel confirmed the cancel. ``ValueError`` for an
+        id scancel cannot take (before any scheduler call); otherwise
+        :func:`srunx.slurm.scancel.raise_unless_cancelled` raises
+        :class:`JobNotFoundError` (unknown id), ``JobAlreadyTerminalError``,
+        ``JobCancelRefusedError`` or ``SchedulerUnavailableError`` (nothing
+        confirmed). Transport failures raise ``TransportError`` subclasses.
+        """
         ...
 
     def cancel_many(

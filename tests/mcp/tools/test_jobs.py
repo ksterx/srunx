@@ -972,20 +972,26 @@ class TestCancelJob:
         assert result["success"] is False
         assert "permission denied" in result["error"]
 
-    def test_local_scancel_refusal_is_not_unavailable(self):
-        """scancel answered (it refused): not ``unavailable``, which means
-        the scheduler could not be asked and invites a retry."""
-        import subprocess
+    def test_connection_failure_is_unavailable(self):
+        """Nothing confirmed the cancel: never a success, and a retry is safe."""
+        from srunx.common.exceptions import TransportConnectionError
 
-        rt = _make_rt("local")
-        rt.job_ops.cancel.side_effect = subprocess.CalledProcessError(
-            1, ["scancel", "5"], stderr="scancel: error: Access/permission denied\n"
-        )
+        rt = _make_rt("ssh")
+        rt.job_ops.cancel.side_effect = TransportConnectionError("connect timed out")
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
-            result = cancel_job(job_id="5", cluster="local")
+            result = cancel_job(job_id="5", cluster="prod")
         assert result["success"] is False
-        assert result["error_code"] == "submit_failed"
-        assert "permission denied" in result["error"]
+        assert result["error_code"] == "unavailable"
+        assert "connect timed out" in result["detail"]
+
+    @pytest.mark.parametrize("bad", ["0", "007", "4294967294", "5_[3-1]", "5_[1-5%2]"])
+    def test_ids_scancel_cannot_take_are_usage_errors(self, bad):
+        rt = _make_rt("ssh")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id=bad, cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == "usage_error"
+        rt.job_ops.cancel.assert_not_called()
 
     def test_local_cancel_unknown_job_is_not_found(self):
         from srunx.common.exceptions import JobNotFoundError
@@ -995,6 +1001,106 @@ class TestCancelJob:
         with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
             result = cancel_job(job_id="99999", cluster="local")
         assert result["error_code"] == "not_found"
+
+
+def _scancel_answer(reason: str | None) -> str:
+    """``scancel -v`` stderr for job 5, with a kill error when *reason* is set."""
+    stderr = "scancel: Terminating job 5\n"
+    if reason is not None:
+        stderr += f"scancel: error: Kill job error on job id 5: {reason}\n"
+    return stderr
+
+
+def _ssh_ops(stdout: str, stderr: str):
+    """A real SSH client whose remote SLURM shell gives one fixed answer."""
+    import threading
+    from types import SimpleNamespace
+
+    from srunx.slurm.clients.ssh import SlurmSSHClient
+
+    adapter = object.__new__(SlurmSSHClient)
+    adapter._io_lock = threading.RLock()
+    adapter._profile_name = "prod"
+    adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+    adapter._client = SimpleNamespace(  # type: ignore[assignment]
+        slurm=SimpleNamespace(
+            slurm_path=None,
+            execute_slurm_command=lambda *_a, **_k: (stdout, stderr, 0),
+        )
+    )
+    return adapter
+
+
+_VERDICTS = [
+    ("Invalid job id specified", 0, "not_found"),
+    ("Job/step already completing or completed", 0, "already_terminal"),
+    ("Access/permission denied", 210, "submit_failed"),
+]
+
+
+class TestCancelJobScancelVerdicts:
+    """#283: ``cancel_job`` reports what ``scancel -v`` said about the id.
+
+    Plain ``scancel`` exits 0 for an unknown or finished id, so these ran
+    through the real clients would all have been "Job cancelled".
+    """
+
+    @pytest.mark.parametrize(("reason", "returncode", "code"), _VERDICTS)
+    def test_local(self, reason, returncode, code):
+        import subprocess
+
+        from srunx.slurm.clients.local import LocalClient
+
+        rt = _make_rt("local")
+        rt.job_ops = LocalClient()
+        answer = subprocess.CompletedProcess(
+            ["scancel"], returncode, "", _scancel_answer(reason)
+        )
+        with (
+            patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)),
+            patch("srunx.slurm.clients.local.subprocess.run", return_value=answer),
+        ):
+            result = cancel_job(job_id="5", cluster="local")
+        assert result["success"] is False
+        assert result["error_code"] == code
+
+    @pytest.mark.parametrize(("reason", "exit_code", "code"), _VERDICTS)
+    def test_ssh(self, reason, exit_code, code):
+        rt = _make_rt("ssh")
+        rt.job_ops = _ssh_ops(
+            f"srunx-scancel-exit={exit_code}\n", _scancel_answer(reason)
+        )
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == code
+
+    def test_unfinished_scancel_is_unavailable(self):
+        # The remote shell died before printing the completion marker.
+        rt = _make_rt("ssh")
+        rt.job_ops = _ssh_ops("", _scancel_answer(None))
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
+
+    def test_several_slurm_clusters_is_a_refusal(self):
+        """The remote shell stopped before scancel: SLURM_CLUSTERS lists several."""
+        rt = _make_rt("ssh")
+        rt.job_ops = _ssh_ops("srunx-scancel-refused=SLURM_CLUSTERS\n", "")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == "submit_failed"
+        assert "SLURM_CLUSTERS" in result["error"]
+
+    def test_confirmed_cancel_succeeds(self):
+        rt = _make_rt("ssh")
+        rt.job_ops = _ssh_ops("srunx-scancel-exit=0\n", _scancel_answer(None))
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="prod")
+        assert result["success"] is True
+        assert result["job_id"] == "5"
 
 
 def _real_runner_with(fake):

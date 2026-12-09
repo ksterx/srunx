@@ -844,20 +844,25 @@ class TestArrayJobIds:
         with pytest.raises(ValueError):
             adapter.queue_by_ids(["12a"])
 
-    def test_cancel_quotes_array_range_id(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_cancel_quotes_array_range_id(self) -> None:
+        from srunx.slurm.scancel import remote_scancel_command
+
         commands: list[str] = []
 
-        def _fake_run(_a: object, cmd: str) -> str:
+        def _fake_run(cmd: str) -> tuple[str, str, int]:
             commands.append(cmd)
-            return ""
+            job_id = cmd.split("scancel -v ", 1)[1].split(";", 1)[0].strip("'")
+            return "srunx-scancel-exit=0\n", f"scancel: Terminating job {job_id}\n", 0
 
-        monkeypatch.setattr("srunx.slurm.clients.ssh._run_slurm_cmd", _fake_run)
         adapter = object.__new__(SlurmSSHClient)
+        adapter.run_slurm_command = _fake_run  # type: ignore[method-assign]
         adapter.cancel("123_4")
         adapter.cancel("123_[1-5]")
-        assert commands == ["scancel 123_4", "scancel '123_[1-5]'"]
+        assert commands == [
+            remote_scancel_command(["scancel", "-v", "123_4"]),
+            remote_scancel_command(["scancel", "-v", "123_[1-5]"]),
+        ]
+        assert "scancel -v '123_[1-5]'" in commands[1]
         with pytest.raises(ValueError):
             adapter.cancel("1; ls")
 

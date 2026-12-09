@@ -304,8 +304,9 @@ def cancel_workflow_run(
             started on; otherwise ``error_code="target_mismatch"`` is
             returned and nothing is changed.
 
-    Returns ``kind``, ``run_id``, ``status``, ``cancelled_job_ids`` and
-    ``warnings`` (one per job whose scancel failed). Errors:
+    Returns ``kind``, ``run_id``, ``status``, ``cancelled_job_ids`` (jobs
+    scancel confirmed cancelled) and ``warnings`` (one per job scancel did not
+    confirm). A job that had already ended is in neither. Errors:
     ``target_mismatch`` (``expected`` / ``recorded``), ``already_terminal``
     (``status``), ``not_found``.
     """

@@ -127,7 +127,18 @@ Only `command` is required. `name` defaults to `preview`, `template_name` to `ba
 
 ### DELETE /api/jobs/{job_id}
 
-Cancel a job. Returns `204 No Content` on success.
+Cancel a job with `scancel -v` (the same call as `srunx scancel`). Returns
+`204 No Content` only when scancel confirmed the cancel.
+
+**Error responses:**
+
+- `400` — Invalid job ID (malformed, out of Slurm's id range, or a range form
+  scancel does not accept), checked before the cluster is contacted
+- `404` — scancel does not know the job ID
+- `422` — The job is already completing or completed
+- `502` — scancel refused (e.g. another user's job, or `SLURM_CLUSTERS` names
+  several clusters so srunx did not run scancel) or confirmed nothing (the
+  job may still be running)
 
 ### GET /api/jobs/{job_id}/logs
 

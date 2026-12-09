@@ -9,6 +9,7 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, model_validator
 
+from srunx.common.exceptions import JobAlreadyTerminalError, JobNotFoundError
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import has_positive_base, normalize_job_id
 from srunx.observability.notifications.service import NotificationService
@@ -24,6 +25,7 @@ from srunx.observability.storage.repositories.subscriptions import (
 )
 from srunx.observability.storage.repositories.watches import WatchRepository
 from srunx.slurm.clients.ssh import SlurmSSHClient
+from srunx.slurm.scancel import validate_scancel_job_id
 
 from ..deps import get_adapter, get_db_conn
 
@@ -188,6 +190,15 @@ def _job_id_param(job_id: str) -> str:
     if not has_positive_base(normalized):
         raise HTTPException(status_code=400, detail="Invalid job ID")
     return normalized
+
+
+def _scancel_job_id_param(job_id: str = Depends(_job_id_param)) -> str:
+    """A ``{job_id}`` scancel can take (job / task ids within Slurm's range,
+    no leading zeros, ``[a-b,c]`` ranges only), checked before any call."""
+    try:
+        return validate_scancel_job_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid job ID") from exc
 
 
 def _record_and_watch(
@@ -550,12 +561,21 @@ async def get_job(
 
 @router.delete("/{job_id}", status_code=204)
 async def cancel_job(
-    job_id: str = Depends(_job_id_param),
+    job_id: str = Depends(_scancel_job_id_param),
     adapter: SlurmSSHClient = Depends(get_adapter),
 ) -> Response:
-    """Cancel a SLURM job via SSH."""
+    """Cancel a SLURM job via SSH.
+
+    204 only when ``scancel -v`` confirmed the cancel; 404 for an id scancel
+    does not know, 422 for a job already completing or completed (as for a
+    run that already ended), 502 when scancel refused or confirmed nothing.
+    """
     try:
         await anyio.to_thread.run_sync(lambda: adapter.cancel_job(job_id))
+    except JobNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except JobAlreadyTerminalError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
     return Response(status_code=204)

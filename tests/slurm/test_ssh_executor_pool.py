@@ -13,6 +13,7 @@ Phase 2 Step 4 of the SSH sweep integration. Verifies that the pool:
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -350,10 +351,11 @@ class _FakeCluster:
             return "RUNNING"
 
     def command(self, cmd: str) -> tuple[str, str, int]:
-        assert cmd.startswith("scancel ")
+        match = re.search(r"scancel -v (\d+);", cmd)
+        assert match is not None, cmd
         with self._lock:
-            self.cancelled.append(cmd.split()[-1])
-        return "", "", 0
+            self.cancelled.append(match[1])
+        return "srunx-scancel-exit=0\n", f"scancel: Terminating job {match[1]}\n", 0
 
 
 @pytest.fixture
@@ -367,6 +369,7 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch) -> _FakeCluster:
         slurm.submit_sbatch_job = cluster.submit  # type: ignore[method-assign,assignment]
         slurm.get_job_status = cluster.status  # type: ignore[method-assign]
         slurm.execute_slurm_command = cluster.command  # type: ignore[method-assign,assignment]
+        slurm.slurm_path = None  # type: ignore[misc]
         return adapter
 
     monkeypatch.setattr(SlurmSSHExecutorPool, "_build_client", build)
