@@ -613,6 +613,48 @@ class TestArrayParentState:
         with self._patch(squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"):
             assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"
 
+    def test_cut_range_row_makes_parent_unknown(self) -> None:
+        """#284: a 64-byte-cut range row must not leave the parent COMPLETED."""
+        with self._patch(
+            squeue=f"{SQUEUE_CUT}|PENDING|N/A|0:00|\n",
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_cut_range_row_in_accounting_only_makes_parent_unknown(self) -> None:
+        with self._patch(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_squeue_and_sacct_print_full_array_expressions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SLURM_BITSTR_LEN", raising=False)
+        envs: dict[str, object] = {}
+
+        def fake(cmd: list[str], **kw: object) -> MagicMock:
+            envs[cmd[0]] = kw.get("env")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            LocalClient().queue_by_ids(["123"])
+
+        assert set(envs) == {"squeue", "sacct"}
+        for env in envs.values():
+            assert isinstance(env, dict)
+            assert env["SLURM_BITSTR_LEN"] == "0"
+            assert env["PATH"] == os.environ["PATH"]
+        assert "SLURM_BITSTR_LEN" not in os.environ
+
+
+# What squeue / sacct print for a long array without ``SLURM_BITSTR_LEN``:
+# the task expression is cut at 64 bytes (#284).
+SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
+SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
+
 
 class TestLocalStatusArrayParent:
     """``status("123")`` for an array uses the same aggregation as SSH."""
