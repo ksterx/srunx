@@ -1060,6 +1060,9 @@ def get_workflow(
 ) -> dict[str, Any]:
     """Read and parse a workflow YAML file, returning its full structure.
 
+    Each job's environment variables are reported by name only
+    (``env_var_names``); the YAML itself is in ``raw_yaml``.
+
     Configuration comes only from ``project`` and ``cluster`` when given; the
     server's working directory, ``$SRUNX_CLUSTER`` and ``default_cluster`` are
     never used.

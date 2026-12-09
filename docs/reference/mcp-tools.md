@@ -457,7 +457,9 @@ hidden directories, `node_modules`, `.venv`, and `__pycache__`.
 ### get_workflow
 
 Read and parse a workflow YAML file, returning its full structure including
-resource and environment configuration for each job.
+resource and environment configuration for each job. Environment variables
+are reported by name only (`env_var_names`), since a job without its own
+inherits the configured ones; the YAML itself is in `raw_yaml`.
 
 **Parameters:**
 
