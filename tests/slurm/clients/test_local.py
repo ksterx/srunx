@@ -425,6 +425,106 @@ class TestArrayJobIds:
         ):
             LocalClient().cancel("5")
 
+    def test_cancel_many_runs_one_verbose_scancel_for_every_id(self) -> None:
+        from srunx.slurm.scancel import CancelOutcome
+
+        stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: Terminating job 3_[1-3]\n"
+            "scancel: error: Kill job error on job id 2: Invalid job id specified\n"
+        )
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed("", returncode=0, stderr=stderr),
+        ) as run:
+            result = LocalClient().cancel_many(["1", "2", "3_[1-3]"])
+        run.assert_called_once()
+        assert run.call_args.args[0] == ["scancel", "-v", "1", "2", "3_[1-3]"]
+        assert run.call_args.kwargs["check"] is False
+        assert result.outcomes == [
+            CancelOutcome("1", "cancelled"),
+            CancelOutcome("2", "not_found", "Invalid job id specified"),
+            CancelOutcome("3_[1-3]", "cancelled"),
+        ]
+
+    def test_cancel_many_filters_are_limited_to_the_caller(self) -> None:
+        with (
+            patch(
+                "srunx.slurm.clients.local.subprocess.run", return_value=_completed("")
+            ) as run,
+            patch("srunx.slurm.clients.local.os.getuid", return_value=1234),
+        ):
+            result = LocalClient().cancel_many([], name="train", state="pending")
+        assert run.call_args.args[0] == [
+            "scancel",
+            "-v",
+            "--name=train",
+            "--state=PENDING",
+            "--user=1234",
+        ]
+        assert result.outcomes == []
+        assert result.returncode == 0
+
+    def test_cancel_many_drops_inherited_cluster_and_scancel_variables(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"SLURM_CLUSTERS": "a,b", "SCANCEL_NAME": "x", "SRUNX_KEEP": "1"},
+            ),
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", stderr="scancel: Terminating job 1\n"),
+            ) as run,
+        ):
+            LocalClient().cancel_many(["1"])
+        env = run.call_args.kwargs["env"]
+        assert "SLURM_CLUSTERS" not in env
+        assert "SCANCEL_NAME" not in env
+        assert env["SRUNX_KEEP"] == "1"
+
+    def test_cancel_many_scancel_killed_by_signal_confirms_nothing(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed(
+                "", returncode=-9, stderr="scancel: Terminating job 1\n"
+            ),
+        ):
+            result = LocalClient().cancel_many(["1"])
+        assert result.completed is False
+        assert [o.status for o in result.outcomes] == ["unknown"]
+
+    def test_cancel_many_errno_exit_keeps_confirmed_ids(self) -> None:
+        stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: error: Kill job error on job id 2: Access/permission denied\n"
+        )
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            return_value=_completed("", returncode=210, stderr=stderr),
+        ):
+            result = LocalClient().cancel_many(["1", "2"])
+        assert result.completed is True
+        assert [o.status for o in result.outcomes] == ["cancelled", "refused"]
+
+    def test_cancel_many_without_scancel_binary_leaves_ids_unknown(self) -> None:
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run",
+            side_effect=FileNotFoundError("scancel"),
+        ):
+            result = LocalClient().cancel_many(["1", "2"])
+        assert result.returncode == 127
+        assert [o.status for o in result.outcomes] == ["unknown", "unknown"]
+
+    def test_cancel_many_rejects_malformed_id_before_running(self) -> None:
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            pytest.raises(ValueError),
+        ):
+            LocalClient().cancel_many(["1", "1; ls"])
+        run.assert_not_called()
+
     def test_submit_parses_parsable_output_as_string(self) -> None:
         job = Job(
             name="t",

@@ -72,3 +72,48 @@ class TestHasPositiveBase:
 
         assert not has_positive_base("0")
         assert not has_positive_base("000_4")
+
+
+class TestIsWellFormedTaskRange:
+    @pytest.mark.parametrize("task", ["[1-3]", "[0]", "[1,4-6]", "[3-3]", "[007-9]"])
+    def test_accepts(self, task: str) -> None:
+        from srunx.domain.job_ids import is_well_formed_task_range
+
+        assert is_well_formed_task_range(task)
+
+    @pytest.mark.parametrize(
+        "task", ["[3-1]", "[1--3]", "[-3]", "[1,,3]", "[]", "[1-]", "[1-3", "4"]
+    )
+    def test_rejects(self, task: str) -> None:
+        from srunx.domain.job_ids import is_well_formed_task_range
+
+        assert not is_well_formed_task_range(task)
+
+
+class TestIsSlurmJobIdInRange:
+    @pytest.mark.parametrize(
+        "job_id", ["1", "4294967293", "123_0", "123_4000000", "123_[0-3,7]"]
+    )
+    def test_accepts(self, job_id: str) -> None:
+        from srunx.domain.job_ids import is_slurm_job_id_in_range
+
+        assert is_slurm_job_id_in_range(job_id)
+
+    @pytest.mark.parametrize(
+        "job_id",
+        [
+            "0",
+            "4294967294",  # NO_VAL
+            "4294967419",  # wraps to 123 as a uint32
+            "123_4000001",
+            "123_4294967419",
+            "123_[1-4294967419]",
+            "0123",
+            "123_04",
+            "123_[01-3]",
+        ],
+    )
+    def test_rejects(self, job_id: str) -> None:
+        from srunx.domain.job_ids import is_slurm_job_id_in_range
+
+        assert not is_slurm_job_id_in_range(job_id)

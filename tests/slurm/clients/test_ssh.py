@@ -185,3 +185,113 @@ def test_cancel_service_tries_an_unreachable_cluster_once(monkeypatch):
     assert cancelled == []
     assert len(attempts) == 1
     assert "skipped" in warnings[1]
+
+
+from srunx.slurm.scancel import UID_COMMAND, remote_scancel_command  # noqa: E402
+
+EXIT_0 = "srunx-scancel-exit=0\n"
+
+
+class TestCancelMany:
+    @staticmethod
+    def _adapter(*answers):
+        """An adapter whose ``run_slurm_command`` gives *answers* in turn."""
+        commands: list[str] = []
+        queue = list(answers)
+        adapter = object.__new__(SlurmSSHClient)
+
+        def run(cmd: str):
+            commands.append(cmd)
+            answer = queue.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        adapter.run_slurm_command = run  # type: ignore[method-assign]
+        return adapter, commands
+
+    def test_one_quoted_verbose_scancel_for_every_id(self):
+        from srunx.slurm.scancel import CancelOutcome
+
+        stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: Terminating job 3_[1-3]\n"
+            "scancel: error: Kill job error on job id 2: "
+            "Job/step already completing or completed\n"
+        )
+        adapter, commands = self._adapter((EXIT_0, stderr, 0))
+        result = adapter.cancel_many(["1", "2", "3_[1-3]"])
+        assert commands == [
+            remote_scancel_command(["scancel", "-v", "1", "2", "3_[1-3]"])
+        ]
+        assert result.outcomes == [
+            CancelOutcome("1", "cancelled"),
+            CancelOutcome("2", "refused", "Job/step already completing or completed"),
+            CancelOutcome("3_[1-3]", "cancelled"),
+        ]
+
+    def test_filters_are_limited_to_the_remote_uid(self):
+        # A login profile may print to stdout around the marker line.
+        adapter, commands = self._adapter(
+            ("Welcome\nsrunx-uid=1001\n", "", 0), (EXIT_0, "", 0)
+        )
+        adapter.cancel_many([], name="my job", state="R")
+        assert commands == [
+            UID_COMMAND,
+            remote_scancel_command(
+                ["scancel", "-v", "--name=my job", "--state=R", "--user=1001"]
+            ),
+        ]
+
+    def test_errno_exit_keeps_confirmed_ids(self):
+        from srunx.slurm.scancel import CancelOutcome
+
+        stderr = (
+            "scancel: Terminating job 1\n"
+            "scancel: Terminating job 2\n"
+            "scancel: error: Kill job error on job id 2: Access/permission denied\n"
+        )
+        adapter, _ = self._adapter(("srunx-scancel-exit=210\n", stderr, 210))
+        result = adapter.cancel_many(["1", "2"])
+        assert result.completed is True
+        assert result.returncode == 210
+        assert result.outcomes == [
+            CancelOutcome("1", "cancelled"),
+            CancelOutcome("2", "refused", "Access/permission denied"),
+        ]
+
+    def test_missing_marker_confirms_nothing(self):
+        # The remote shell died (or was killed) before scancel finished.
+        stderr = "scancel: Terminating job 1\n"
+        adapter, _ = self._adapter(("", stderr, 255))
+        result = adapter.cancel_many(["1"])
+        assert result.completed is False
+        assert [o.status for o in result.outcomes] == ["unknown"]
+
+    @pytest.mark.parametrize(
+        "answer", [("", "id: boom\n", 1), ("srunx-uid=me\n", "", 0), ("1001\n", "", 0)]
+    )
+    def test_unreadable_uid_cancels_nothing(self, answer):
+        from srunx.common.exceptions import RemoteCommandError
+
+        adapter, commands = self._adapter(answer)
+        with pytest.raises(RemoteCommandError):
+            adapter.cancel_many([], name="train")
+        assert commands == [UID_COMMAND]
+
+    def test_ssh_failure_is_a_transport_error(self):
+        import paramiko
+
+        from srunx.common.exceptions import TransportConnectionError
+
+        adapter, _ = self._adapter(paramiko.SSHException("reset"))
+        with pytest.raises(TransportConnectionError):
+            adapter.cancel_many(["1"])
+
+    def test_connect_failure_stays_a_connection_error(self, monkeypatch):
+        from srunx.common.exceptions import TransportConnectionError
+
+        client, _ = _unreachable_client(monkeypatch)
+        with pytest.raises(TransportConnectionError):
+            client.cancel_many(["1", "2"])

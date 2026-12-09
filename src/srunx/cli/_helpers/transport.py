@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from srunx.common.exceptions import TransportSelectionError
+from srunx.domain.job_ids import base_job_id
 from srunx.transport import registry
 from srunx.transport.registry import (
     DEFAULT_POLICY,
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     from srunx.callbacks import Callback
 
 __all__ = [
+    "job_target",
+    "jobs_by_cluster",
     "resolve_cluster_name",
     "resolve_transport",
     "peek_scheduler_key",
@@ -142,13 +145,41 @@ def job_target(job_id: str, cluster: str | None) -> tuple[str, TransportSource |
     return _cluster_from_history(job_id), "history"
 
 
+def jobs_by_cluster(
+    job_ids: Sequence[str], cluster: str | None
+) -> list[tuple[str, TransportSource | None, list[str]]]:
+    """Group *job_ids* by target cluster: ``[(cluster, banner source, ids)]``.
+
+    With ``--cluster`` every id goes there. Otherwise each id's cluster comes
+    from srunx's history (as in :func:`job_target`), groups keep the order in
+    which their first id was given, and one ``BadParameter`` names every id
+    that has no single cluster, so nothing is acted on.
+    """
+    if cluster:
+        return [(cluster, None, list(job_ids))]
+    groups: dict[str, list[str]] = {}
+    problems: list[str] = []
+    for job_id in job_ids:
+        try:
+            target, _ = job_target(job_id, None)
+        except typer.BadParameter as exc:
+            problems.append(exc.message)
+            continue
+        groups.setdefault(target, []).append(job_id)
+    if problems:
+        raise typer.BadParameter(" ".join(problems), param_hint="--cluster")
+    return [(name, "history", ids) for name, ids in groups.items()]
+
+
 def _cluster_from_history(job_id: str) -> str:
     """Pick the cluster a job-specific command targets (design §8).
 
     An explicit ``--cluster`` always wins. Otherwise the job is looked up
     in srunx's history: exactly one match selects that cluster; zero or
     several matches are an error asking for ``--cluster`` (a job ID alone
-    is not unique across clusters).
+    is not unique across clusters). An array task or range (``123_4``,
+    ``123_[1-3]``) also matches its parent ``123``, which is the id
+    ``sbatch --array`` printed and srunx recorded.
     """
     from srunx.common.config import ConfigError, load_settings
     from srunx.observability.storage.connection import initialized_connection
@@ -156,8 +187,8 @@ def _cluster_from_history(job_id: str) -> str:
     try:
         with initialized_connection() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT scheduler_key FROM jobs WHERE job_id = ?",
-                (job_id,),
+                "SELECT DISTINCT scheduler_key FROM jobs WHERE job_id IN (?, ?)",
+                (job_id, base_job_id(str(job_id))),
             ).fetchall()
     except Exception:  # noqa: BLE001 — an unreadable history is "no match"
         rows = []

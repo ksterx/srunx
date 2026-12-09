@@ -32,6 +32,12 @@ from srunx.domain.job_ids import (
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
 from srunx.slurm.parsing import GPU_TRES_RE
+from srunx.slurm.scancel import (
+    ScancelResult,
+    classify_scancel,
+    scancel_argv,
+    scancel_env,
+)
 from srunx.utils import get_job_status, job_status_msg
 
 if TYPE_CHECKING:
@@ -506,6 +512,43 @@ class LocalClient:
             if is_invalid_job_id_error(e.stderr):
                 raise JobNotFoundError(f"Job {job_id} not found") from e
             raise
+
+    def cancel_many(
+        self,
+        job_ids: Sequence[str],
+        *,
+        name: str | None = None,
+        state: str | None = None,
+    ) -> ScancelResult:
+        """Cancel *job_ids* (and/or this user's jobs matching the filters).
+
+        One ``scancel -v``; filters carry ``--user=<this process's uid>``.
+        ``SLURM_CLUSTERS`` and ``SCANCEL_*`` are not passed on (see
+        :data:`srunx.slurm.scancel.SCANCEL_ENV_VARS`).
+        Never raises for scancel's answer: each id's outcome is in the result.
+        Raises ``ValueError`` for a malformed id or state before running anything.
+        """
+        has_filter = name is not None or state is not None
+        user = str(os.getuid()) if has_filter else None
+        argv = scancel_argv(job_ids, name=name, state=state, user=user)
+        ids = list(job_ids)
+        logger.info(f"Running {' '.join(argv)}")
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=scancel_env(os.environ),
+            )
+            returncode, stderr = proc.returncode, proc.stderr or ""
+            # A negative return code is death by signal: scancel may have
+            # stopped between "Terminating" and the kill request.
+            completed = returncode >= 0
+        except OSError as exc:
+            returncode, stderr, completed = 127, str(exc), False
+        outcomes = classify_scancel(ids, returncode, stderr, completed=completed)
+        return ScancelResult(outcomes, returncode, stderr, completed=completed)
 
     def queue(self, user: str | None = None, me: bool = False) -> list[BaseJob]:
         """List active jobs.

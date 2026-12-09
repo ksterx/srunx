@@ -63,8 +63,9 @@ class TestTyperCLI:
         """Test scancel command help."""
         result = self.runner.invoke(app, ["scancel", "--help"])
         assert result.exit_code == 0
-        assert "Cancel a running job" in result.stdout
-        assert "job_id" in result.stdout
+        assert "Cancel jobs by ID" in result.stdout
+        # typer < 0.29 prints JOB_IDS, newer releases job_ids.
+        assert "job_ids" in result.stdout.lower()
 
     def test_flow_help(self):
         """Test flow command help."""
@@ -285,15 +286,19 @@ class TestTyperCLI:
     def test_scancel_command(self, mock_slurm_class):
         """Test scancel command."""
         # Mock Slurm client
+        from srunx.slurm.scancel import CancelOutcome, ScancelResult
+
         mock_slurm = Mock()
-        mock_slurm.cancel.return_value = True
+        mock_slurm.cancel_many.return_value = ScancelResult(
+            [CancelOutcome("12345", "cancelled")], 0, "", completed=True
+        )
         mock_slurm_class.return_value = mock_slurm
 
         result = self.runner.invoke(app, ["scancel", "12345", "--cluster", "local"])
 
         assert result.exit_code == 0
         assert "Job 12345 cancelled successfully" in result.stdout
-        mock_slurm.cancel.assert_called_once_with("12345")
+        mock_slurm.cancel_many.assert_called_once_with(["12345"])
 
     @patch("srunx.slurm.local.Slurm")
     def test_squeue_command_empty(self, mock_slurm_class):
