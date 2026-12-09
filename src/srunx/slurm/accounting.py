@@ -23,11 +23,11 @@ from typing import TYPE_CHECKING
 
 from srunx.common.exceptions import SchedulerUnavailableError
 from srunx.domain.job_ids import (
-    array_task,
     is_array_range,
     normalize_job_id,
     try_parse_job_id,
 )
+from srunx.slurm.parsing import STEP_ID_RE
 from srunx.slurm.protocols import JobSnapshot, parse_slurm_duration
 
 if TYPE_CHECKING:
@@ -386,7 +386,6 @@ def _epoch(value: str) -> datetime | None:
     return datetime.fromtimestamp(int(value), tz=UTC)
 
 
-_STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
 _LEADING_ID_RE = re.compile(r"^(\d+)")
 
 
@@ -406,7 +405,7 @@ def parse_state_rows(
         if not line.strip():
             continue
         parts = [p.strip() for p in line.split("|")]
-        if _STEP_ID_RE.match(parts[0]):
+        if STEP_ID_RE.match(parts[0]):
             continue
         job_id = try_parse_job_id(parts[0])
         if (
@@ -474,10 +473,10 @@ def query_job_states(
             rows.extend(parse_state_rows(stdout, unreadable=unreadable))
         return rows
 
-    result = resolve_queue_by_ids(
-        ids, [], fetch_accounting=fetch, recorded_arrays=recorded_arrays
+    return resolve_queue_by_ids(
+        ids,
+        [],
+        fetch_accounting=fetch,
+        recorded_arrays=recorded_arrays,
+        unreadable=unreadable,
     )
-    for jid in ids:
-        if array_task(jid) is None and jid in unreadable:
-            result[jid] = JobSnapshot(status="UNKNOWN")
-    return result

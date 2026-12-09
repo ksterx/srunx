@@ -67,3 +67,18 @@ class TestRunSlurmCmd:
         with pytest.raises(SchedulerCommandDeniedError) as info:
             _run_slurm_cmd(client, "sinfo -o '%P' --noheader")
         assert info.value.detail == "sinfo: Permission denied"
+
+    def test_env_goes_to_the_environment_setup_not_the_command(self) -> None:
+        """#284: the command keeps its bare binary so the path rewrite applies."""
+        client = fake_client(stdout="ok\n")
+        _run_slurm_cmd(client, "squeue --jobs 1", env={"SLURM_BITSTR_LEN": "0"})
+        client._client.slurm.execute_slurm_command.assert_called_once_with(
+            "squeue --jobs 1", job_env_vars={"SLURM_BITSTR_LEN": "0"}
+        )
+
+    def test_without_env_the_command_is_sent_alone(self) -> None:
+        client = fake_client(stdout="ok\n")
+        _run_slurm_cmd(client, "squeue --jobs 1")
+        client._client.slurm.execute_slurm_command.assert_called_once_with(
+            "squeue --jobs 1"
+        )

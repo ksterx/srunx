@@ -23,12 +23,13 @@ from srunx.domain.job_ids import (
 )
 from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd, _validate_identifier
 from srunx.slurm.parsing import (
+    FULL_ARRAY_ENV,
     GPU_TRES_RE,
     SACCT_STATUS_FORMAT,
     SQUEUE_STATUS_FORMAT,
+    parse_sacct_status_rows,
     parse_slurm_datetime,
-    sacct_status_snapshot,
-    squeue_status_snapshot,
+    parse_squeue_status_rows,
 )
 from srunx.slurm.protocols import (
     JobSnapshot,
@@ -254,7 +255,9 @@ def queue_by_ids(
     Keys are exactly the requested ids. A task id (``123_4``) is answered
     only by its own row: a range row (``123_[1-5]``) never stands in for it.
     An array's parent id is answered by aggregating its task / range rows
-    (see :mod:`srunx.slurm.array_state`).
+    (see :mod:`srunx.slurm.array_state`). ``squeue`` and ``sacct`` run with
+    ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
+    array that still cannot be read makes the parent ``UNKNOWN``.
 
     With ``strict=True``, a ``squeue`` that failed (other than "Invalid job
     id") together with an unavailable ``sacct`` raises
@@ -270,6 +273,7 @@ def queue_by_ids(
         return {}
 
     ids = [normalize_job_id(j) for j in job_ids]
+    unreadable: set[str] = set()
 
     # --- squeue: active jobs ---
     squeue_failure: str | None = None
@@ -278,6 +282,7 @@ def queue_by_ids(
             client,
             f"squeue --jobs {shlex.quote(','.join(ids))} "
             f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
+            env=FULL_ARRAY_ENV,
         )
     except RuntimeError as exc:
         # squeue may fail if NO job IDs are currently in the queue;
@@ -286,15 +291,7 @@ def queue_by_ids(
         if not is_invalid_job_id_error(str(exc)):
             squeue_failure = str(exc)
 
-    squeue_rows: list[tuple[str, JobSnapshot]] = []
-    for line in squeue_out.strip().splitlines():
-        parts = line.split("|")
-        if len(parts) < 5:
-            continue
-        jid = try_parse_job_id(parts[0].strip())
-        if jid is None:
-            continue
-        squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
+    squeue_rows = parse_squeue_status_rows(squeue_out, unreadable=unreadable)
 
     accounting_down: list[str] = []
 
@@ -306,24 +303,12 @@ def queue_by_ids(
                 f"sacct --jobs {shlex.quote(','.join(missing))} "
                 f"--format={SACCT_STATUS_FORMAT} "
                 f"--noheader --parsable2",
+                env=FULL_ARRAY_ENV,
             )
         except RuntimeError as exc:
             accounting_down.append(str(exc))
             return None
-
-        rows: list[tuple[str, JobSnapshot]] = []
-        for line in sacct_out.strip().splitlines():
-            parts = line.split("|")
-            if len(parts) < 6:
-                continue
-            raw_id = parts[0].strip()
-            if "." in raw_id:
-                continue
-            jid = try_parse_job_id(raw_id)
-            if jid is None:
-                continue
-            rows.append((jid, sacct_status_snapshot(jid, parts)))
-        return rows
+        return parse_sacct_status_rows(sacct_out, unreadable=unreadable)
 
     # --- scontrol fallback: pyxis clusters where sacct is unreachable ---
     # slurmdbd outages leave sacct returning empty for just-finished
@@ -362,6 +347,7 @@ def queue_by_ids(
         fetch_accounting=fetch_accounting,
         probe=probe,
         recorded_arrays=recorded,
+        unreadable=unreadable,
     )
     # Neither source could be asked (and scontrol found nothing either).
     if strict and squeue_failure is not None and accounting_down and not result:
