@@ -213,3 +213,45 @@ class TestResolveQueueByIds:
             fetch_accounting=boom,
         )
         assert got["123"].status == "PENDING"
+
+    # A row of the array could not be read (#284), e.g. a range row cut short.
+
+    def test_unreadable_row_makes_parent_unknown(self) -> None:
+        got = resolve_queue_by_ids(
+            ["123"],
+            [],
+            fetch_accounting=lambda _i: [("123_1", _snap("COMPLETED"))],
+            unreadable={"123"},
+        )
+        assert got["123"].status == "UNKNOWN"
+
+    def test_unreadable_row_found_by_accounting_makes_parent_unknown(self) -> None:
+        unreadable: set[str] = set()
+
+        def fetch(_ids: list[str]) -> list[tuple[str, JobSnapshot]]:
+            unreadable.add("123")
+            return [("123_1", _snap("COMPLETED"))]
+
+        got = resolve_queue_by_ids(
+            ["123"], [], fetch_accounting=fetch, unreadable=unreadable
+        )
+        assert got["123"].status == "UNKNOWN"
+
+    def test_unreadable_row_overrides_live_aggregate(self) -> None:
+        got = resolve_queue_by_ids(
+            ["123"],
+            [("123_1", _snap("RUNNING"))],
+            fetch_accounting=_no_accounting,
+            unreadable={"123"},
+        )
+        assert got["123"].status == "UNKNOWN"
+
+    def test_unreadable_row_does_not_decide_task_id(self) -> None:
+        got = resolve_queue_by_ids(
+            ["123_1", "124"],
+            [("123_1", _snap("COMPLETED")), ("124", _snap("RUNNING"))],
+            fetch_accounting=_no_accounting,
+            unreadable={"123"},
+        )
+        assert got["123_1"].status == "COMPLETED"
+        assert got["124"].status == "RUNNING"

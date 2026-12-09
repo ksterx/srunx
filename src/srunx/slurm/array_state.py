@@ -10,7 +10,9 @@ those rows:
 * none active and accounting rows all terminal -> the most severe state;
 * none active and accounting unavailable -> ``UNKNOWN`` (non-terminal);
 * no rows at all -> ``None`` (the caller decides; "not found" is never
-  terminal for an id known to be an array).
+  terminal for an id known to be an array);
+* a row of the array could not be read (e.g. a range row cut short) ->
+  ``UNKNOWN``, whatever the readable rows say.
 
 :func:`aggregate_parent_state` is pure. :func:`resolve_queue_by_ids` is the
 shared ``queue_by_ids`` driver for the local and SSH clients: it takes the
@@ -120,6 +122,7 @@ def resolve_queue_by_ids(
     fetch_accounting: Callable[[list[str]], list[Row] | None],
     probe: Callable[[str], JobSnapshot | None] | None = None,
     recorded_arrays: Collection[str] = frozenset(),
+    unreadable: Collection[str] = frozenset(),
 ) -> dict[str, JobSnapshot]:
     """Answer ``queue_by_ids`` from parsed rows.
 
@@ -133,6 +136,11 @@ def resolve_queue_by_ids(
     ``fetch_accounting(ids)`` returns parsed accounting rows (sub-steps
     already removed) or ``None`` when accounting is unavailable; ``probe(id)``
     is the optional last-resort per-id lookup (``scontrol``).
+
+    ``unreadable`` holds the base ids of rows the parser could not read. It
+    is read after ``fetch_accounting`` returned, so the fetcher may add to
+    it. A requested bare id in it is answered ``UNKNOWN``: aggregating only
+    the readable rows could call a still-running array finished.
     """
     results: dict[str, JobSnapshot] = {}
     needs_accounting: list[str] = []
@@ -155,7 +163,7 @@ def resolve_queue_by_ids(
             needs_accounting.append(jid)
 
     if not needs_accounting:
-        return results
+        return _fail_closed(results, job_ids, unreadable)
 
     accounting = fetch_accounting(needs_accounting)
 
@@ -185,4 +193,15 @@ def resolve_queue_by_ids(
             if probed is not None:
                 results[jid] = probed
 
+    return _fail_closed(results, job_ids, unreadable)
+
+
+def _fail_closed(
+    results: dict[str, JobSnapshot],
+    job_ids: Sequence[str],
+    unreadable: Collection[str],
+) -> dict[str, JobSnapshot]:
+    for jid in job_ids:
+        if array_task(jid) is None and jid in unreadable:
+            results[jid] = JobSnapshot(status="UNKNOWN")
     return results

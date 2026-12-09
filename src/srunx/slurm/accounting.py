@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING
 
 from srunx.common.exceptions import SchedulerUnavailableError
 from srunx.domain.job_ids import (
-    array_task,
     is_array_range,
     normalize_job_id,
     try_parse_job_id,
@@ -474,10 +473,10 @@ def query_job_states(
             rows.extend(parse_state_rows(stdout, unreadable=unreadable))
         return rows
 
-    result = resolve_queue_by_ids(
-        ids, [], fetch_accounting=fetch, recorded_arrays=recorded_arrays
+    return resolve_queue_by_ids(
+        ids,
+        [],
+        fetch_accounting=fetch,
+        recorded_arrays=recorded_arrays,
+        unreadable=unreadable,
     )
-    for jid in ids:
-        if array_task(jid) is None and jid in unreadable:
-            result[jid] = JobSnapshot(status="UNKNOWN")
-    return result
