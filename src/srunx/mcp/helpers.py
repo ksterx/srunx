@@ -117,6 +117,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         SchedulerUnavailableError,
         SubmissionError,
         TransportError,
+        TransportTimeoutError,
         WorkflowValidationError,
     )
     from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
@@ -169,6 +170,11 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return unavailable(message, exc.detail or message)
     if isinstance(exc, SnapshotError):
         return err(message, code="snapshot_failed")
+    if isinstance(exc, TransportTimeoutError):
+        # The cluster stopped answering mid-call (#282), like a local
+        # ``subprocess.TimeoutExpired`` below. A timed-out in-place sbatch
+        # arrives as ``SbatchIndeterminateError`` instead (a job may exist).
+        return unavailable(message, message)
     if isinstance(
         exc,
         (SbatchSubmissionError, SbatchSubmitError, SubmissionError, TransportError),

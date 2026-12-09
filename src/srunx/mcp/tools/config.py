@@ -103,6 +103,8 @@ def show_cluster(
     Read-only and secret-free: configured ``env_vars`` are reported by name
     only (``env_var_names``), ``key_file`` is a path (never the key), and no
     secrets file or webhook URL is ever read. Contacts no cluster.
+    ``connect_timeout`` / ``command_timeout`` are the SSH timeouts in effect,
+    in seconds (``None`` for a local cluster).
 
     Args:
         cluster: Cluster name (required; see ``list_clusters``).
@@ -110,7 +112,12 @@ def show_cluster(
             whose mounts on this cluster are listed.
     """
     try:
-        from srunx.common.config import load_settings, project_scope
+        from srunx.common.config import (
+            DEFAULT_COMMAND_TIMEOUT,
+            DEFAULT_CONNECT_TIMEOUT,
+            load_settings,
+            project_scope,
+        )
 
         name = _require_cluster(cluster)
         with project_scope(project):
@@ -133,6 +140,7 @@ def show_cluster(
                     for m in settings.mounts(name, fetch_remote=False)
                 ]
         env = effective.environment
+        ssh = cfg.transport == "ssh"
         return ok(
             name=name,
             transport=cfg.transport,
@@ -144,6 +152,13 @@ def show_cluster(
             key_file=cfg.key_filename,
             description=cfg.description,
             snapshot_root=cfg.snapshot_root,
+            # Effective seconds (configured, else default); SSH clusters only.
+            connect_timeout=(cfg.connect_timeout or DEFAULT_CONNECT_TIMEOUT)
+            if ssh
+            else None,
+            command_timeout=(cfg.command_timeout or DEFAULT_COMMAND_TIMEOUT)
+            if ssh
+            else None,
             remote_dir=remote_dir,
             mounts=mounts,
             defaults={

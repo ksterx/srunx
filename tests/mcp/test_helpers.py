@@ -243,6 +243,21 @@ class TestErrorFromException:
         assert r["error_code"] == "usage_error"
         assert r["param"] == "--cluster"
 
+    def test_ssh_timeout_is_unavailable(self):
+        """A cluster that stopped answering could not be asked (#282)."""
+        from srunx.common.exceptions import TransportTimeoutError
+
+        r = self._map(TransportTimeoutError("SSH command on h timed out after 60 s"))
+        assert r["error_code"] == "unavailable"
+        assert "timed out after 60 s" in r["error"]
+
+    def test_timed_out_sbatch_stays_submit_failed(self):
+        """A job may exist: the indeterminate submit error wins over the cause."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        r = self._map(SbatchIndeterminateError("outcome unknown: timed out"))
+        assert r["error_code"] == "submit_failed"
+
     def test_transport_and_remote_sbatch_errors_are_submit_failed(self):
         from srunx.common.exceptions import SbatchRejectedError, TransportError
 

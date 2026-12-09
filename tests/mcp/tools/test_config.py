@@ -142,6 +142,7 @@ port = 2222
 proxy_jump = "bastion"
 description = "DGX server"
 snapshot_root = "/scratch/snaps"
+command_timeout = 120
 
 [clusters.dgx.defaults]
 log_dir = "/scratch/logs"
@@ -195,6 +196,8 @@ class TestShowCluster:
             "key_file",
             "description",
             "snapshot_root",
+            "connect_timeout",
+            "command_timeout",
             "remote_dir",
             "mounts",
             "defaults",
@@ -207,6 +210,9 @@ class TestShowCluster:
         assert result["proxy_jump"] == "bastion"
         assert result["key_file"] == "~/.ssh/dgx_ed25519"
         assert result["snapshot_root"] == "/scratch/snaps"
+        # Effective values: the configured one, else the default (#282).
+        assert result["connect_timeout"] == 15
+        assert result["command_timeout"] == 120
         assert result["mounts"] == [] and result["remote_dir"] is None
         d = result["defaults"]
         assert set(d) == {"resources", "environment", "log_dir", "work_dir", "sbatch"}
@@ -257,6 +263,7 @@ class TestShowCluster:
         assert result["success"] is True
         assert result["transport"] == "local"
         assert result["hostname"] is None and result["key_file"] is None
+        assert result["connect_timeout"] is None and result["command_timeout"] is None
 
     @pytest.mark.parametrize("bad", [None, "", "  "])
     def test_cluster_required(self, show_config: Path, bad):
