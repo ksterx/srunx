@@ -1002,3 +1002,126 @@ class TestSubmitForwardsJobEnv:
         adapter.submit(job, extra_sbatch_args=["--time=5:00", "--array=1-10"])
 
         assert captured["extra_sbatch_args"] == ["--time=5:00", "--array=1-10"]
+
+
+class TestMonitorOutage:
+    """#282 review: a cluster that stops answering while a job runs.
+
+    The job id is known, so a failed poll must not end the monitor (the
+    runner would resubmit a job that is still running); the next poll asks
+    again.
+    """
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "SSHConnectError",
+            "TransportTimeoutError",
+            "TransportConnectionError",
+        ],
+    )
+    def test_transport_failure_is_no_answer_this_round(
+        self, monkeypatch: pytest.MonkeyPatch, error: str
+    ) -> None:
+        from srunx.common import exceptions
+
+        adapter = _bare_adapter()
+        answers: list[object] = [
+            "RUNNING",
+            getattr(exceptions, error)("SSH connection to h timed out"),
+            getattr(exceptions, error)("SSH connection to h timed out"),
+            "COMPLETED",
+        ]
+
+        def status(_jid: str) -> str:
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return str(answer)
+
+        monkeypatch.setattr(adapter, "get_job_status", status)
+
+        assert adapter._monitor_until_terminal("7", poll_interval=0) == "COMPLETED"
+        assert answers == []
+
+    def test_outage_warning_is_rate_limited(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.common.exceptions import SSHConnectError
+        from srunx.slurm.clients import ssh as ssh_mod
+
+        logger = MagicMock()
+        monkeypatch.setattr(ssh_mod, "logger", logger)
+        answers: list[object] = [SSHConnectError("down")] * 5 + ["COMPLETED"]
+
+        def status(_jid: str) -> str:
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return str(answer)
+
+        assert ssh_mod.poll_until_terminal("7", status, poll_interval=0) == (
+            "COMPLETED"
+        )
+        assert logger.warning.call_count == 1
+        assert "7" in str(logger.warning.call_args)
+
+    def test_other_errors_still_end_the_monitor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _bare_adapter()
+
+        def status(_jid: str) -> str:
+            raise ValueError("bug")
+
+        monkeypatch.setattr(adapter, "get_job_status", status)
+
+        with pytest.raises(ValueError, match="bug"):
+            adapter._monitor_until_terminal("7", poll_interval=0)
+
+
+class TestIndeterminateSubmission:
+    """A job may exist: the error reaches the runner unchanged (no retry)."""
+
+    def test_temp_upload_run_raises_indeterminate(self) -> None:
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        adapter = _bare_adapter()
+        adapter._client.slurm.submit_sbatch_job = MagicMock(  # type: ignore[method-assign]
+            side_effect=SbatchIndeterminateError("outcome unknown")
+        )
+        job = Job(name="j", command=["echo"], log_dir="", work_dir="")
+
+        with pytest.raises(SbatchIndeterminateError):
+            adapter.run(job)
+
+    def test_submit_raises_indeterminate_not_rejected(self) -> None:
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        adapter = _bare_adapter()
+        adapter._client.slurm.submit_sbatch_job = MagicMock(  # type: ignore[method-assign]
+            side_effect=SbatchIndeterminateError("outcome unknown")
+        )
+        job = Job(name="j", command=["echo"], log_dir="", work_dir="")
+
+        with pytest.raises(SbatchIndeterminateError):
+            adapter.submit(job)
+
+    def test_in_place_run_raises_indeterminate(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.common.exceptions import SbatchIndeterminateError
+        from srunx.domain import ShellJob
+        from srunx.runtime.rendering import SubmissionRenderContext
+
+        adapter, script = TestSSHAdapterRunInPlace()._setup_in_place_adapter(
+            tmp_path, monkeypatch
+        )
+        adapter._client.slurm.submit_remote_sbatch_file = MagicMock(  # type: ignore[method-assign]
+            side_effect=SbatchIndeterminateError("outcome unknown")
+        )
+        job = ShellJob(name="train", script_path=str(script))
+        ctx = SubmissionRenderContext(mounts=adapter._mounts, allow_in_place=True)
+
+        with pytest.raises(SbatchIndeterminateError):
+            adapter.run(job, submission_context=ctx)

@@ -679,12 +679,15 @@ class SlurmSSHClient:
             self._ensure_connected()
             return self._client.slurm.get_job_status(str(job_id))
 
-    def run_slurm_command(self, cmd: str) -> tuple[str, str, int]:
+    def run_slurm_command(
+        self, cmd: str, *, timeout: float | None = None
+    ) -> tuple[str, str, int]:
         """Run *cmd* in the remote SLURM environment; returns (stdout, stderr, exit code).
 
         Unlike the query helpers this never raises on a non-zero exit, so a
         caller that must tell "the command failed" from "no rows" (snapshot
-        prune) can judge the exit code itself.
+        prune) can judge the exit code itself. ``timeout`` overrides the
+        cluster's command timeout (see :attr:`long_command_timeout`).
         """
         with self._io_lock:
             self._ensure_connected()
@@ -694,7 +697,7 @@ class SlurmSSHClient:
             # PATH instead.
             if slurm.slurm_path:
                 cmd = f'export PATH={shlex.quote(slurm.slurm_path)}:"$PATH"; {cmd}'
-            return slurm.execute_slurm_command(cmd)
+            return slurm.execute_slurm_command(cmd, timeout=timeout)
 
     def get_job_output_detailed(
         self,
@@ -1546,6 +1549,9 @@ _TERMINAL_STATES = frozenset(
     {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NOT_FOUND"}
 )
 
+#: Seconds between repeated warnings while a monitored cluster does not answer.
+_OUTAGE_WARN_INTERVAL = 300.0
+
 
 def poll_until_terminal(
     job_id: str,
@@ -1560,7 +1566,12 @@ def poll_until_terminal(
     Returns the raw SLURM state string (e.g. ``"COMPLETED"``).
     *get_status* returning ``None`` means "no answer this round" (the
     pooled executor could not get a client in time); the loop then waits
-    for the next poll instead of failing the still-running job.
+    for the next poll instead of failing the still-running job. A
+    :class:`~srunx.common.exceptions.TransportError` from *get_status* (the
+    cluster stopped answering, or the reconnect failed) counts the same way:
+    the job is already on the cluster, and ending the monitor would let the
+    workflow runner resubmit it (#282). It is logged as a warning at most
+    once per :data:`_OUTAGE_WARN_INTERVAL` while it lasts.
 
     ``poll_interval`` defaults to :data:`MONITOR_POLL_INTERVAL`.
     ``timeout`` caps the total wait (wall-clock seconds); on expiry
@@ -1589,9 +1600,35 @@ def poll_until_terminal(
     else:
         effective_timeout = timeout
 
+    from srunx.common.exceptions import TransportError
+
     start = _time.monotonic()
+    outage_since: float | None = None
+    last_warned = 0.0
     while True:
-        status = get_status(job_id)
+        try:
+            status = get_status(job_id)
+        except TransportError as exc:
+            status = None
+            now = _time.monotonic()
+            if outage_since is None or now - last_warned >= _OUTAGE_WARN_INTERVAL:
+                logger.warning(
+                    "No answer about job {} from the cluster ({}); still "
+                    "monitoring, the job is not resubmitted",
+                    job_id,
+                    exc,
+                )
+                last_warned = now
+            if outage_since is None:
+                outage_since = now
+        else:
+            if outage_since is not None:
+                logger.info(
+                    "The cluster answers about job {} again after {:.0f} s",
+                    job_id,
+                    _time.monotonic() - outage_since,
+                )
+                outage_since = None
         if status is not None and status in _TERMINAL_STATES:
             return status
         if (

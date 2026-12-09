@@ -19,7 +19,7 @@ import paramiko
 import pytest
 
 from srunx.common.exceptions import TransportTimeoutError
-from srunx.slurm.clients.ssh import SlurmSSHClient
+from srunx.slurm.clients.ssh import SlurmSSHClient, poll_until_terminal
 
 # The test server's host key is fresh on every run (policy ``warn``).
 pytestmark = pytest.mark.filterwarnings("ignore:Unknown ssh-rsa host key")
@@ -28,6 +28,12 @@ pytestmark = pytest.mark.filterwarnings("ignore:Unknown ssh-rsa host key")
 class _Server(paramiko.ServerInterface):
     def __init__(self) -> None:
         self.commands: list[str] = []
+        # ``sacct -j`` answers "123 <sacct_state>"; with ``hang_sacct`` it
+        # never answers. During an ``outage`` new connections are accepted
+        # by the kernel but never spoken to (a dropped VPN).
+        self.sacct_state = "RUNNING"
+        self.hang_sacct = False
+        self.outage = threading.Event()
 
     def get_allowed_auths(self, username: str) -> str:
         return "publickey"
@@ -45,11 +51,13 @@ class _Server(paramiko.ServerInterface):
     ) -> bool:
         cmd = command.decode()
         self.commands.append(cmd)
-        if "HANG" in cmd:
+        sacct = "sacct -j" in cmd
+        if "HANG" in cmd or (sacct and self.hang_sacct):
             return True  # accepted, then never a byte or an exit status
+        out = f"123 {self.sacct_state}\n".encode() if sacct else b"ok\n"
 
         def reply() -> None:
-            channel.sendall(b"ok\n")
+            channel.sendall(out)
             channel.send_exit_status(0)
             channel.close()
 
@@ -71,6 +79,7 @@ def ssh_server() -> Iterator[tuple[int, _Server, list[int]]]:
     listener.listen(5)
     port = listener.getsockname()[1]
     transports: list[paramiko.Transport] = []
+    silent: list[socket.socket] = []
     stop = threading.Event()
 
     def serve() -> None:
@@ -79,6 +88,9 @@ def ssh_server() -> Iterator[tuple[int, _Server, list[int]]]:
                 conn, addr = listener.accept()
             except OSError:
                 return
+            if iface.outage.is_set():
+                silent.append(conn)
+                continue
             accepted.append(addr[1])
             t = paramiko.Transport(conn)
             t.add_server_key(host_key)
@@ -100,6 +112,8 @@ def ssh_server() -> Iterator[tuple[int, _Server, list[int]]]:
         listener.close()
         for t in transports:
             t.close()
+        for conn in silent:
+            conn.close()
 
 
 @pytest.fixture
@@ -142,3 +156,50 @@ def test_hung_command_times_out_and_the_next_call_reconnects(
         assert any("echo ok" in c for c in iface.commands)
     finally:
         adapter.disconnect()
+
+
+def test_outage_while_monitoring_does_not_end_the_monitor(
+    ssh_server: tuple[int, _Server, list[int]], key_file: Path
+) -> None:
+    """A poll stalls, then the reconnect fails; the job is still running.
+
+    Ending the monitor there made the workflow runner resubmit the job
+    (#282 review). The monitor keeps polling and sees the job finish.
+    """
+    port, iface, _accepted = ssh_server
+    adapter = SlurmSSHClient(
+        hostname="127.0.0.1",
+        username="alice",
+        key_filename=str(key_file),
+        port=port,
+        connect_timeout=1.0,
+        command_timeout=1.0,
+    )
+    polls: list[str] = []
+
+    def get_status(job_id: str) -> str:
+        if len(polls) == 1:
+            iface.hang_sacct = True  # the link dies mid-command
+        elif len(polls) == 2:
+            iface.hang_sacct = False
+            iface.outage.set()  # and the reconnect cannot get through
+        elif len(polls) == 3:
+            iface.outage.clear()
+            iface.sacct_state = "COMPLETED"
+        try:
+            status = adapter.get_job_status(job_id)
+        except Exception as exc:
+            polls.append(type(exc).__name__)
+            raise
+        polls.append(status)
+        return status
+
+    try:
+        assert adapter.connect(), adapter._connect_error()
+        status = poll_until_terminal("123", get_status, poll_interval=0.05, timeout=60)
+    finally:
+        adapter.disconnect()
+
+    assert status == "COMPLETED"
+    # RUNNING, the stalled poll (no state), the failed reconnect, the answer.
+    assert polls == ["RUNNING", "ERROR", "SSHConnectError", "COMPLETED"]

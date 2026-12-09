@@ -20,6 +20,7 @@ from srunx.common.exceptions import (
     SbatchIndeterminateError,
     SbatchRejectedError,
     SbatchSubmitError,
+    TransportTimeoutError,
 )
 from srunx.ssh.core.client import SSHSlurmClient
 from srunx.ssh.core.client_types import SlurmJob
@@ -733,10 +734,13 @@ class TestRemoteSbatchOutcomeClassification:
             ("Submitted batch job 1", "", 2),
         ],
     )
-    def test_none_returning_wrapper_swallows_every_failure(self, client, result):
+    def test_none_returning_wrapper_passes_indeterminate_outcomes(self, client, result):
+        """``None`` means rejected; a job that may exist must not look rejected
+        (the workflow runner retried on ``None`` and duplicated the job)."""
         self._prep(client, result)
 
-        assert client.slurm.submit_remote_sbatch_file("/r/x.sh") is None
+        with pytest.raises(SbatchIndeterminateError):
+            client.slurm.submit_remote_sbatch_file("/r/x.sh")
 
     def test_none_returning_wrapper_returns_job_on_success(self, client):
         self._prep(client, ("Submitted batch job 5", "", 0))
@@ -822,8 +826,6 @@ class TestCommandTimeouts:
         assert client.slurm.execute_slurm_command.call_args.kwargs["timeout"] == 900
 
     def test_timed_out_in_place_sbatch_is_indeterminate(self, client):
-        from srunx.common.exceptions import TransportTimeoutError
-
         TestRemoteSbatchOutcomeClassification._prep(
             client,
             ("", "", 0),
@@ -832,3 +834,86 @@ class TestCommandTimeouts:
 
         with pytest.raises(SbatchIndeterminateError, match="timed out"):
             client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
+
+
+class TestSbatchOutcomeAfterSending:
+    """A job may exist once sbatch was sent: a lost answer is not a rejection.
+
+    Returning ``None`` (= rejected) there made the workflow runner resubmit a
+    job that might already be queued (#282 review).
+    """
+
+    _sbatch_ok = staticmethod(TestCommandTimeouts._sbatch_ok)
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            TransportTimeoutError("SSH command on h timed out after 300 s"),
+            OSError("Socket is closed"),
+        ],
+        ids=["timeout", "connection-lost"],
+    )
+    def test_uploaded_script_sbatch_without_an_answer_is_indeterminate(
+        self, client, failure
+    ):
+        self._sbatch_ok(client)
+        client.slurm.execute_slurm_command = Mock(side_effect=failure)
+
+        with pytest.raises(SbatchIndeterminateError, match="outcome unknown"):
+            client.slurm.submit_sbatch_job("#!/bin/bash\n", job_name="j")
+
+    def test_uploaded_script_sbatch_without_exit_status_is_indeterminate(self, client):
+        self._sbatch_ok(client)
+        client.slurm.execute_slurm_command = Mock(return_value=("", "", -1))
+
+        with pytest.raises(SbatchIndeterminateError, match="no exit status"):
+            client.slurm.submit_sbatch_job("#!/bin/bash\n", job_name="j")
+
+    def test_uploaded_script_rejection_stays_a_rejection(self, client):
+        self._sbatch_ok(client)
+        client.slurm.execute_slurm_command = Mock(
+            return_value=("", "sbatch: error: invalid partition", 1)
+        )
+
+        assert client.slurm.submit_sbatch_job("#!/bin/bash\n", job_name="j") is None
+
+    def test_failure_before_sending_is_a_rejection(self, client):
+        self._sbatch_ok(client)
+        client.files.write_remote_file = Mock(
+            side_effect=TransportTimeoutError("SSH file transfer on h timed out")
+        )
+
+        assert client.slurm.submit_sbatch_job("#!/bin/bash\n", job_name="j") is None
+        client.slurm.execute_slurm_command.assert_not_called()
+
+    @pytest.mark.parametrize("local", [True, False], ids=["uploaded", "remote"])
+    def test_sbatch_file_without_an_answer_is_indeterminate(
+        self, client, tmp_path, local
+    ):
+        script = tmp_path / "job.sh"
+        if local:
+            script.write_text("#!/bin/bash\n")
+        self._sbatch_ok(client)
+        client.slurm.execute_slurm_command = Mock(
+            side_effect=TransportTimeoutError("SSH command on h timed out")
+        )
+
+        with pytest.raises(SbatchIndeterminateError, match="outcome unknown"):
+            client.slurm.submit_sbatch_file(str(script))
+
+    def test_in_place_wrapper_passes_indeterminate_through(self, client):
+        TestRemoteSbatchOutcomeClassification._prep(
+            client,
+            ("", "", 0),
+            side_effect=TransportTimeoutError("SSH command on h timed out"),
+        )
+
+        with pytest.raises(SbatchIndeterminateError):
+            client.slurm.submit_remote_sbatch_file("/r/x.sh")
+
+    def test_in_place_wrapper_still_returns_none_on_rejection(self, client):
+        TestRemoteSbatchOutcomeClassification._prep(
+            client, ("", "sbatch: error: invalid partition", 1)
+        )
+
+        assert client.slurm.submit_remote_sbatch_file("/r/x.sh") is None

@@ -385,6 +385,14 @@ class SlurmRemoteClient:
         ``-t`` / ``--array`` / etc.), appended after ``--dependency`` and
         before the script path, each individually ``shlex.quote``'d since
         this method builds the remote command as a shell string.
+
+        Returns ``None`` when nothing was submitted (a failure before
+        ``sbatch`` was sent, or ``sbatch`` refused the job).
+
+        Raises:
+            SbatchIndeterminateError: ``sbatch`` was sent but its answer was
+                lost (timeout, dropped connection, no exit status); a job may
+                exist, so the caller must not simply submit again.
         """
         try:
             unique_id = str(uuid.uuid4())[:8]
@@ -437,11 +445,8 @@ class SlurmRemoteClient:
             for arg in script_args or ():
                 cmd += f" {shlex.quote(arg)}"
 
-            stdout, stderr, exit_code = self.execute_slurm_command(
-                cmd,
-                job_env_vars=job_env_vars,
-                source_secret=secret_present,
-                timeout=self._conn.long_command_timeout,
+            stdout, stderr, exit_code = self._send_sbatch(
+                cmd, job_env_vars=job_env_vars, source_secret=secret_present
             )
             if exit_code == 0:
                 match = re.search(r"Submitted batch job (\d+)", stdout)
@@ -454,14 +459,54 @@ class SlurmRemoteClient:
             )
             return None
 
+        except SbatchIndeterminateError:
+            raise
         except Exception as e:
             self.logger.error(f"Job submission failed: {e}")
             return None
 
+    def _send_sbatch(
+        self,
+        cmd: str,
+        *,
+        job_env_vars: dict[str, str] | None = None,
+        source_secret: bool | None = None,
+    ) -> tuple[str, str, int]:
+        """Run an ``sbatch`` command line that has not been sent yet.
+
+        From the moment it is sent a job may exist, so a failure to get the
+        answer (timeout, dropped connection, no exit status) is
+        :class:`SbatchIndeterminateError`, never a rejection.
+        """
+        try:
+            stdout, stderr, exit_code = self.execute_slurm_command(
+                cmd,
+                job_env_vars=job_env_vars,
+                source_secret=source_secret,
+                timeout=self._conn.long_command_timeout,
+            )
+        except Exception as e:
+            raise SbatchIndeterminateError(
+                f"sbatch outcome unknown (connection or execution error): {e}"
+            ) from e
+        # paramiko's recv_exit_status() returns -1 when the channel closed
+        # without an exit status.
+        if exit_code is None or exit_code == -1:
+            raise SbatchIndeterminateError(
+                "sbatch returned no exit status; a job may exist. "
+                f"stdout: {stdout}, stderr: {stderr}"
+            )
+        return stdout, stderr, exit_code
+
     def submit_sbatch_file(
         self, script_path: str, job_name: str | None = None, cleanup: bool = True
     ) -> SlurmJob | None:
-        """Submit an sbatch job from a local or remote file."""
+        """Submit an sbatch job from a local or remote file.
+
+        Returns ``None`` when nothing was submitted; raises
+        :class:`SbatchIndeterminateError` when ``sbatch`` was sent but its
+        answer was lost (see :meth:`submit_sbatch_job`).
+        """
         try:
             from pathlib import Path as _Path
 
@@ -478,9 +523,7 @@ class SlurmRemoteClient:
                 cmd += " -o $SLURM_LOG_DIR/%x_%j.log"
                 cmd += f" {quote_shell_path(remote_path)}"
 
-                stdout, stderr, exit_code = self.execute_slurm_command(
-                    cmd, timeout=self._conn.long_command_timeout
-                )
+                stdout, stderr, exit_code = self._send_sbatch(cmd)
                 if exit_code == 0:
                     match = re.search(r"Submitted batch job (\d+)", stdout)
                     if match:
@@ -512,9 +555,7 @@ class SlurmRemoteClient:
                 cmd += " -o $SLURM_LOG_DIR/%x_%j.log"
                 cmd += f" {shlex.quote(script_path)}"
 
-                stdout, stderr, exit_code = self.execute_slurm_command(
-                    cmd, timeout=self._conn.long_command_timeout
-                )
+                stdout, stderr, exit_code = self._send_sbatch(cmd)
                 if exit_code == 0:
                     match = re.search(r"Submitted batch job (\d+)", stdout)
                     if match:
@@ -528,6 +569,8 @@ class SlurmRemoteClient:
                 )
                 return None
 
+        except SbatchIndeterminateError:
+            raise
         except Exception as e:
             self.logger.error(f"Job submission failed: {e}")
             return None
@@ -543,10 +586,11 @@ class SlurmRemoteClient:
         job_env_vars: dict[str, str] | None = None,
         script_args: list[str] | None = None,
     ) -> SlurmJob | None:
-        """Like :meth:`submit_remote_sbatch_file_checked` but returns ``None`` on failure.
+        """Like :meth:`submit_remote_sbatch_file_checked` but returns ``None``
+        when the job was rejected (the reason is logged).
 
-        Kept for callers that only care about success; the failure reason is
-        logged.
+        :class:`SbatchIndeterminateError` (a job may exist) still propagates:
+        a caller that retried on ``None`` would submit the job twice.
         """
         try:
             return self.submit_remote_sbatch_file_checked(
@@ -558,7 +602,7 @@ class SlurmRemoteClient:
                 job_env_vars=job_env_vars,
                 script_args=script_args,
             )
-        except SbatchSubmitError as e:
+        except SbatchRejectedError as e:
             self.logger.error(f"Remote sbatch submission failed: {e}")
             return None
 

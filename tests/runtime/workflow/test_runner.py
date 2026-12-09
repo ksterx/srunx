@@ -2411,3 +2411,55 @@ class TestRunnerOwnsTheRowItCreates:
         _run_id, status = self._row()
         assert status == "failed"  # never left pending for anyone to pick up
         assert seen == [None]  # the jobs ran detached from that row
+
+
+class TestNoRetryWhenSubmissionOutcomeUnknown:
+    """#282 review: sbatch was sent but its answer was lost (timeout, dropped
+    connection). The job may be queued, so a retry could run it twice."""
+
+    @pytest.fixture(autouse=True)
+    def _db(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        from srunx.observability.storage.connection import init_db
+
+        init_db()
+
+    @staticmethod
+    def _run(error: Exception, *, retry: int) -> tuple[list[str], BaseException]:
+        from contextlib import nullcontext
+
+        runs: list[str] = []
+
+        class _Executor:
+            def run(self, job: Any, **_kw: Any) -> Any:
+                runs.append(job.name)
+                raise error
+
+            def get_job_output_detailed(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                return {"found_files": [], "output": "", "error": ""}
+
+        job = Job(name="train", command=["echo"], retry=retry, retry_delay=0)
+        runner = WorkflowRunner(
+            Workflow(name="wf", jobs=[job]),
+            executor_factory=lambda: nullcontext(_Executor()),
+        )
+        with pytest.raises(Exception) as info:
+            runner.run()
+        return runs, info.value
+
+    def test_indeterminate_submission_is_not_retried(self) -> None:
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        runs, error = self._run(
+            SbatchIndeterminateError("Remote sbatch outcome unknown: timed out"),
+            retry=3,
+        )
+
+        assert runs == ["train"]
+        assert isinstance(error, SbatchIndeterminateError)
+        assert "squeue" in str(error) and "train" in str(error)
+
+    def test_other_errors_are_still_retried(self) -> None:
+        runs, _error = self._run(RuntimeError("sbatch: error: busy"), retry=1)
+
+        assert runs == ["train", "train"]
