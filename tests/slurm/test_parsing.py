@@ -1,0 +1,85 @@
+"""Tests for srunx.slurm.parsing."""
+
+from __future__ import annotations
+
+from srunx.slurm.parsing import (
+    FULL_ARRAY_ENV,
+    parse_sacct_status_rows,
+    parse_squeue_status_rows,
+)
+
+# Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
+# unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).
+SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
+SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
+
+
+def test_full_array_env_prints_whole_task_expressions() -> None:
+    assert dict(FULL_ARRAY_ENV) == {"SLURM_BITSTR_LEN": "0"}
+
+
+class TestParseSqueueStatusRows:
+    def test_rows_keyed_by_id(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_squeue_status_rows(
+            "123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n123_[2-3]|PENDING|N/A|0:00|\n",
+            unreadable=unreadable,
+        )
+        assert [(jid, snap.status) for jid, snap in rows] == [
+            ("123_1", "RUNNING"),
+            ("123_[2-3]", "PENDING"),
+        ]
+        assert rows[1][1].is_array_range is True
+        assert unreadable == set()
+
+    def test_cut_range_row_marks_its_array(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_squeue_status_rows(
+            f"{SQUEUE_CUT}|PENDING|N/A|0:00|\n", unreadable=unreadable
+        )
+        assert rows == []
+        assert unreadable == {"123"}
+
+    def test_short_task_row_marks_its_array(self) -> None:
+        unreadable: set[str] = set()
+        assert parse_squeue_status_rows("123_4|RUNNING\n", unreadable=unreadable) == []
+        assert unreadable == {"123"}
+
+    def test_hetjob_and_short_plain_rows_are_skipped_unmarked(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_squeue_status_rows(
+            "124+0|RUNNING|N/A|0:10|n2\n125|RUNNING\n", unreadable=unreadable
+        )
+        assert rows == []
+        assert unreadable == set()
+
+
+class TestParseSacctStatusRows:
+    def test_steps_are_skipped(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_sacct_status_rows(
+            "123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            "123_1.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+            "125.extern|COMPLETED|N/A|N/A|0:10|n1\n",
+            unreadable=unreadable,
+        )
+        assert [jid for jid, _ in rows] == ["123_1"]
+        assert unreadable == set()
+
+    def test_cut_range_row_is_not_mistaken_for_a_step(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_sacct_status_rows(
+            f"123_1|COMPLETED|N/A|N/A|0:10|n1\n{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+            unreadable=unreadable,
+        )
+        assert [jid for jid, _ in rows] == ["123_1"]
+        assert unreadable == {"123"}
+
+    def test_hetjob_rows_are_skipped_unmarked(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_sacct_status_rows(
+            "124+0|COMPLETED|N/A|N/A|0:10|n1\n124+0.batch|COMPLETED|N/A|N/A|0:10|n1\n",
+            unreadable=unreadable,
+        )
+        assert rows == []
+        assert unreadable == set()
