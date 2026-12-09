@@ -203,6 +203,85 @@ class TestJobsRouter:
         assert resp.status_code == 502
 
 
+def _scancel_adapter(stdout: str, stderr: str):
+    """A real SSH client whose remote SLURM shell gives one fixed answer."""
+    import threading
+    from types import SimpleNamespace
+
+    from srunx.slurm.clients.ssh import SlurmSSHClient
+
+    commands: list[str] = []
+
+    def execute(cmd: str, *_a: object, **_k: object) -> tuple[str, str, int]:
+        commands.append(cmd)
+        return stdout, stderr, 0
+
+    adapter = object.__new__(SlurmSSHClient)
+    adapter._io_lock = threading.RLock()
+    adapter._profile_name = "dgx"
+    adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+    adapter._client = SimpleNamespace(  # type: ignore[assignment]
+        slurm=SimpleNamespace(slurm_path=None, execute_slurm_command=execute)
+    )
+    return adapter, commands
+
+
+class TestCancelJobScancelVerdicts:
+    """#283: ``DELETE /api/jobs/{id}`` reports what ``scancel -v`` said.
+
+    Plain ``scancel`` exits 0 for an unknown or finished id, so each of
+    these was a 204 before.
+    """
+
+    @staticmethod
+    def _delete(client: TestClient, job_id: str, stdout: str, stderr: str):
+        adapter, commands = _scancel_adapter(stdout, stderr)
+        client.app.dependency_overrides[get_adapter] = lambda: adapter  # type: ignore[attr-defined]
+        from urllib.parse import quote
+
+        return client.delete(f"/api/jobs/{quote(job_id, safe='')}"), commands
+
+    def test_confirmed_cancel_is_204(self, client: TestClient) -> None:
+        resp, commands = self._delete(
+            client, "5", "srunx-scancel-exit=0\n", "scancel: Terminating job 5\n"
+        )
+        assert resp.status_code == 204
+        assert len(commands) == 1 and "scancel -v 5" in commands[0]
+        assert "unset SLURM_CLUSTERS" in commands[0]
+
+    @pytest.mark.parametrize(
+        ("reason", "exit_code", "status"),
+        [
+            ("Invalid job id specified", 0, 404),
+            ("Job/step already completing or completed", 0, 422),
+            ("Access/permission denied", 210, 502),
+        ],
+    )
+    def test_refusal_is_mapped(
+        self, client: TestClient, reason: str, exit_code: int, status: int
+    ) -> None:
+        stderr = (
+            "scancel: Terminating job 5\n"
+            f"scancel: error: Kill job error on job id 5: {reason}\n"
+        )
+        resp, _ = self._delete(client, "5", f"srunx-scancel-exit={exit_code}\n", stderr)
+        assert resp.status_code == status
+        assert "5" in resp.json()["detail"]
+
+    def test_unconfirmed_cancel_is_502(self, client: TestClient) -> None:
+        # The remote shell died before printing the completion marker.
+        resp, _ = self._delete(client, "5", "", "scancel: Terminating job 5\n")
+        assert resp.status_code == 502
+
+    @pytest.mark.parametrize("bad", ["4294967294", "007", "5_[3-1]", "5_[1-5%2]"])
+    def test_ids_scancel_cannot_take_are_400_before_any_command(
+        self, client: TestClient, bad: str
+    ) -> None:
+        resp, commands = self._delete(client, bad, "", "")
+        assert resp.status_code == 400
+        assert commands == []
+
+
 class TestJobsRouterScriptPath:
     """POST /api/jobs ``script_path`` mode (#136 in-place execution).
 

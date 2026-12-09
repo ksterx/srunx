@@ -197,8 +197,14 @@ def _cancel_jobs(
     job, and with *scheduler_key* a job recorded on another scheduler is
     skipped with a warning: the same id on the cluster ``cancel_job`` talks to
     may be an unrelated job.
+
+    A job that had already ended is neither cancelled nor a warning: scancel
+    reports it as completing / completed, or as an unknown id once the
+    controller has forgotten it.
     """
     from srunx.common.exceptions import (
+        JobAlreadyTerminalError,
+        JobNotFoundError,
         TransportAuthError,
         TransportConnectionError,
         TransportTimeoutError,
@@ -230,6 +236,8 @@ def _cancel_jobs(
         try:
             canceller(job_id)
             cancelled.append(job_id)
+        except (JobAlreadyTerminalError, JobNotFoundError) as exc:
+            logger.info("{}: job {} had already ended: {}", label, job_id, exc)
         except unreachable as exc:
             if key:
                 down[key] = str(exc)

@@ -252,6 +252,64 @@ class TestCancelWorkflowRun:
         assert result.warnings == ("a: scancel: invalid job id",)
         assert _status(run_id) == "cancelled"
 
+    def test_jobs_that_already_ended_do_not_fail_the_cancel(self) -> None:
+        """#283: with ``scancel -v`` an ended job is reported, not cancelled.
+
+        A job purged from the controller (``Invalid job id``) and one that is
+        completing or completed are neither cancelled nor warnings; the run
+        still ends ``cancelled`` and the running job is cancelled.
+        """
+        import subprocess
+        from unittest.mock import patch
+
+        from srunx.slurm.clients.local import LocalClient
+
+        run_id = _run()
+        _job("10", run_id, name="a", key="local")
+        _job("11", run_id, name="b", key="local")
+        _job("12", run_id, name="c", key="local")
+        ended = {
+            "10": "Invalid job id specified",
+            "11": "Job/step already completing or completed",
+        }
+
+        def scancel(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+            job_id = argv[-1]
+            stderr = f"scancel: Terminating job {job_id}\n"
+            if job_id in ended:
+                stderr += (
+                    f"scancel: error: Kill job error on job id {job_id}: "
+                    f"{ended[job_id]}\n"
+                )
+            return subprocess.CompletedProcess(argv, 0, "", stderr)
+
+        with patch(
+            "srunx.slurm.clients.local.subprocess.run", side_effect=scancel
+        ) as run:
+            result = cancel_workflow_run(run_id, cancel_job=LocalClient().cancel)
+
+        assert run.call_count == 3
+        assert result.cancelled_job_ids == ("12",)
+        assert result.warnings == ()
+        assert result.status == "cancelled"
+        assert _status(run_id) == "cancelled"
+
+    def test_an_unconfirmed_cancel_is_a_warning(self) -> None:
+        """scancel confirmed nothing for the job: not counted as cancelled."""
+        import subprocess
+        from unittest.mock import patch
+
+        from srunx.slurm.clients.local import LocalClient
+
+        run_id = _run()
+        _job("10", run_id, name="a", key="local")
+        answer = subprocess.CompletedProcess(["scancel"], 0, "", "")
+        with patch("srunx.slurm.clients.local.subprocess.run", return_value=answer):
+            result = cancel_workflow_run(run_id, cancel_job=LocalClient().cancel)
+        assert result.cancelled_job_ids == ()
+        assert len(result.warnings) == 1 and result.warnings[0].startswith("a: ")
+        assert _status(run_id) == "cancelled"
+
     def test_emits_status_event_and_closes_watches(self) -> None:
         from srunx.observability.storage.repositories.watches import WatchRepository
 
