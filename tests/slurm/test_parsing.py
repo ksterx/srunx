@@ -22,8 +22,7 @@ class TestParseSqueueStatusRows:
     def test_rows_keyed_by_id(self) -> None:
         unreadable: set[str] = set()
         rows = parse_squeue_status_rows(
-            "123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
-            "123_[2-3]|PENDING|N/A|0:00|\n",
+            "123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n123_[2-3]|PENDING|N/A|0:00|\n",
             unreadable=unreadable,
         )
         assert [(jid, snap.status) for jid, snap in rows] == [
@@ -70,8 +69,7 @@ class TestParseSacctStatusRows:
     def test_cut_range_row_is_not_mistaken_for_a_step(self) -> None:
         unreadable: set[str] = set()
         rows = parse_sacct_status_rows(
-            "123_1|COMPLETED|N/A|N/A|0:10|n1\n"
-            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+            f"123_1|COMPLETED|N/A|N/A|0:10|n1\n{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
             unreadable=unreadable,
         )
         assert [jid for jid, _ in rows] == ["123_1"]
