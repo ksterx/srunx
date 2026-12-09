@@ -19,7 +19,7 @@ DENIED = "bash: line 1: /usr/bin/sinfo: Permission denied\n"
 def list_ok_nodes_denied(profile: str = "prod") -> MagicMock:
     """A client whose ``sinfo -o '%P'`` works but node queries are denied."""
 
-    def run(cmd: str) -> tuple[str, str, int]:
+    def run(cmd: str, **_kw: object) -> tuple[str, str, int]:
         if cmd.startswith("sinfo -o '%P'"):
             return "gpu*\ncpu\n", "", 0
         if cmd.startswith("sinfo"):
@@ -39,7 +39,7 @@ class TestListPartitionResources:
         assert info.value.cluster == "prod"
 
     def test_other_per_partition_failure_is_still_skipped(self) -> None:
-        def run(cmd: str) -> tuple[str, str, int]:
+        def run(cmd: str, **_kw: object) -> tuple[str, str, int]:
             if cmd.startswith("sinfo -o '%P'"):
                 return "gpu\n", "", 0
             return "", "sinfo: error: timeout\n", 1

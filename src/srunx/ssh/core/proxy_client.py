@@ -18,10 +18,17 @@ _logger = get_logger(__name__)
 
 
 class ProxySSHClient:
-    """SSH Client with ProxyJump support using Paramiko"""
+    """SSH Client with ProxyJump support using Paramiko
 
-    def __init__(self, logger: Any | None = None):
+    ``timeout`` (seconds) bounds each phase of both hops: the jump host's TCP
+    connect, banner, key exchange and authentication, the tunnel to the
+    target, and the target's banner, key exchange, authentication and channel
+    opens. ``None`` keeps paramiko's own waits (the TCP connect then has none).
+    """
+
+    def __init__(self, logger: Any | None = None, timeout: float | None = None):
         self.logger = logger or _logger
+        self.timeout = timeout
         self.proxy_client: paramiko.SSHClient | None = None
         self.proxy_transport: paramiko.Transport | None = None
 
@@ -43,14 +50,19 @@ class ProxySSHClient:
 
             if proxy_host_config.key_filename:
                 proxy_connect_kwargs["key_filename"] = proxy_host_config.key_filename
+            proxy_connect_kwargs.update(_connect_timeouts(self.timeout))
 
             self.logger.info(f"Connecting to proxy host: {proxy_host_config.hostname}")
             self.proxy_client.connect(**proxy_connect_kwargs)
 
-            # Create a channel through the proxy to the target host
+            # Create a channel through the proxy to the target host. The jump
+            # host answers only once its own TCP connect to the target ends.
             self.proxy_transport = self.proxy_client.get_transport()
             proxy_channel = self.proxy_transport.open_channel(
-                "direct-tcpip", (target_host, target_port), ("", 0)
+                "direct-tcpip",
+                (target_host, target_port),
+                ("", 0),
+                timeout=self.timeout,
             )
 
             self.logger.info(f"Created proxy channel to {target_host}:{target_port}")
@@ -104,7 +116,12 @@ class ProxySSHClient:
 
         # Create transport over proxy channel
         target_transport = paramiko.Transport(proxy_channel)
-        target_transport.start_client()
+        if self.timeout is not None:
+            target_transport.banner_timeout = self.timeout
+            target_transport.auth_timeout = self.timeout
+            # Later session / SFTP channel opens on this transport.
+            target_transport.channel_timeout = self.timeout
+        target_transport.start_client(timeout=self.timeout)
 
         # Authenticate with target host: try each identity file in order, as
         # OpenSSH tries its IdentityFile entries.
@@ -144,6 +161,18 @@ class ProxySSHClient:
         return target_client, proxy_channel
 
 
+def _connect_timeouts(timeout: float | None) -> dict[str, float]:
+    """``SSHClient.connect`` keyword arguments bounding every connect phase."""
+    if timeout is None:
+        return {}
+    return {
+        "timeout": timeout,
+        "banner_timeout": timeout,
+        "auth_timeout": timeout,
+        "channel_timeout": timeout,
+    }
+
+
 def create_proxy_aware_connection(
     hostname: str,
     username: str,
@@ -152,15 +181,23 @@ def create_proxy_aware_connection(
     proxy_jump: str | None = None,
     ssh_config_path: str | None = None,
     logger: Any | None = None,
+    timeout: float | None = None,
 ) -> tuple[paramiko.SSHClient, ProxySSHClient | None]:
-    """Create SSH connection with optional ProxyJump support"""
+    """Create SSH connection with optional ProxyJump support
+
+    ``timeout`` bounds each connect phase (see :class:`ProxySSHClient`).
+    """
 
     if not proxy_jump:
         # Direct connection
         client = paramiko.SSHClient()
         configure_host_key_verification(client)
         client.connect(
-            hostname=hostname, username=username, key_filename=key_filename, port=port
+            hostname=hostname,
+            username=username,
+            key_filename=key_filename,
+            port=port,
+            **_connect_timeouts(timeout),
         )
         return client, None
 
@@ -172,7 +209,7 @@ def create_proxy_aware_connection(
         identity_files=tuple(key_files(key_filename)),
     )
 
-    proxy_client = ProxySSHClient(logger)
+    proxy_client = ProxySSHClient(logger, timeout=timeout)
     ssh_client, _ = proxy_client.connect_through_proxy(
         target_host_config, proxy_jump, ssh_config_path
     )

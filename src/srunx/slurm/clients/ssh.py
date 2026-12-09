@@ -141,6 +141,8 @@ class SlurmSSHClient:
         proxy_command: str | None = None,
         host_key_alias: str | None = None,
         user_known_hosts_file: str | None = None,
+        connect_timeout: float | None = None,
+        command_timeout: float | None = None,
         mounts: Sequence[MountConfig] | None = None,
         callbacks: Sequence[Callback] | None = None,
         submission_source: str = "web",
@@ -168,6 +170,9 @@ class SlurmSSHClient:
         self._key_filename: KeyFilename = None
         self._port: int = port
         self._proxy: ProxySettings = ProxySettings()
+        # ``None`` = the defaults (see srunx.common.config).
+        self._connect_timeout: float | None = connect_timeout
+        self._command_timeout: float | None = command_timeout
         # ``None`` = resolve the current project's mounts on demand (they
         # depend on the request / command project, not on this adapter).
         self._explicit_mounts: tuple[MountConfig, ...] | None = (
@@ -197,6 +202,8 @@ class SlurmSSHClient:
                 host_key_alias=params["host_key_alias"],
                 user_known_hosts_file=params["user_known_hosts_file"],
             )
+            self._connect_timeout = params["connect_timeout"]
+            self._command_timeout = params["command_timeout"]
             self._client = SSHSlurmClient(
                 hostname=self._hostname,
                 username=self._username,
@@ -207,6 +214,8 @@ class SlurmSSHClient:
                 proxy_command=self._proxy.proxy_command,
                 host_key_alias=self._proxy.host_key_alias,
                 user_known_hosts_file=self._proxy.user_known_hosts_file,
+                connect_timeout=self._connect_timeout,
+                command_timeout=self._command_timeout,
             )
         elif hostname and username:
             self._hostname = hostname
@@ -229,6 +238,8 @@ class SlurmSSHClient:
                 proxy_command=self._proxy.proxy_command,
                 host_key_alias=self._proxy.host_key_alias,
                 user_known_hosts_file=self._proxy.user_known_hosts_file,
+                connect_timeout=connect_timeout,
+                command_timeout=command_timeout,
             )
         else:
             raise ValueError("Either profile_name or (hostname, username) required")
@@ -279,7 +290,14 @@ class SlurmSSHClient:
             proxy_command=self._proxy.proxy_command,
             host_key_alias=self._proxy.host_key_alias,
             user_known_hosts_file=self._proxy.user_known_hosts_file,
+            connect_timeout=self._connect_timeout,
+            command_timeout=self._command_timeout,
         )
+
+    @property
+    def long_command_timeout(self) -> float:
+        """Timeout for a remote command expected to stay silent for minutes."""
+        return self._client.connection.long_command_timeout
 
     @classmethod
     def from_spec(
@@ -321,6 +339,8 @@ class SlurmSSHClient:
             proxy_command=spec.proxy_command,
             host_key_alias=spec.host_key_alias,
             user_known_hosts_file=spec.user_known_hosts_file,
+            connect_timeout=spec.connect_timeout,
+            command_timeout=spec.command_timeout,
             mounts=list(spec.mounts) if spec.mounts else None,
             callbacks=callbacks,
             submission_source=submission_source,

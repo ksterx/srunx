@@ -191,7 +191,10 @@ class RemoteLogReader:
                 for pattern in patterns:
                     quoted_pattern = shlex.quote(pattern)
                     find_cmd = f"find {quoted_dir} -name {quoted_pattern} -type f 2>/dev/null | head -5"
-                    stdout, stderr, exit_code = self._conn.execute_command(find_cmd)
+                    # A recursive find prints nothing until it ends.
+                    stdout, stderr, exit_code = self._conn.execute_command(
+                        find_cmd, timeout=self._conn.long_command_timeout
+                    )
 
                     if exit_code == 0 and stdout.strip():
                         log_files = stdout.strip().split("\n")
@@ -485,7 +488,9 @@ class RemoteLogReader:
             f"find {shlex.quote(workdir)} -maxdepth 3 -type f \\( {names} \\) "
             "-exec ls -t {} + 2>/dev/null | head -n 1"
         )
-        out, _, _ = self._conn.execute_command(find_cmd)
+        out, _, _ = self._conn.execute_command(
+            find_cmd, timeout=self._conn.long_command_timeout
+        )
         return out.strip() or None
 
     def _get_job_output_by_pattern(
@@ -520,7 +525,9 @@ class RemoteLogReader:
             for pattern in patterns:
                 quoted_pattern = shlex.quote(pattern)
                 find_cmd = f"find {quoted_dir} -name {quoted_pattern} -type f 2>/dev/null | head -5"
-                stdout, stderr, exit_code = self._conn.execute_command(find_cmd)
+                stdout, stderr, exit_code = self._conn.execute_command(
+                    find_cmd, timeout=self._conn.long_command_timeout
+                )
 
                 if exit_code == 0 and stdout.strip():
                     log_files = stdout.strip().split("\n")

@@ -349,7 +349,7 @@ class _FakeCluster:
                 return "COMPLETED"
             return "RUNNING"
 
-    def command(self, cmd: str) -> tuple[str, str, int]:
+    def command(self, cmd: str, **_kw: object) -> tuple[str, str, int]:
         assert cmd.startswith("scancel ")
         with self._lock:
             self.cancelled.append(cmd.split()[-1])

@@ -280,7 +280,7 @@ class TestJobEnvPropagation:
     def _capture_remote_command(self, client):
         captured: dict[str, str] = {}
 
-        def fake_execute(cmd: str):
+        def fake_execute(cmd: str, **_kw):
             captured["cmd"] = cmd
             # execute_slurm_command wraps the real command in
             # ``bash -l -c '<inner>'``; the inner command's own single quotes
@@ -750,3 +750,85 @@ class TestRemoteSbatchOutcomeClassification:
         assert issubclass(SbatchRejectedError, SbatchSubmitError)
         assert issubclass(SbatchIndeterminateError, SbatchSubmitError)
         assert issubclass(SbatchSubmitError, RuntimeError)
+
+
+class TestCommandTimeouts:
+    """#282: sbatch may stay silent for minutes (a busy controller makes it
+    retry), so it gets a larger limit than ordinary commands."""
+
+    @staticmethod
+    def _sbatch_ok(client):
+        client.files.write_remote_file = Mock()
+        client.files.upload_file = Mock(return_value="/tmp/srunx/job.sh")
+        client.files.validate_remote_script = Mock(return_value=(True, ""))
+        client.connection.execute_command = Mock(return_value=("", "", 0))
+        client.slurm._get_slurm_command = Mock(return_value="sbatch")
+        client.slurm._secret_file_exists = Mock(return_value=False)
+        client.slurm.execute_slurm_command = Mock(
+            return_value=("Submitted batch job 5", "", 0)
+        )
+
+    def test_slurm_command_forwards_its_timeout(self, client):
+        client.slurm._secret_file_exists = Mock(return_value=False)
+        client.connection.execute_command = Mock(return_value=("", "", 0))
+
+        client.slurm.execute_slurm_command("squeue -h")
+        client.slurm.execute_slurm_command("sacct -j 1", timeout=123)
+
+        timeouts = [
+            c.kwargs["timeout"]
+            for c in client.connection.execute_command.call_args_list
+        ]
+        assert timeouts == [None, 123]  # None: the cluster's command_timeout
+
+    def test_uploaded_script_sbatch_gets_the_long_timeout(self, client):
+        from srunx.ssh.core.connection import LONG_COMMAND_TIMEOUT
+
+        self._sbatch_ok(client)
+
+        assert client.slurm.submit_sbatch_job("#!/bin/bash\n", job_name="j")
+        kwargs = client.slurm.execute_slurm_command.call_args.kwargs
+        assert kwargs["timeout"] == LONG_COMMAND_TIMEOUT
+
+    def test_sbatch_file_gets_the_long_timeout(self, client, tmp_path):
+        from srunx.ssh.core.connection import LONG_COMMAND_TIMEOUT
+
+        script = tmp_path / "job.sh"
+        script.write_text("#!/bin/bash\n")
+        self._sbatch_ok(client)
+
+        assert client.slurm.submit_sbatch_file(str(script))
+        kwargs = client.slurm.execute_slurm_command.call_args.kwargs
+        assert kwargs["timeout"] == LONG_COMMAND_TIMEOUT
+
+    def test_in_place_sbatch_gets_the_long_timeout(self, client):
+        from srunx.ssh.core.connection import LONG_COMMAND_TIMEOUT
+
+        TestRemoteSbatchOutcomeClassification._prep(
+            client, ("Submitted batch job 1", "", 0)
+        )
+
+        client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
+        kwargs = client.slurm.execute_slurm_command.call_args.kwargs
+        assert kwargs["timeout"] == LONG_COMMAND_TIMEOUT
+
+    def test_a_larger_configured_timeout_wins(self, client):
+        client.connection.command_timeout = 900
+        TestRemoteSbatchOutcomeClassification._prep(
+            client, ("Submitted batch job 1", "", 0)
+        )
+
+        client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
+        assert client.slurm.execute_slurm_command.call_args.kwargs["timeout"] == 900
+
+    def test_timed_out_in_place_sbatch_is_indeterminate(self, client):
+        from srunx.common.exceptions import TransportTimeoutError
+
+        TestRemoteSbatchOutcomeClassification._prep(
+            client,
+            ("", "", 0),
+            side_effect=TransportTimeoutError("SSH command on h timed out"),
+        )
+
+        with pytest.raises(SbatchIndeterminateError, match="timed out"):
+            client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")

@@ -301,7 +301,8 @@ def fetch_sacct_rows_ssh(
     # validated (_validate_identifier) or is a simple literal; the
     # identifiers can't contain whitespace or metacharacters.
     cmd = " ".join(_shell_quote(p) for p in parts)
-    stdout = _run_slurm_cmd(adapter, cmd)
+    # A long date range can keep sacct silent for minutes (#282).
+    stdout = _run_slurm_cmd(adapter, cmd, timeout=adapter.long_command_timeout)
     return parse_sacct_rows(stdout)
 
 

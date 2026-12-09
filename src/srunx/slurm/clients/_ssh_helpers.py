@@ -33,12 +33,15 @@ def _validate_identifier(value: str, name: str) -> None:
         raise ValueError(f"Invalid {name}: {value!r}")
 
 
-def _run_slurm_cmd(client: SlurmSSHClient, cmd: str) -> str:
+def _run_slurm_cmd(
+    client: SlurmSSHClient, cmd: str, *, timeout: float | None = None
+) -> str:
     """Execute a SLURM command on the remote host.
 
     Ensures the SSH connection is alive, then drives the command through
     ``client._client.slurm.execute_slurm_command`` (which handles SLURM
     path resolution, environment setup, and login-shell wrapping).
+    ``timeout`` overrides the cluster's command timeout for this call.
 
     Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
     when the cluster refuses the command to this user (e.g. ``sinfo`` is
@@ -49,7 +52,9 @@ def _run_slurm_cmd(client: SlurmSSHClient, cmd: str) -> str:
     """
     with client._io_lock:  # noqa: SLF001
         client._ensure_connected()
-        stdout, stderr, exit_code = client._client.slurm.execute_slurm_command(cmd)  # noqa: SLF001
+        stdout, stderr, exit_code = client._client.slurm.execute_slurm_command(  # noqa: SLF001
+            cmd, timeout=timeout
+        )
     if exit_code != 0:
         command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
         # A site wrapper may print its refusal on stdout.

@@ -3,17 +3,30 @@
 Handles connect, disconnect, command execution, and context manager
 protocol.  SLURM-specific initialization is deliberately excluded --
 that responsibility belongs to :class:`SlurmRemoteClient`.
+
+Every wait on the network is bounded (#282). ``connect_timeout`` limits each
+phase of opening the connection (TCP connect, SSH banner, key exchange,
+authentication, opening a channel); ``command_timeout`` limits how long a
+remote command, or an SFTP request, may go without sending anything. A host
+that stops answering (dropped VPN, sleeping laptop) therefore fails within
+those limits instead of the OS TCP timeout. After a timeout the connection is
+closed, so the next call opens a new one rather than reusing a dead transport.
 """
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import os
 import shlex
+import time
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import paramiko  # type: ignore
 
+from srunx.common.config import DEFAULT_COMMAND_TIMEOUT, DEFAULT_CONNECT_TIMEOUT
+from srunx.common.exceptions import TransportTimeoutError
 from srunx.common.logging import get_logger
 
 from .proxy_client import ProxySSHClient, create_proxy_aware_connection
@@ -24,6 +37,11 @@ if TYPE_CHECKING:
     from srunx.ssh.core.ssh_config import KeyFilename
 
 _logger = get_logger(__name__)
+
+#: Lower bound for remote commands that normally print nothing for minutes:
+#: ``sbatch`` retrying a busy controller, ``sacct`` over a long range, a
+#: recursive ``find`` for log files. A larger ``command_timeout`` still wins.
+LONG_COMMAND_TIMEOUT = 300.0
 
 
 class SSHConnection:
@@ -43,6 +61,8 @@ class SSHConnection:
         proxy_command: str | None = None,
         host_key_alias: str | None = None,
         user_known_hosts_file: str | None = None,
+        connect_timeout: float | None = None,
+        command_timeout: float | None = None,
     ):
         if proxy_jump and proxy_command:
             raise ValueError("proxy_jump and proxy_command are mutually exclusive")
@@ -70,6 +90,18 @@ class SSHConnection:
         self.temp_dir: str = temp_dir or os.getenv("SRUNX_TEMP_DIR") or "/tmp/srunx"
         self.verbose = verbose
         self._last_error: Exception | None = None
+        # ``None`` (unset in the cluster config) means the default.
+        self.connect_timeout: float = (
+            DEFAULT_CONNECT_TIMEOUT if connect_timeout is None else connect_timeout
+        )
+        self.command_timeout: float = (
+            DEFAULT_COMMAND_TIMEOUT if command_timeout is None else command_timeout
+        )
+
+    @property
+    def long_command_timeout(self) -> float:
+        """Timeout for a command expected to stay silent for minutes."""
+        return max(self.command_timeout, LONG_COMMAND_TIMEOUT)
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -77,6 +109,7 @@ class SSHConnection:
 
     def connect(self) -> bool:
         """Establish SSH + SFTP transport (no SLURM init)."""
+        started = time.monotonic()
         try:
             if self.proxy_jump:
                 if not self.key_filename:
@@ -90,6 +123,7 @@ class SSHConnection:
                     proxy_jump=self.proxy_jump,
                     ssh_config_path=self.ssh_config_path,
                     logger=self.logger,
+                    timeout=self.connect_timeout,
                 )
             else:
                 self.ssh_client = paramiko.SSHClient()
@@ -101,6 +135,13 @@ class SSHConnection:
                     "hostname": self.hostname,
                     "username": self.username,
                     "port": self.port,
+                    # ``timeout`` covers the TCP connect and the key exchange;
+                    # paramiko's own banner / auth waits would be 15 / 30 s,
+                    # and opening a channel would wait up to an hour.
+                    "timeout": self.connect_timeout,
+                    "banner_timeout": self.connect_timeout,
+                    "auth_timeout": self.connect_timeout,
+                    "channel_timeout": self.connect_timeout,
                 }
                 if self.key_filename:
                     connect_kwargs["key_filename"] = self.key_filename
@@ -119,8 +160,10 @@ class SSHConnection:
                     connect_kwargs["sock"] = self._proxy_sock
                 self.ssh_client.connect(**connect_kwargs)
 
-            # Create SFTP client for file transfers
+            # Create SFTP client for file transfers. A stalled SFTP request
+            # then raises instead of waiting forever (see ``sftp_guard``).
             self.sftp_client = self.ssh_client.open_sftp()
+            self.sftp_client.get_channel().settimeout(self.command_timeout)
 
             # Create temp directory on server
             self.execute_command(f"mkdir -p {shlex.quote(self.temp_dir)}")
@@ -134,6 +177,12 @@ class SSHConnection:
             self._close_transport()
             if not isinstance(e, Exception):
                 raise  # KeyboardInterrupt etc.: proxy is reaped, now propagate
+            if self._connect_timed_out(e, started):
+                detail = "" if isinstance(e, TimeoutError) else f": {e}"
+                e = TransportTimeoutError(
+                    f"SSH connection to {self._target()} timed out after "
+                    f"{self.connect_timeout:g} s (connect_timeout){detail}"
+                )
             if proxy_stderr:
                 e = ConnectionError(
                     f"{type(e).__name__}: {e}; ProxyCommand stderr:\n{proxy_stderr}"
@@ -141,6 +190,24 @@ class SSHConnection:
             self.logger.error(f"Failed to connect to {self._target()}: {e}")
             self._last_error = e
             return False
+
+    def _connect_timed_out(self, error: Exception, started: float) -> bool:
+        """Whether *error* ended :meth:`connect` because a limit passed.
+
+        The TCP connect raises ``TimeoutError``. paramiko reports its other
+        waits (banner, key exchange, authentication, channel open) as a plain
+        ``SSHException``, so those count when the connect lasted at least
+        ``connect_timeout``. A command that timed out after the connection
+        was up is already a :class:`TransportTimeoutError` with its own text.
+        """
+        if isinstance(error, TransportTimeoutError):
+            return False
+        if isinstance(error, TimeoutError):
+            return True
+        return (
+            isinstance(error, paramiko.SSHException)
+            and time.monotonic() - started >= self.connect_timeout
+        )
 
     def _known_hosts_override(self) -> list[str] | None:
         """``UserKnownHostsFile`` entries, used only on the ProxyCommand path."""
@@ -196,16 +263,83 @@ class SSHConnection:
     # Command execution
     # ------------------------------------------------------------------
 
-    def execute_command(self, command: str) -> tuple[str, str, int]:
+    def execute_command(
+        self, command: str, *, timeout: float | None = None
+    ) -> tuple[str, str, int]:
+        """Run *command* remotely; return ``(stdout, stderr, exit code)``.
+
+        *timeout* (default :attr:`command_timeout`) is how long the command
+        may go without sending output, and how long its exit status may take
+        after the output ends; a command that keeps printing is never cut
+        off. Opening the channel is bounded by :attr:`connect_timeout` too.
+
+        Raises:
+            TransportTimeoutError: A limit passed. The connection has been
+                closed, so the next call reconnects.
+        """
         if not self.ssh_client:
             raise ConnectionError("SSH client is not connected")
+        limit = self.command_timeout if timeout is None else timeout
+        open_limit = min(limit, self.connect_timeout)
 
-        stdin, stdout, stderr = self.ssh_client.exec_command(command)
-        stdout_data = stdout.read().decode("utf-8", errors="replace")
-        stderr_data = stderr.read().decode("utf-8", errors="replace")
-        exit_code = stdout.channel.recv_exit_status()
+        started = time.monotonic()
+        try:
+            _stdin, stdout, stderr = self.ssh_client.exec_command(
+                command, timeout=open_limit
+            )
+        except paramiko.SSHException as exc:
+            # paramiko gives up opening the channel with a plain SSHException
+            # ("Timeout opening channel."); only the elapsed time says why.
+            if time.monotonic() - started < open_limit:
+                raise
+            raise self._timed_out(
+                "channel open", open_limit, "connect_timeout"
+            ) from exc
+
+        channel = stdout.channel
+        try:
+            channel.settimeout(limit)
+            stdout_data = stdout.read().decode("utf-8", errors="replace")
+            stderr_data = stderr.read().decode("utf-8", errors="replace")
+            if not channel.status_event.wait(limit):
+                raise TimeoutError("no exit status")
+        except TimeoutError as exc:  # ``socket.timeout`` from a channel read
+            raise self._timed_out("command", limit, "command_timeout") from exc
+        exit_code = channel.recv_exit_status()
 
         return stdout_data, stderr_data, exit_code
+
+    @contextlib.contextmanager
+    def sftp_guard(self) -> Iterator[None]:
+        """Report a stalled SFTP request inside the block as a timeout.
+
+        The SFTP channel carries :attr:`command_timeout` (set in
+        :meth:`connect`), so a request with no answer raises
+        ``TimeoutError``; this closes the connection and raises
+        :class:`TransportTimeoutError` instead.
+        """
+        try:
+            yield
+        except TimeoutError as exc:
+            raise self._timed_out(
+                "file transfer", self.command_timeout, "command_timeout"
+            ) from exc
+
+    def _timed_out(
+        self, what: str, limit: float, setting: str
+    ) -> TransportTimeoutError:
+        """Close the connection after *what* passed *limit*; return the error.
+
+        A transport whose peer stopped answering can still look active to
+        paramiko, so it is closed here rather than left for the next call.
+        """
+        error = TransportTimeoutError(
+            f"SSH {what} on {self._target()} timed out after {limit:g} s "
+            f"({setting}); the connection was closed"
+        )
+        self._last_error = error
+        self._close_transport()
+        return error
 
     def _execute_with_environment(self, command: str) -> tuple[str, str, int]:
         """Execute command with full login environment."""

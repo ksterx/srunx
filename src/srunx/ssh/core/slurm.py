@@ -314,6 +314,7 @@ class SlurmRemoteClient:
         job_env_vars: dict[str, str] | None = None,
         *,
         source_secret: bool | None = None,
+        timeout: float | None = None,
     ) -> tuple[str, str, int]:
         """Execute a SLURM command with proper environment.
 
@@ -321,6 +322,8 @@ class SlurmRemoteClient:
         submit method that already probed for the secret file can reuse that
         single result for both the ``source`` prefix and its ``--export=ALL``
         decision (see the submit methods). ``None`` re-probes locally.
+        ``timeout`` overrides the cluster's command timeout for this call
+        (see :meth:`SSHConnection.execute_command`).
         """
         env_setup = self._get_slurm_env_setup(job_env_vars, source_secret=source_secret)
 
@@ -352,7 +355,9 @@ class SlurmRemoteClient:
             "Executing SLURM command: "
             f"bash -l -c {shlex.quote(_redact_exports(final_command))}"
         )
-        stdout, stderr, exit_code = self._conn.execute_command(full_cmd)
+        stdout, stderr, exit_code = self._conn.execute_command(
+            full_cmd, timeout=timeout
+        )
         self.logger.debug(
             f"SLURM command result: exit_code={exit_code}, stdout_len={len(stdout)}, stderr_len={len(stderr)}"
         )
@@ -433,7 +438,10 @@ class SlurmRemoteClient:
                 cmd += f" {shlex.quote(arg)}"
 
             stdout, stderr, exit_code = self.execute_slurm_command(
-                cmd, job_env_vars=job_env_vars, source_secret=secret_present
+                cmd,
+                job_env_vars=job_env_vars,
+                source_secret=secret_present,
+                timeout=self._conn.long_command_timeout,
             )
             if exit_code == 0:
                 match = re.search(r"Submitted batch job (\d+)", stdout)
@@ -470,7 +478,9 @@ class SlurmRemoteClient:
                 cmd += " -o $SLURM_LOG_DIR/%x_%j.log"
                 cmd += f" {quote_shell_path(remote_path)}"
 
-                stdout, stderr, exit_code = self.execute_slurm_command(cmd)
+                stdout, stderr, exit_code = self.execute_slurm_command(
+                    cmd, timeout=self._conn.long_command_timeout
+                )
                 if exit_code == 0:
                     match = re.search(r"Submitted batch job (\d+)", stdout)
                     if match:
@@ -502,7 +512,9 @@ class SlurmRemoteClient:
                 cmd += " -o $SLURM_LOG_DIR/%x_%j.log"
                 cmd += f" {shlex.quote(script_path)}"
 
-                stdout, stderr, exit_code = self.execute_slurm_command(cmd)
+                stdout, stderr, exit_code = self.execute_slurm_command(
+                    cmd, timeout=self._conn.long_command_timeout
+                )
                 if exit_code == 0:
                     match = re.search(r"Submitted batch job (\d+)", stdout)
                     if match:
@@ -654,7 +666,10 @@ class SlurmRemoteClient:
         # failure that is not a clear non-zero rejection is indeterminate.
         try:
             stdout, stderr, exit_code = self.execute_slurm_command(
-                cmd, job_env_vars=job_env_vars, source_secret=secret_present
+                cmd,
+                job_env_vars=job_env_vars,
+                source_secret=secret_present,
+                timeout=self._conn.long_command_timeout,
             )
         except Exception as e:
             raise SbatchIndeterminateError(
