@@ -301,3 +301,44 @@ def test_kill_errors_and_other_errors() -> None:
     )
     assert kill_errors(stderr) == [("1", DONE)]
     assert other_errors(stderr) == ["error: Unable to contact slurm controller"]
+
+
+class TestRaiseUnlessCancelled:
+    """How a single-id ``cancel()`` reports scancel's verdict (#283)."""
+
+    @staticmethod
+    def _raise(outcome: CancelOutcome) -> None:
+        from srunx.slurm.scancel import raise_unless_cancelled
+
+        raise_unless_cancelled(outcome)
+
+    def test_confirmed_cancel_returns(self) -> None:
+        self._raise(_ok("5"))
+
+    def test_unknown_id_is_not_found(self) -> None:
+        from srunx.common.exceptions import JobNotFoundError
+
+        with pytest.raises(JobNotFoundError, match="Job 5 not found"):
+            self._raise(CancelOutcome("5", "not_found", INVALID))
+
+    @pytest.mark.parametrize("detail", [DONE, f"5_1: {DONE}; 5_2: {DONE}"])
+    def test_finished_job_is_already_terminal(self, detail: str) -> None:
+        from srunx.common.exceptions import JobAlreadyTerminalError
+
+        with pytest.raises(JobAlreadyTerminalError, match="Job 5"):
+            self._raise(CancelOutcome("5", "refused", detail))
+
+    @pytest.mark.parametrize("detail", [DENIED, f"{DONE}; {DENIED}"])
+    def test_other_refusal_is_refused(self, detail: str) -> None:
+        from srunx.common.exceptions import JobCancelRefusedError
+
+        with pytest.raises(JobCancelRefusedError, match="permission denied"):
+            self._raise(CancelOutcome("5", "refused", detail))
+
+    def test_unconfirmed_cancel_is_unavailable(self) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        with pytest.raises(SchedulerUnavailableError) as info:
+            self._raise(CancelOutcome("5", "unknown", "scancel did not finish (-9)"))
+        assert info.value.detail == "scancel did not finish (-9)"
+        assert "5" in str(info.value)

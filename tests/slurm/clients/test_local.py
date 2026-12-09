@@ -392,38 +392,82 @@ class TestArrayJobIds:
         with pytest.raises(ValueError):
             LocalClient().queue_by_ids(["12a"])
 
-    def test_cancel_passes_array_task_id_to_scancel(self) -> None:
-        with patch("srunx.slurm.clients.local.subprocess.run") as run:
-            LocalClient().cancel("123_4")
-        run.assert_called_once_with(
-            ["scancel", "123_4"], check=True, capture_output=True, text=True
-        )
-
-    def test_cancel_unknown_job_raises_job_not_found(self) -> None:
-        import subprocess
-
-        from srunx.common.exceptions import JobNotFoundError
-
-        exc = subprocess.CalledProcessError(
-            1, ["scancel", "99999"], stderr="scancel: error: Invalid job id specified\n"
-        )
+    def test_cancel_runs_verbose_scancel_without_inherited_targets(self) -> None:
+        """#283: the single-id cancel is the same ``scancel -v`` as cancel_many."""
         with (
-            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
-            pytest.raises(JobNotFoundError),
+            patch.dict(
+                os.environ,
+                {"SLURM_CLUSTERS": "a,b", "SCANCEL_STATE": "PD", "SRUNX_KEEP": "1"},
+            ),
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", stderr="scancel: Terminating job 123_4\n"),
+            ) as run,
         ):
-            LocalClient().cancel("99999")
+            LocalClient().cancel("123_4")
+        run.assert_called_once()
+        assert run.call_args.args[0] == ["scancel", "-v", "123_4"]
+        env = run.call_args.kwargs["env"]
+        assert "SLURM_CLUSTERS" not in env
+        assert "SCANCEL_STATE" not in env
+        assert env["SRUNX_KEEP"] == "1"
 
-    def test_cancel_other_refusal_keeps_called_process_error(self) -> None:
-        import subprocess
+    @pytest.mark.parametrize(
+        ("reason", "returncode", "error"),
+        [
+            ("Invalid job id specified", 0, "JobNotFoundError"),
+            ("Job/step already completing or completed", 0, "JobAlreadyTerminalError"),
+            ("Access/permission denied", 210, "JobCancelRefusedError"),
+        ],
+    )
+    def test_cancel_reports_scancel_refusals(
+        self, reason: str, returncode: int, error: str
+    ) -> None:
+        """scancel exits 0 for unknown / finished ids under the default signal,
+        so only the ``-v`` error line tells they were not cancelled."""
+        from srunx.common import exceptions
 
-        exc = subprocess.CalledProcessError(
-            1, ["scancel", "5"], stderr="scancel: error: Access/permission denied\n"
+        stderr = (
+            "scancel: Terminating job 5\n"
+            f"scancel: error: Kill job error on job id 5: {reason}\n"
         )
         with (
-            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
-            pytest.raises(subprocess.CalledProcessError),
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", returncode=returncode, stderr=stderr),
+            ),
+            pytest.raises(getattr(exceptions, error)),
         ):
             LocalClient().cancel("5")
+
+    @pytest.mark.parametrize(
+        ("returncode", "stderr"),
+        [(-9, "scancel: Terminating job 5\n"), (0, "")],
+    )
+    def test_unconfirmed_cancel_is_not_success(
+        self, returncode: int, stderr: str
+    ) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        with (
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", returncode=returncode, stderr=stderr),
+            ),
+            pytest.raises(SchedulerUnavailableError),
+        ):
+            LocalClient().cancel("5")
+
+    @pytest.mark.parametrize("bad", ["0", "007", "4294967294", "5_[3-1]", "5_[1-5%2]"])
+    def test_cancel_rejects_ids_scancel_cannot_take_before_running(
+        self, bad: str
+    ) -> None:
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            pytest.raises(ValueError),
+        ):
+            LocalClient().cancel(bad)
+        run.assert_not_called()
 
     def test_cancel_many_runs_one_verbose_scancel_for_every_id(self) -> None:
         from srunx.slurm.scancel import CancelOutcome

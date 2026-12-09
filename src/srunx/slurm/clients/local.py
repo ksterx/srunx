@@ -35,8 +35,10 @@ from srunx.slurm.parsing import GPU_TRES_RE
 from srunx.slurm.scancel import (
     ScancelResult,
     classify_scancel,
+    raise_unless_cancelled,
     scancel_argv,
     scancel_env,
+    validate_scancel_job_id,
 )
 from srunx.utils import get_job_status, job_status_msg
 
@@ -483,35 +485,22 @@ class LocalClient:
         )
 
     def cancel(self, job_id: str) -> None:
-        """Cancel a SLURM job.
+        """Cancel a SLURM job: :meth:`cancel_many` for one id.
 
         Args:
             job_id: SLURM job ID to cancel.
 
         Raises:
-            JobNotFoundError: ``scancel`` does not know the job id.
-            subprocess.CalledProcessError: If job cancellation fails otherwise
-                (``stderr`` carries scancel's reason).
+            ValueError: scancel cannot take the id (checked before it runs).
+            JobNotFoundError, JobAlreadyTerminalError, JobCancelRefusedError,
+            SchedulerUnavailableError: scancel did not confirm the cancel
+                (see :func:`srunx.slurm.scancel.raise_unless_cancelled`).
         """
+        job_id = validate_scancel_job_id(job_id)
         logger.info(f"Cancelling job {job_id}")
-
-        try:
-            subprocess.run(
-                ["scancel", normalize_job_id(job_id)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            logger.info(f"Successfully cancelled job {job_id}")
-        except subprocess.CalledProcessError as e:
-            from srunx.common.exceptions import JobNotFoundError
-            from srunx.slurm.parsing import is_invalid_job_id_error
-
-            reason = (e.stderr or "").strip()
-            logger.error(f"Failed to cancel job {job_id}: {e} {reason}")
-            if is_invalid_job_id_error(e.stderr):
-                raise JobNotFoundError(f"Job {job_id} not found") from e
-            raise
+        # Callers report a failure (an ended job is routine in a run cancel).
+        raise_unless_cancelled(self.cancel_many([job_id]).outcomes[0])
+        logger.info(f"Successfully cancelled job {job_id}")
 
     def cancel_many(
         self,

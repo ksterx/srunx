@@ -169,6 +169,16 @@ class JobNotFoundError(Exception):
     """
 
 
+class JobAlreadyTerminalError(Exception):
+    """A cancel found the job already completing or completed (scancel's
+    ``Job/step already completing or completed``)."""
+
+
+class JobCancelRefusedError(Exception):
+    """scancel answered and refused to cancel the job for another reason,
+    for example ``Access/permission denied`` (another user's job)."""
+
+
 class SubmissionError(Exception):
     """sbatch invocation reached the cluster but returned non-zero.
 

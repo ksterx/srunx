@@ -34,6 +34,9 @@ belongs to the only requested id with the same base (``5`` or ``5_[1-3]``).
 Filters (``--name`` / ``--state``) always carry ``--user=<uid>``: native
 scancel only limits filters to the caller with ``--me`` / ``--user`` (``--me``
 needs Slurm 22.05; ``--user`` with a numeric uid is what ``--me`` sends).
+
+The single-id ``cancel()`` of both clients runs the same call for one id and
+turns its outcome into an exception with :func:`raise_unless_cancelled`.
 """
 
 from __future__ import annotations
@@ -44,6 +47,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from srunx.common.exceptions import (
+    JobAlreadyTerminalError,
+    JobCancelRefusedError,
+    JobNotFoundError,
+    SchedulerUnavailableError,
+)
 from srunx.domain.job_ids import (
     base_job_id,
     is_slurm_job_id_in_range,
@@ -281,6 +290,35 @@ def classify_scancel(
         else:
             outcomes.append(CancelOutcome(job_id, "unknown", unconfirmed))
     return outcomes
+
+
+_ALREADY_DONE = "already completing or completed"
+
+
+def raise_unless_cancelled(outcome: CancelOutcome) -> None:
+    """Return only when scancel confirmed the cancel of ``outcome.job_id``.
+
+    Raises:
+        JobNotFoundError: scancel does not know the id.
+        JobAlreadyTerminalError: every error for the id says it already ended.
+        JobCancelRefusedError: scancel refused for another reason.
+        SchedulerUnavailableError: scancel confirmed nothing (``detail`` says
+            why); the job may or may not have been cancelled.
+    """
+    # Messages read like ``srunx scancel``'s per-id lines.
+    job_id, detail = outcome.job_id, outcome.detail
+    if outcome.status == "cancelled":
+        return
+    if outcome.status == "not_found":
+        raise JobNotFoundError(f"Job {job_id} not found")
+    if outcome.status == "refused":
+        # ``detail`` joins one reason per error line with "; ".
+        if all(_ALREADY_DONE in part.lower() for part in detail.split("; ")):
+            raise JobAlreadyTerminalError(f"Job {job_id} not cancelled: {detail}")
+        raise JobCancelRefusedError(f"Job {job_id} not cancelled: {detail}")
+    raise SchedulerUnavailableError(
+        f"Job {job_id} may not be cancelled: {detail}", detail=detail
+    )
 
 
 def terminated_job_ids(stderr: str) -> list[str]:
