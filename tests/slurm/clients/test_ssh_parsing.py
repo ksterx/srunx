@@ -6,6 +6,10 @@ the parsing functions with sample SLURM command output.
 
 from __future__ import annotations
 
+import shlex
+import threading
+from unittest.mock import MagicMock
+
 import pytest
 
 from srunx.slurm.clients._ssh_helpers import (
@@ -657,7 +661,7 @@ class TestQueueByIdsScontrolFallback:
             "JobId=555 JobName=late JobState=COMPLETED Reason=None ExitCode=0:0"
         )
 
-        def fake_run(_adapter, cmd: str) -> str:
+        def fake_run(_adapter, cmd: str, **_kw: object) -> str:
             if cmd.startswith("squeue"):
                 # squeue has no record of 555 (already finished)
                 return ""
@@ -681,7 +685,7 @@ class TestQueueByIdsScontrolFallback:
     ) -> None:
         scontrol_out = "JobId=556 JobState=COMPLETED Reason=NonZeroExit ExitCode=2:0"
 
-        def fake_run(_adapter, cmd: str) -> str:
+        def fake_run(_adapter, cmd: str, **_kw: object) -> str:
             if cmd.startswith("scontrol show job 556"):
                 return scontrol_out
             return ""
@@ -702,7 +706,7 @@ class TestQueueByIdsScontrolFallback:
         map (unchanged vs. pre-fix behaviour — the caller treats absence
         as 'no update')."""
 
-        def fake_run(_adapter, _cmd: str) -> str:
+        def fake_run(_adapter, _cmd: str, **_kw: object) -> str:
             return ""
 
         monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake_run)
@@ -765,7 +769,7 @@ class TestArrayJobIds:
     ) -> None:
         commands: list[str] = []
 
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             commands.append(cmd)
             if cmd.startswith("squeue"):
                 return "123_4|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
@@ -784,7 +788,7 @@ class TestArrayJobIds:
     ) -> None:
         from srunx.common.exceptions import SchedulerUnavailableError
 
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             raise RuntimeError("Remote command failed (1): controller down")
 
         monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
@@ -797,7 +801,7 @@ class TestArrayJobIds:
     def test_strict_invalid_job_id_is_no_rows(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             if cmd.startswith("squeue"):
                 raise RuntimeError(
                     "Remote command failed (1): slurm_load_jobs error: Invalid job id"
@@ -811,7 +815,7 @@ class TestArrayJobIds:
     def test_range_row_never_answers_for_task_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             if cmd.startswith("squeue"):
                 return "123_[4-6]|PENDING|N/A|0:00|\n"
             if cmd.startswith("sacct"):
@@ -825,7 +829,7 @@ class TestArrayJobIds:
     def test_range_row_requested_by_its_own_id_is_flagged(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             if cmd.startswith("squeue"):
                 return "123_[4-6]|PENDING|N/A|0:00|\n"
             return ""
@@ -874,7 +878,7 @@ class TestArrayParentState:
         sacct: str | None = "",
         recorded: set[str] | None = None,
     ) -> SlurmSSHClient:
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             if cmd.startswith("squeue"):
                 return squeue
             if cmd.startswith("sacct"):
@@ -954,6 +958,76 @@ class TestArrayParentState:
         )
         assert adapter.queue_by_ids(["123"])["123"].status == "RUNNING"
 
+    def test_cut_range_row_makes_parent_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#284: a 64-byte-cut range row must not leave the parent COMPLETED."""
+        adapter = self._client(
+            monkeypatch,
+            squeue=f"{SQUEUE_CUT}|PENDING|N/A|0:00|\n",
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_cut_range_row_in_accounting_only_makes_parent_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+
+# Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
+# unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).
+SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
+SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
+
+
+class TestFullArrayExpressionsOverSsh:
+    """#284: queue_by_ids exports ``SLURM_BITSTR_LEN=0`` for squeue / sacct
+    while the command still runs the cluster's discovered SLURM binary."""
+
+    @staticmethod
+    def _sent_commands(
+        monkeypatch: pytest.MonkeyPatch, slurm_path: str | None
+    ) -> list[str]:
+        from srunx.ssh.core.slurm import SlurmRemoteClient
+
+        conn = MagicMock()
+        conn.execute_command.return_value = ("", "", 0)
+        remote = SlurmRemoteClient(conn, MagicMock())
+        remote._slurm_path = slurm_path
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._io_lock = threading.RLock()
+        monkeypatch.setattr(adapter, "_ensure_connected", lambda: None)
+        adapter._client = MagicMock(slurm=remote)
+        adapter.queue_by_ids(["123"])
+        # ``bash -l -c '<env setup> && <command>'``
+        return [shlex.split(c.args[0])[-1] for c in conn.execute_command.call_args_list]
+
+    def test_squeue_and_sacct_use_discovered_binaries_with_full_expressions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._sent_commands(monkeypatch, "/opt/slurm/bin")
+        for binary in ("squeue", "sacct"):
+            (cmd,) = [c for c in sent if f"/{binary} --jobs 123 " in c]
+            assert (
+                f" && export SLURM_BITSTR_LEN='0' && /opt/slurm/bin/{binary} --jobs 123 "
+                in cmd
+            )
+
+    def test_without_discovered_path_the_bare_binary_still_gets_the_variable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._sent_commands(monkeypatch, None)
+        for binary in ("squeue", "sacct"):
+            (cmd,) = [c for c in sent if f"{binary} --jobs 123 " in c]
+            assert f" && export SLURM_BITSTR_LEN='0' && {binary} --jobs 123 " in cmd
+
 
 # ── Status fields (REQ-E1) ────────────────────────
 
@@ -970,7 +1044,7 @@ class TestStatusFields:
 
     @staticmethod
     def _patch(monkeypatch: pytest.MonkeyPatch, *, squeue: str, sacct: str) -> None:
-        def fake(_a: object, cmd: str) -> str:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
             if cmd.startswith("squeue"):
                 return squeue
             if cmd.startswith("sacct"):

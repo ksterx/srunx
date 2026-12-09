@@ -122,6 +122,13 @@ spelling, same meaning, everywhere:
   while any is active, otherwise the most severe accounting state, `UNKNOWN`
   (non-terminal) when accounting is unavailable. Range rows never decide a
   single task's state; ids the parsers do not model (`123+0`) are skipped.
+  The `queue_by_ids` lookups (local and SSH; ActiveWatchPoller, `status`,
+  MCP) run `squeue` / `sacct` with `SLURM_BITSTR_LEN=0`, as the `history`
+  refresh does, because otherwise both cut array expressions at 64 bytes; over
+  SSH the variable is exported in the environment setup so the command still
+  runs the discovered SLURM binary. A row of a requested array that still
+  cannot be read (`<id>_...`) makes the parent `UNKNOWN`, never an aggregate
+  of the readable rows.
 
 ##### Script defaults (`#SBATCH` vs config)
 `srunx sbatch script.sh` parses the script's `#SBATCH` directives (the set in

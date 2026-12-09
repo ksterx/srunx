@@ -653,7 +653,9 @@ class LocalClient:
         A task id (``123_4``) is answered only by its own row; a range row
         (``123_[1-5]``) never stands in for it. An array's parent id is
         answered by aggregating its task / range rows (see
-        :mod:`srunx.slurm.array_state`).
+        :mod:`srunx.slurm.array_state`). Both commands run with
+        ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
+        array that still cannot be read makes the parent ``UNKNOWN``.
 
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
@@ -668,17 +670,20 @@ class LocalClient:
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.parsing import (
+            FULL_ARRAY_ENV,
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
             is_invalid_job_id_error,
-            sacct_status_snapshot,
-            squeue_status_snapshot,
+            parse_sacct_status_rows,
+            parse_squeue_status_rows,
         )
 
         if not job_ids:
             return {}
 
         ids = [normalize_job_id(j) for j in job_ids]
+        query_env = {**os.environ, **FULL_ARRAY_ENV}
+        unreadable: set[str] = set()
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
         squeue_cmd = [
@@ -693,7 +698,7 @@ class LocalClient:
         squeue_res: subprocess.CompletedProcess[str] | None
         try:
             squeue_res = subprocess.run(
-                squeue_cmd, capture_output=True, text=True, check=False
+                squeue_cmd, capture_output=True, text=True, check=False, env=query_env
             )
         except FileNotFoundError as exc:
             squeue_res = None
@@ -707,14 +712,9 @@ class LocalClient:
 
         squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
-            for line in squeue_res.stdout.strip().splitlines():
-                parts = line.split("|")
-                if len(parts) < 5:
-                    continue
-                jid = try_parse_job_id(parts[0].strip())
-                if jid is None:
-                    continue
-                squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
+            squeue_rows = parse_squeue_status_rows(
+                squeue_res.stdout, unreadable=unreadable
+            )
 
         accounting_down: list[str] = []
 
@@ -732,7 +732,11 @@ class LocalClient:
             ]
             try:
                 sacct_res = subprocess.run(
-                    sacct_cmd, capture_output=True, text=True, check=False
+                    sacct_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=query_env,
                 )
             except FileNotFoundError:
                 accounting_down.append("sacct not found")
@@ -743,21 +747,7 @@ class LocalClient:
                     f"{(sacct_res.stderr or '').strip()}"
                 )
                 return None
-
-            rows: list[tuple[str, JobSnapshot]] = []
-            for line in sacct_res.stdout.strip().splitlines():
-                parts = line.split("|")
-                if len(parts) < 6:
-                    continue
-                # Skip sub-steps like "12345.batch"
-                raw_id = parts[0].strip()
-                if "." in raw_id:
-                    continue
-                jid = try_parse_job_id(raw_id)
-                if jid is None:
-                    continue
-                rows.append((jid, sacct_status_snapshot(jid, parts)))
-            return rows
+            return parse_sacct_status_rows(sacct_res.stdout, unreadable=unreadable)
 
         recorded = recorded_array_ids(
             [j for j in ids if array_task(j) is None], scheduler_key="local"
@@ -767,6 +757,7 @@ class LocalClient:
             squeue_rows,
             fetch_accounting=fetch_accounting,
             recorded_arrays=recorded,
+            unreadable=unreadable,
         )
         # Neither source could be asked: "no rows" would be a guess.
         if strict and squeue_failure is not None and accounting_down:

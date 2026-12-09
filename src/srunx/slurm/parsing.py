@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Mapping
 
-from srunx.domain.job_ids import is_array_range
+from srunx.domain.job_ids import is_array_range, try_parse_job_id
 from srunx.slurm.protocols import (
     JobSnapshot,
     parse_slurm_datetime,
@@ -15,6 +16,11 @@ from srunx.slurm.protocols import (
 SQUEUE_STATUS_FORMAT = "%i|%T|%S|%M|%N|%r|%j"
 # sacct counterpart; again the name is last.
 SACCT_STATUS_FORMAT = "JobID,State,Start,End,Elapsed,NodeList,ExitCode,JobName"
+# Without it a long array task expression no longer parses: sacct cuts it at
+# 64 bytes and marks the cut with ``...``, squeue's ``%i`` is cut at 31 bytes
+# and loses its ``]``. Only 0 prints it in full: a positive N still cuts it at
+# N bytes (any value lifts squeue's 31-byte ``%i`` limit).
+FULL_ARRAY_ENV: Mapping[str, str] = {"SLURM_BITSTR_LEN": "0"}
 
 # Shared regex for parsing GPU counts from SLURM TRES/Gres strings.
 # Matches: "gpu:8", "gres/gpu=8", "gpu:NVIDIA-A100:8", "gpu/4", etc.
@@ -57,12 +63,66 @@ def sacct_status_snapshot(job_id: str, parts: list[str]) -> JobSnapshot:
     )
 
 
+STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
+_ARRAY_ROW_RE = re.compile(r"^(\d+)_")
+
+
+def _status_rows(
+    stdout: str,
+    *,
+    min_fields: int,
+    snapshot: Callable[[str, list[str]], JobSnapshot],
+    unreadable: set[str],
+) -> list[tuple[str, JobSnapshot]]:
+    rows: list[tuple[str, JobSnapshot]] = []
+    for line in stdout.strip().splitlines():
+        parts = line.split("|")
+        raw_id = parts[0].strip()
+        if STEP_ID_RE.match(raw_id):
+            continue
+        jid = try_parse_job_id(raw_id)
+        if jid is None or len(parts) < min_fields:
+            array = _ARRAY_ROW_RE.match(raw_id)
+            if array is not None:
+                unreadable.add(array.group(1))
+            continue
+        rows.append((jid, snapshot(jid, parts)))
+    return rows
+
+
+def parse_squeue_status_rows(
+    stdout: str, *, unreadable: set[str]
+) -> list[tuple[str, JobSnapshot]]:
+    """``(job id, snapshot)`` for each ``SQUEUE_STATUS_FORMAT`` row.
+
+    A row of an array (``<id>_...``) that cannot be read adds ``<id>`` to
+    *unreadable* (see ``resolve_queue_by_ids``). Other unreadable rows, such
+    as the heterogeneous ``123+0`` the id parser does not model, are skipped.
+    """
+    return _status_rows(
+        stdout, min_fields=5, snapshot=squeue_status_snapshot, unreadable=unreadable
+    )
+
+
+def parse_sacct_status_rows(
+    stdout: str, *, unreadable: set[str]
+) -> list[tuple[str, JobSnapshot]]:
+    """:func:`parse_squeue_status_rows` for ``SACCT_STATUS_FORMAT``; step rows
+    (``123.batch``, ``123_4.extern``) are skipped."""
+    return _status_rows(
+        stdout, min_fields=6, snapshot=sacct_status_snapshot, unreadable=unreadable
+    )
+
+
 __all__ = [
+    "FULL_ARRAY_ENV",
     "GPU_TRES_RE",
     "SACCT_STATUS_FORMAT",
     "SQUEUE_STATUS_FORMAT",
+    "parse_sacct_status_rows",
     "parse_slurm_datetime",
     "parse_slurm_duration",
+    "parse_squeue_status_rows",
     "sacct_status_snapshot",
     "squeue_status_snapshot",
 ]
