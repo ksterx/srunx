@@ -85,8 +85,22 @@ def job_report(rt: Any, inventory: Inventory) -> JobStateReport:
 
 
 def slurm_runner(rt: Any) -> SlurmExecute | None:
-    """The SSH client's SLURM command runner, or None when the transport has none."""
-    return getattr(rt.job_ops, "run_slurm_command", None)
+    """The SSH client's SLURM command runner, or None when the transport has none.
+
+    It runs over the SSH connection (paramiko), so the cluster's
+    ``command_timeout`` applies; the job-state query (one ``sacct`` per 500
+    jobs) can stay silent for minutes, so it gets the client's
+    ``long_command_timeout`` (#282).
+    """
+    run = getattr(rt.job_ops, "run_slurm_command", None)
+    if run is None:
+        return None
+    timeout = rt.job_ops.long_command_timeout
+
+    def run_long(cmd: str) -> tuple[str, str, int]:
+        return run(cmd, timeout=timeout)  # type: ignore[no-any-return]
+
+    return run_long
 
 
 def snapshot_state(snap: SnapshotRecord) -> str:

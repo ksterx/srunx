@@ -50,7 +50,11 @@ def sample():
 
 def test_slurm_runner_returns_the_clients_runner_or_none() -> None:
     rt = MagicMock()
-    assert slurm_runner(rt) is rt.job_ops.run_slurm_command
+    rt.job_ops.long_command_timeout = 300.0
+    run = slurm_runner(rt)
+    assert run is not None
+    run("squeue -h")
+    rt.job_ops.run_slurm_command.assert_called_once_with("squeue -h", timeout=300.0)
     rt.job_ops = MagicMock(spec=[])
     assert slurm_runner(rt) is None
 

@@ -70,7 +70,10 @@ class TestJobReport:
             query.return_value = report(active(100))
             out = job_report(rt, inventory)
         query.assert_called_once()
-        assert query.call_args.args[1] is rt.job_ops.run_slurm_command
+        query.call_args.args[1]("squeue -h")
+        rt.job_ops.run_slurm_command.assert_called_once_with(
+            "squeue -h", timeout=rt.job_ops.long_command_timeout
+        )
         assert 100 in out.states
 
     def test_missing_runner_is_a_report_error_not_an_exception(self):
@@ -82,7 +85,15 @@ class TestJobReport:
 
 def test_slurm_runner_returns_the_clients_runner_or_none():
     rt = MagicMock()
-    assert slurm_runner(rt) is rt.job_ops.run_slurm_command
+    rt.job_ops.long_command_timeout = 300.0
+    rt.job_ops.run_slurm_command.return_value = ("out", "", 0)
+
+    run = slurm_runner(rt)
+
+    assert run is not None
+    assert run("squeue -h") == ("out", "", 0)
+    # One sacct per 500 jobs can stay silent for minutes (#282).
+    rt.job_ops.run_slurm_command.assert_called_once_with("squeue -h", timeout=300.0)
     rt.job_ops = MagicMock(spec=[])
     assert slurm_runner(rt) is None
 
