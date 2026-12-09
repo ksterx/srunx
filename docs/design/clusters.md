@@ -94,6 +94,8 @@ transport = "local"
 transport = "ssh"
 host = "gpu-login"                 # ~/.ssh/config のエイリアス。hostname/user/port/key の直接指定も可
 snapshot_root = "/data/ksterx/snapshots"   # 任意
+connect_timeout = 15               # 任意。接続の各段階（TCP 接続、バナー、鍵交換、認証、チャネル）の上限秒数
+command_timeout = 60               # 任意。リモートコマンドが何も出力しないまま待つ上限秒数（sbatch / sacct / ログ検索は 300 以上）
 
 [clusters.gpu.defaults.resources]
 partition = "gpu"

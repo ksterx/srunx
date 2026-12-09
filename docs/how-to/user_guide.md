@@ -267,11 +267,13 @@ srunx history -j 12345
 
 `srunx history` lists the jobs srunx submitted. Before showing them it
 refreshes the jobs that are not finished: it asks each cluster with `sacct`,
-one call per 500 jobs and at most 30 seconds per cluster, and saves the
+one call per 500 jobs, and saves the
 answer, so later runs and the Web UI show the current state. Jobs with a
 notification watch are shown refreshed but saved by the Web poller. When a cluster cannot be reached or
 queried, or `sacct` does not report a job, that row shows `UNKNOWN` and a
-warning on stderr says why; the saved status is left unchanged.
+warning on stderr says why; the saved status is left unchanged. An SSH cluster
+that does not answer is given up after its SSH timeouts (see
+[SSH timeouts](#ssh-timeouts)).
 
 ``` bash
 srunx history --no-refresh      # read only srunx's database, no cluster contact
@@ -514,6 +516,32 @@ srunx cluster test gpu
 
 Other subcommands: `srunx cluster update`, `srunx cluster remove`,
 `srunx cluster sync`, and `srunx cluster secret set|list|unset`.
+
+### SSH timeouts
+
+srunx gives up on an SSH cluster that stops answering (for example when the
+VPN drops) instead of waiting for the operating system's TCP timeout. Two
+settings per cluster control this:
+
+| Key | Default | What it limits |
+|----|----|----|
+| `connect_timeout` | 15 | Each step of opening a connection: TCP connect, SSH banner, key exchange, authentication, opening a channel. With `ProxyJump` it applies to both hops. |
+| `command_timeout` | 60 | How long a remote command or a file upload may send nothing. A command that keeps printing output is not cut off. |
+
+`sbatch` submissions, `srunx sacct` over SSH and the `find` that searches for
+log files can stay silent for minutes, so they wait at least 300 seconds (or
+`command_timeout` when it is larger). When a limit passes, srunx closes the
+connection and reports an error that names the host and the limit; the next
+command opens a new connection. Values are positive seconds:
+
+``` bash
+srunx cluster update gpu --connect-timeout 30 --command-timeout 120
+srunx cluster show gpu                       # prints both, marking defaults
+srunx config delete command_timeout --cluster gpu   # back to the default
+```
+
+rsync, `git push` for snapshots and the snapshot scripts run through the
+OpenSSH client and keep their own timeouts.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.
