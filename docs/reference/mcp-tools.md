@@ -662,7 +662,8 @@ the count stays exact, and the list is never silently shortened.
 
 Get the effective job defaults for a cluster (and optionally a project). Every
 value is reported with the config file it came from (`built-in` when no file
-sets it).
+sets it). Configured `env_vars` are reported by name only (`env_var_names`),
+because they may hold API keys; `srunx config show` prints their values.
 
 **Parameters:**
 
@@ -691,7 +692,7 @@ sets it).
   "environment": {
     "conda": null,
     "venv": null,
-    "env_vars": {}
+    "env_var_names": ["WANDB_API_KEY"]
   },
   "log_dir": "logs",
   "work_dir": null,

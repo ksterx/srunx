@@ -151,6 +151,20 @@ def test_show_cluster_reports_env_var_names_only(planted: Path) -> None:
     assert ENV_VAR_VALUE not in json.dumps(out, default=str)
 
 
+def test_get_config_reports_env_var_names_only(planted: Path) -> None:
+    cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+    cfg.write_text(
+        cfg.read_text()
+        + f'\n[clusters.ssh1.defaults.environment.env_vars]\nAPI_KEY = "{ENV_VAR_VALUE}"\n'
+    )
+    clear_settings_cache()
+    out = get_config(cluster="ssh1")
+    assert out["success"], out
+    assert out["environment"]["env_var_names"] == ["API_KEY"]
+    assert "env_vars" not in out["environment"]
+    assert ENV_VAR_VALUE not in json.dumps(out, default=str) + repr(out)
+
+
 CONTAINER_ENV_VALUE = "SENTINEL-container-env-91ac3d"
 BAD_KEY_VALUE = "SENT-bad-4e7b10"
 
