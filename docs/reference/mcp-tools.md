@@ -493,7 +493,7 @@ resource and environment configuration for each job.
       "environment": {
         "conda": "ml_env",
         "venv": null,
-        "env_vars": {}
+        "env_var_names": []
       }
     }
   ],

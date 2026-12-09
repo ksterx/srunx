@@ -483,7 +483,8 @@ same job, sync, snapshot and workflow operations as the CLI.
   config set / unset / delete, secrets. No tool output contains secrets file
   values, webhook URLs or key file contents
   (`tests/integration/test_mcp_secret_exposure.py`). Configured `env_vars`
-  appear by name only (`env_var_names` in `get_config` and `show_cluster`);
+  appear by name only (`env_var_names` in `get_config`, `show_cluster` and
+  `get_workflow`'s jobs);
   `srunx config show` still prints their values for the user.
 - **Never blocks the event loop.** Cluster-touching tools are `async def`
   (`wait_for_job`, `wait_for_gpus`, `run_workflow`) or registered with

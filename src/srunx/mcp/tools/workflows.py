@@ -1109,7 +1109,9 @@ def get_workflow(
                 info["environment"] = {
                     "conda": job.environment.conda,
                     "venv": job.environment.venv,
-                    "env_vars": job.environment.env_vars,
+                    # Names only: a job without its own env inherits the
+                    # configured env_vars, which may hold API keys (#274).
+                    "env_var_names": sorted(job.environment.env_vars),
                 }
             elif isinstance(job, ShellJob):
                 info["script_path"] = job.script_path
