@@ -206,6 +206,20 @@ class TestMultipleIds:
         assert "Job 1 may not be cancelled: unreachable" in result.stderr
         assert "Job 2 may not be cancelled: unreachable" in result.stderr
 
+    def test_several_slurm_clusters_exit_1_with_one_line(self) -> None:
+        """SLURM_CLUSTERS listing several clusters: scancel never ran."""
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        job_ops = MagicMock()
+        job_ops.cancel_many.side_effect = AmbiguousClustersError()
+        with _ssh(("dgx", job_ops)):
+            result = _invoke("-Q", "--cluster", "dgx", "1", "2")
+        assert result.exit_code == 1
+        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        assert len(lines) == 1, result.stderr
+        assert "SLURM_CLUSTERS" in lines[0]
+        assert "1" in lines[0] and "2" in lines[0]
+
     def test_local_cluster_goes_through_slurm(self) -> None:
         with patch("srunx.slurm.local.Slurm") as slurm_cls:
             slurm_cls.return_value = _answering()
@@ -320,6 +334,18 @@ class TestFilters:
             result = _invoke("--state", "RUNNING", "--cluster", "dgx")
         assert result.exit_code == 1
         assert "Unable to contact slurm controller" in result.stderr
+
+    def test_several_slurm_clusters_exit_1_with_one_line(self) -> None:
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        job_ops = MagicMock()
+        job_ops.cancel_many.side_effect = AmbiguousClustersError()
+        with _ssh(("dgx", job_ops)):
+            result = _invoke("-Q", "-n", "train", "--cluster", "dgx")
+        assert result.exit_code == 1
+        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        assert len(lines) == 1, result.stderr
+        assert lines[0].startswith("Error: ") and "SLURM_CLUSTERS" in lines[0]
 
     @pytest.mark.parametrize("env_cluster", [None, "dgx"])
     def test_filters_need_an_explicit_cluster(self, monkeypatch, env_cluster) -> None:

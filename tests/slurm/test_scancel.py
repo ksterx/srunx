@@ -13,13 +13,14 @@ from __future__ import annotations
 import pytest
 
 from srunx.slurm.scancel import (
-    SCANCEL_UNSET_PREFIX,
+    SCANCEL_ENV_PREFIX,
     CancelOutcome,
     classify_scancel,
     kill_errors,
     normalize_state_filter,
     other_errors,
     parse_scancel_exit,
+    parse_scancel_refusal,
     parse_uid,
     remote_scancel_command,
     scancel_argv,
@@ -220,10 +221,12 @@ class TestClassifyScancel:
 
 
 class TestEnvironment:
-    def test_scancel_env_drops_target_and_option_variables(self) -> None:
+    def test_scancel_env_keeps_one_cluster_and_drops_scancel_options(self) -> None:
+        """One ``SLURM_CLUSTERS`` cluster is where sbatch put the job, so
+        scancel must look there too; ``SCANCEL_*`` only change scancel."""
         env = {
             "PATH": "/bin",
-            "SLURM_CLUSTERS": "a,b",
+            "SLURM_CLUSTERS": "gpu",
             "SLURM_CONF": "/etc/slurm/slurm.conf",
             "SCANCEL_NAME": "x",
             "SCANCEL_INTERACTIVE": "true",
@@ -231,20 +234,72 @@ class TestEnvironment:
         }
         assert scancel_env(env) == {
             "PATH": "/bin",
+            "SLURM_CLUSTERS": "gpu",
             "SLURM_CONF": "/etc/slurm/slurm.conf",
         }
 
-    def test_shell_prefix_unsets_by_prefix(self) -> None:
-        assert SCANCEL_UNSET_PREFIX == (
-            'for v in $(compgen -e); do case $v in SCANCEL_*) unset "$v";; esac; '
-            "done; unset SLURM_CLUSTERS; "
+    def test_empty_cluster_variable_is_dropped(self) -> None:
+        assert scancel_env({"PATH": "/bin", "SLURM_CLUSTERS": ""}) == {"PATH": "/bin"}
+
+    @pytest.mark.parametrize("value", ["a,b", "all", "All"])
+    def test_several_clusters_are_refused(self, value: str) -> None:
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        with pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"):
+            scancel_env({"SLURM_CLUSTERS": value})
+
+
+class TestRemoteShell:
+    """:func:`remote_scancel_command` run by a real bash with a stand-in scancel."""
+
+    @staticmethod
+    def _run(tmp_path, **env: str):
+        import subprocess
+
+        fake = tmp_path / "scancel"
+        fake.write_text(
+            "#!/bin/sh\n"
+            'echo "clusters=${SLURM_CLUSTERS-unset} name=${SCANCEL_NAME-unset}" >&2\n'
         )
+        fake.chmod(0o755)
+        return subprocess.run(
+            ["bash", "-c", remote_scancel_command(["scancel", "-v", "5"])],
+            env={"PATH": f"{tmp_path}:/usr/bin:/bin", **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_one_cluster_reaches_scancel(self, tmp_path, real_subprocess) -> None:
+        proc = self._run(tmp_path, SLURM_CLUSTERS="gpu", SCANCEL_NAME="x")
+        assert proc.stderr == "clusters=gpu name=unset\n"
+        assert parse_scancel_exit(proc.stdout) == 0
+        assert parse_scancel_refusal(proc.stdout) is None
+
+    def test_empty_cluster_variable_is_unset(self, tmp_path, real_subprocess) -> None:
+        proc = self._run(tmp_path, SLURM_CLUSTERS="")
+        assert proc.stderr == "clusters=unset name=unset\n"
+
+    @pytest.mark.parametrize("value", ["a,b", "all", "ALL"])
+    def test_several_clusters_stop_before_scancel(
+        self, tmp_path, real_subprocess, value: str
+    ) -> None:
+        proc = self._run(tmp_path, SLURM_CLUSTERS=value)
+        assert proc.stderr == ""  # scancel never ran
+        assert parse_scancel_refusal(proc.stdout) == "SLURM_CLUSTERS"
+        assert parse_scancel_exit(proc.stdout) is None
+
+    def test_refusal_marker_must_be_a_whole_line(self) -> None:
+        assert (
+            parse_scancel_refusal("motd srunx-scancel-refused=SLURM_CLUSTERS\n") is None
+        )
+        assert parse_scancel_refusal("") is None
 
 
 class TestScancelExitMarker:
     def test_command_appends_the_marker(self) -> None:
         assert remote_scancel_command(["scancel", "-v", "1_[1-3]"]) == (
-            SCANCEL_UNSET_PREFIX
+            SCANCEL_ENV_PREFIX
             + "scancel -v '1_[1-3]'; printf 'srunx-scancel-exit=%s\\n' \"$?\""
         )
 
@@ -301,3 +356,62 @@ def test_kill_errors_and_other_errors() -> None:
     )
     assert kill_errors(stderr) == [("1", DONE)]
     assert other_errors(stderr) == ["error: Unable to contact slurm controller"]
+
+
+class TestRaiseUnlessCancelled:
+    """How a single-id ``cancel()`` reports scancel's verdict (#283)."""
+
+    @staticmethod
+    def _raise(outcome: CancelOutcome) -> None:
+        from srunx.slurm.scancel import raise_unless_cancelled
+
+        raise_unless_cancelled(outcome)
+
+    def test_confirmed_cancel_returns(self) -> None:
+        self._raise(_ok("5"))
+
+    def test_unknown_id_is_not_found(self) -> None:
+        from srunx.common.exceptions import JobNotFoundError
+
+        with pytest.raises(JobNotFoundError, match="Job 5 not found"):
+            self._raise(CancelOutcome("5", "not_found", INVALID))
+
+    @pytest.mark.parametrize("detail", [DONE, f"5_1: {DONE}; 5_2: {DONE}"])
+    def test_finished_job_is_already_terminal(self, detail: str) -> None:
+        from srunx.common.exceptions import JobAlreadyTerminalError
+
+        with pytest.raises(JobAlreadyTerminalError, match="Job 5"):
+            self._raise(CancelOutcome("5", "refused", detail))
+
+    @pytest.mark.parametrize("detail", [DENIED, f"{DONE}; {DENIED}"])
+    def test_other_refusal_is_refused(self, detail: str) -> None:
+        from srunx.common.exceptions import JobCancelRefusedError
+
+        with pytest.raises(JobCancelRefusedError, match="permission denied"):
+            self._raise(CancelOutcome("5", "refused", detail))
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "Unable to contact slurm controller (connect failure)",
+            "Socket timed out on send/recv operation",
+            "Slurm backup controller in standby mode",
+            "Zero Bytes were transmitted or received",
+            f"{DONE}; 5_2: Unable to contact slurm controller (send failure)",
+        ],
+    )
+    def test_controller_not_reached_is_unavailable(self, reason: str) -> None:
+        """scancel names the id but the kill request may not have arrived."""
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        with pytest.raises(SchedulerUnavailableError) as info:
+            self._raise(CancelOutcome("5", "refused", reason))
+        assert info.value.detail == reason
+
+    def test_unconfirmed_cancel_is_unavailable(self) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        with pytest.raises(SchedulerUnavailableError) as info:
+            self._raise(CancelOutcome("5", "unknown", "scancel did not finish (-9)"))
+        assert info.value.detail == "scancel did not finish (-9)"
+        assert "5" in str(info.value)

@@ -224,26 +224,33 @@ class TestSlurm:
     @patch("subprocess.run")
     def test_cancel_job_success(self, mock_run):
         """Test successful job cancellation."""
-        mock_run.return_value = None
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["scancel"], 0, "", "scancel: Terminating job 12345\n"
+        )
 
         client = Slurm()
         client.cancel(12345)
 
-        mock_run.assert_called_once_with(
-            ["scancel", "12345"], check=True, capture_output=True, text=True
-        )
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0] == ["scancel", "-v", "12345"]
 
     @patch("subprocess.run")
     def test_cancel_job_failure(self, mock_run):
-        """Test job cancellation failure."""
-        error = subprocess.CalledProcessError(1, ["scancel"])
-        error.stdout = ""
-        error.stderr = "Job not found"
-        mock_run.side_effect = error
+        """scancel exits 0 for an unknown id; its ``-v`` error line still counts."""
+        from srunx.common.exceptions import JobNotFoundError
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["scancel"],
+            0,
+            "",
+            "scancel: Terminating job 12345\n"
+            "scancel: error: Kill job error on job id 12345: "
+            "Invalid job id specified\n",
+        )
 
         client = Slurm()
 
-        with pytest.raises(subprocess.CalledProcessError):
+        with pytest.raises(JobNotFoundError):
             client.cancel(12345)
 
     @patch("subprocess.run")

@@ -1889,6 +1889,41 @@ class TestCooperativeCancel:
         assert executor.cancelled == ["1"]
         assert self._status(run_id) == "running"  # no terminal transition
 
+    def test_a_job_left_running_by_a_failed_cancel_is_a_warning(self, db) -> None:
+        """An ended job is routine (debug); an unconfirmed or refused cancel
+        leaves the job running, so it is a warning."""
+        from unittest.mock import patch
+
+        from srunx.common.exceptions import (
+            JobAlreadyTerminalError,
+            JobCancelRefusedError,
+            JobNotFoundError,
+            SchedulerUnavailableError,
+        )
+
+        errors: dict[str, Exception] = {
+            "1": JobAlreadyTerminalError("Job 1 not cancelled: completed"),
+            "2": JobNotFoundError("Job 2 not found"),
+            "3": SchedulerUnavailableError("Job 3 may not be cancelled", detail="x"),
+            "4": JobCancelRefusedError("Job 4 not cancelled: denied"),
+        }
+
+        def failing_cancel(job_id: str) -> None:
+            raise errors[job_id]
+
+        executor = self._Executor(lambda job, ctl: job)
+        executor.cancel = failing_cancel  # type: ignore[method-assign]
+        control = self._control(self._run_row())
+        for job_id in errors:
+            control.record_submitted(job_id)
+        runner = self._runner(self._workflow(), executor)
+        with patch("srunx.runtime.workflow.runner.logger") as log:
+            runner._cancel_submitted(control)
+        warned = " ".join(str(call) for call in log.warning.call_args_list)
+        assert log.warning.call_count == 2
+        assert "'3'" in warned and "'4'" in warned
+        assert "'1'" not in warned and "'2'" not in warned
+
     def test_no_retry_after_cancel(self, db) -> None:
         from srunx.runtime.workflow.control import WorkflowCancelled
 
