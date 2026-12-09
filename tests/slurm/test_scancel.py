@@ -335,6 +335,22 @@ class TestRaiseUnlessCancelled:
         with pytest.raises(JobCancelRefusedError, match="permission denied"):
             self._raise(CancelOutcome("5", "refused", detail))
 
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "Unable to contact slurm controller (connect failure)",
+            "Socket timed out on send/recv operation",
+            f"{DONE}; 5_2: Unable to contact slurm controller (send failure)",
+        ],
+    )
+    def test_controller_not_reached_is_unavailable(self, reason: str) -> None:
+        """scancel names the id but the kill request may not have arrived."""
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        with pytest.raises(SchedulerUnavailableError) as info:
+            self._raise(CancelOutcome("5", "refused", reason))
+        assert info.value.detail == reason
+
     def test_unconfirmed_cancel_is_unavailable(self) -> None:
         from srunx.common.exceptions import SchedulerUnavailableError
 

@@ -293,6 +293,8 @@ def classify_scancel(
 
 
 _ALREADY_DONE = "already completing or completed"
+# slurm_strerror texts for a kill request that may not have reached slurmctld.
+_NOT_REACHED = ("unable to contact slurm controller", "socket timed out")
 
 
 def raise_unless_cancelled(outcome: CancelOutcome) -> None:
@@ -302,8 +304,9 @@ def raise_unless_cancelled(outcome: CancelOutcome) -> None:
         JobNotFoundError: scancel does not know the id.
         JobAlreadyTerminalError: every error for the id says it already ended.
         JobCancelRefusedError: scancel refused for another reason.
-        SchedulerUnavailableError: scancel confirmed nothing (``detail`` says
-            why); the job may or may not have been cancelled.
+        SchedulerUnavailableError: scancel confirmed nothing, or an error says
+            the controller was not reached (``detail`` says why); the job may
+            or may not have been cancelled.
     """
     # Messages read like ``srunx scancel``'s per-id lines.
     job_id, detail = outcome.job_id, outcome.detail
@@ -311,11 +314,13 @@ def raise_unless_cancelled(outcome: CancelOutcome) -> None:
         return
     if outcome.status == "not_found":
         raise JobNotFoundError(f"Job {job_id} not found")
+    # ``detail`` of a refusal joins one reason per error line with "; ".
+    reasons = detail.lower().split("; ")
     if outcome.status == "refused":
-        # ``detail`` joins one reason per error line with "; ".
-        if all(_ALREADY_DONE in part.lower() for part in detail.split("; ")):
+        if all(_ALREADY_DONE in r for r in reasons):
             raise JobAlreadyTerminalError(f"Job {job_id} not cancelled: {detail}")
-        raise JobCancelRefusedError(f"Job {job_id} not cancelled: {detail}")
+        if not any(text in r for r in reasons for text in _NOT_REACHED):
+            raise JobCancelRefusedError(f"Job {job_id} not cancelled: {detail}")
     raise SchedulerUnavailableError(
         f"Job {job_id} may not be cancelled: {detail}", detail=detail
     )
