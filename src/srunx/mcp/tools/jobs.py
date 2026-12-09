@@ -554,7 +554,8 @@ def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
     Runs ``scancel -v`` and succeeds only when scancel confirmed the cancel.
     Errors: ``not_found`` (scancel does not know the id), ``already_terminal``
     (already completing or completed), ``submit_failed`` (scancel refused,
-    e.g. another user's job), ``unavailable`` (nothing confirmed, e.g. the
+    e.g. another user's job, or the cluster's ``SLURM_CLUSTERS`` lists
+    several clusters so the job's cluster is unknown), ``unavailable`` (nothing confirmed, e.g. the
     cluster could not be reached; the job may still run), ``usage_error``
     (an id scancel cannot take, checked before the cluster is contacted).
 
