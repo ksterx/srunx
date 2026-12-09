@@ -369,7 +369,7 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch) -> _FakeCluster:
         slurm.submit_sbatch_job = cluster.submit  # type: ignore[method-assign,assignment]
         slurm.get_job_status = cluster.status  # type: ignore[method-assign]
         slurm.execute_slurm_command = cluster.command  # type: ignore[method-assign,assignment]
-        slurm.slurm_path = None
+        slurm.slurm_path = None  # type: ignore[misc]
         return adapter
 
     monkeypatch.setattr(SlurmSSHExecutorPool, "_build_client", build)

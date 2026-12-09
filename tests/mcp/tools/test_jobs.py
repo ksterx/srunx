@@ -1021,8 +1021,8 @@ def _ssh_ops(stdout: str, stderr: str):
     adapter = object.__new__(SlurmSSHClient)
     adapter._io_lock = threading.RLock()
     adapter._profile_name = "prod"
-    adapter._ensure_connected = lambda: None
-    adapter._client = SimpleNamespace(
+    adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+    adapter._client = SimpleNamespace(  # type: ignore[assignment]
         slurm=SimpleNamespace(
             slurm_path=None,
             execute_slurm_command=lambda *_a, **_k: (stdout, stderr, 0),
