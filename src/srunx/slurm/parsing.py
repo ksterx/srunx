@@ -18,7 +18,8 @@ SQUEUE_STATUS_FORMAT = "%i|%T|%S|%M|%N|%r|%j"
 SACCT_STATUS_FORMAT = "JobID,State,Start,End,Elapsed,NodeList,ExitCode,JobName"
 # Without it a long array task expression no longer parses: sacct cuts it at
 # 64 bytes and marks the cut with ``...``, squeue's ``%i`` is cut at 31 bytes
-# and loses its ``]``. Any value switches both to the full expression.
+# and loses its ``]``. Only 0 prints it in full: a positive N still cuts it at
+# N bytes (any value lifts squeue's 31-byte ``%i`` limit).
 FULL_ARRAY_ENV: Mapping[str, str] = {"SLURM_BITSTR_LEN": "0"}
 
 # Shared regex for parsing GPU counts from SLURM TRES/Gres strings.
