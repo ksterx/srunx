@@ -172,7 +172,7 @@ Get stdout/stderr logs for a SLURM job, bounded, with the real log paths.
 | `job_name` | str \| null | No | `null` | Job name, also used by the file-name search |
 | `cluster` | str | Yes |  | Cluster name (see `list_clusters`). Required — MCP never picks a cluster implicitly |
 | `stream` | str | No | `"both"` | `stdout`, `stderr` or `both` |
-| `tail_lines` | int \| null | No | `200` | Lines to return from the end of each stream; `null` with offset 0 reads forward from the start |
+| `tail_lines` | int \| null | No | `200` | Lines to return from the end of each stream when its offset is 0; `null` reads forward from the start |
 | `max_bytes` | int | No | `65536` | Byte cap per stream, applied on the cluster (at most 1048576) |
 | `offset` | int | No | `0` | Byte offset for stdout; pass a previous `next_offset` to follow the log |
 | `stderr_offset` | int | No | `0` | Byte offset for stderr |
@@ -227,6 +227,13 @@ again (a tail read returns the new log's last lines) and the stream has
 `restarted: true`. A rewrite is noticed only by the smaller size: a log
 rewritten and grown past `offset` again between two calls is not (as with
 `tail -f`).
+
+An offset of 0 always starts a new read: the last `tail_lines` lines, or with
+`tail_lines: null` the log from its start. To read a log from its start or
+keep following it, pass `tail_lines: null` on every call whose offset is 0, in
+particular after an answer with `next_offset` 0 (`restarted: true` or
+`empty: true`); with the default 200 the lines written in between can be
+skipped.
 
 **Errors:** `log_not_found` (with `tried`, the sources consulted),
 `log_unreadable` (with `path`, e.g. the job is still pending), `usage_error`

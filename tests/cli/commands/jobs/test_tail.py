@@ -459,6 +459,39 @@ def test_follow_says_when_the_log_was_rewritten(
     assert result.stderr.count("log file was rewritten") == 1
 
 
+@pytest.mark.parametrize("transport", ["local", "ssh"])
+def test_follow_reads_forward_after_the_offsets_return_to_zero(
+    runner: CliRunner, transport: str
+) -> None:
+    """A poll that gave up on a log cut twice (or found it empty) returns
+    offset 0; later polls read the new log forward from its start, never as
+    a new tail read, so lines written in between are not skipped."""
+    gave_up = LogChunk(
+        stdout="", stderr="", stdout_offset=0, stderr_offset=0, restarted=True
+    )
+    answers = [_chunk("A" * 100, "", out_off=100, err_off=0), gave_up]
+    job_ops = MagicMock()
+    job_ops.tail_log_incremental.side_effect = lambda *a, **k: (
+        answers.pop(0) if answers else _chunk("", "", out_off=0, err_off=0)
+    )
+    job_ops.status.return_value.status.value = "RUNNING"
+    ticks = {"n": 0}
+
+    def fake_sleep(_seconds: float) -> None:
+        ticks["n"] += 1
+        if ticks["n"] >= 3:
+            raise KeyboardInterrupt
+
+    with _patched(job_ops, transport), patch("time.sleep", fake_sleep):
+        result = runner.invoke(app, _args(transport, "--follow"))
+    assert result.exit_code == 0, result.output
+    calls = job_ops.tail_log_incremental.call_args_list
+    assert len(calls) == 3
+    assert calls[0].kwargs["last_n"] is not None  # the first read is a tail read
+    assert calls[2].args == ("12345", 0, 0)
+    assert calls[2].kwargs["last_n"] is None
+
+
 class TestFollowEnd:
     def test_local_follow_stops_when_the_job_ends(self, runner: CliRunner) -> None:
         job_ops = MagicMock()

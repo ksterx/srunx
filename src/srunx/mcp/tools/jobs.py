@@ -635,13 +635,17 @@ def get_job_logs(
     By default the last ``tail_lines`` lines of each stream are returned.
     To follow a log, pass the returned ``next_offset`` back as ``offset``
     (stdout) / ``stderr_offset`` (stderr); an offset above 0 reads forward
-    from that byte, up to ``max_bytes``. ``tail_lines=None`` with offset 0
-    reads forward from the start. ``truncated`` tells you more data exists
-    (forward read) or older data was left out (tail read). A log shorter
-    than its offset, or one that became shorter while it was read, was
-    rewritten (e.g. a requeued job): the stream has ``restarted: true`` and
-    holds the new log's start (forward read) or its last lines (tail read);
-    keep passing ``next_offset`` back as usual.
+    from that byte, up to ``max_bytes``. An offset of 0 always starts a new
+    read: the last ``tail_lines`` lines, or with ``tail_lines=None`` the log
+    from its start. To read a log from its start or keep following it, pass
+    ``tail_lines=None`` on every call whose offset is 0, in particular after
+    an answer with ``next_offset`` 0 (``restarted: true`` or ``empty:
+    true``); with the default the lines written in between can be skipped.
+    ``truncated`` tells you more data exists (forward read) or older data
+    was left out (tail read). A log shorter than its offset, or one that
+    became shorter while it was read, was rewritten (e.g. a requeued job):
+    the stream has ``restarted: true`` and holds the new log's start
+    (forward read) or its last lines (tail read).
 
     Errors: ``log_not_found`` (with ``tried``, the sources consulted),
     ``log_unreadable`` (with ``path``), ``usage_error``. An empty log file is
@@ -652,7 +656,8 @@ def get_job_logs(
         job_name: Optional job name, used by the filename-pattern fallback
         cluster: Cluster name (required; see ``list_clusters``).
         stream: ``stdout``, ``stderr`` or ``both``
-        tail_lines: Lines to return from the end (default 200)
+        tail_lines: Lines to return from the end when the offset is 0
+            (default 200); ``None`` reads from the start
         max_bytes: Byte cap per stream, applied on the cluster (default 65536)
         offset: Byte offset for stdout (resume from a previous ``next_offset``)
         stderr_offset: Byte offset for stderr
