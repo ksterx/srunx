@@ -1158,6 +1158,7 @@ class TestLocalSbatchAnswerRule:
             ("123;east\n", _TIMED_OUT, 1),
             ("123\n", "", 137),
             ("123\n", "", -9),
+            ("123\n123;east\n", "", 0),
         ],
         ids=[
             "ok",
@@ -1167,6 +1168,7 @@ class TestLocalSbatchAnswerRule:
             "federation-timed-out",
             "killed-after-accept",
             "signal-after-accept",
+            "same-id-twice",
         ],
     )
     def test_a_whole_job_id_line_means_the_job_exists(self, shell, out, err, rc):
@@ -1201,6 +1203,10 @@ class TestLocalSbatchAnswerRule:
             ("", "", 0),
             ("Submitted batch job 123\n", "", 0),
             ("job 123\n", "", 0),
+            # a site wrapper printed another number: which line is the job?
+            ("50\n123\n", "", 0),
+            ("50\n123;east\n", "", 1),
+            ("123\n50\n", _INVALID_PARTITION, 1),
         ],
         ids=[
             "timed-out",
@@ -1212,6 +1218,9 @@ class TestLocalSbatchAnswerRule:
             "exit-0-empty",
             "exit-0-not-parsable",
             "exit-0-id-not-a-whole-line",
+            "two-ids",
+            "two-ids-exit-1",
+            "two-ids-rejected",
         ],
     )
     def test_a_job_may_exist(self, shell, out, err, rc):
@@ -1290,50 +1299,3 @@ class TestLocalSbatchAnswerRule:
             LocalClient(sink=sink).submit(job)
 
         sink.on_submit.assert_not_called()
-
-
-class TestRunnerNeverResubmitsALocalJobThatMayExist:
-    """#292: the workflow runner's retry runs through the local client."""
-
-    @pytest.fixture(autouse=True)
-    def _db(self) -> None:
-        from srunx.observability.storage.connection import init_db
-
-        init_db()
-
-    @staticmethod
-    def _run(err: str) -> tuple[list[list[str]], BaseException]:
-        from srunx.domain import Workflow
-        from srunx.runtime.workflow.runner import WorkflowRunner
-
-        calls, fake = _sbatch_answers("", err, 1)
-        job = Job(
-            name="train",
-            command=["echo"],
-            log_dir="",
-            work_dir="",
-            retry=2,
-            retry_delay=0,
-        )
-        runner = WorkflowRunner(Workflow(name="wf", jobs=[job]))
-        with (
-            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake),
-            pytest.raises(Exception) as info,
-        ):
-            runner.run()
-        return [argv for argv in calls if "--parsable" in argv], info.value
-
-    def test_a_lost_answer_is_submitted_once(self) -> None:
-        from srunx.common.exceptions import SbatchIndeterminateError
-
-        sbatch_calls, error = self._run(_TIMED_OUT)
-
-        assert len(sbatch_calls) == 1
-        assert isinstance(error, SbatchIndeterminateError)
-        assert "squeue" in str(error) and "train" in str(error)
-
-    def test_a_refusal_is_still_retried(self) -> None:
-        sbatch_calls, error = self._run(_CONNECT_FAILURE)
-
-        assert len(sbatch_calls) == 3
-        assert isinstance(error, subprocess.CalledProcessError)

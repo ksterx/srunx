@@ -14,6 +14,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from srunx.common.exceptions import SbatchIndeterminateError
 from srunx.common.logging import get_logger
 from srunx.common.sbatch_answer import judge_sbatch_answer
 from srunx.domain import (
@@ -139,13 +140,15 @@ def _sbatch_invocation(
     )
 
 
-def _parsable_job_id(stdout: str) -> str | None:
-    """The job id on a whole ``<id>`` / ``<id>;<cluster>`` line of *stdout*."""
+def _parsable_job_ids(stdout: str) -> list[str]:
+    """The distinct job ids on whole ``<id>`` / ``<id>;<cluster>`` lines of
+    *stdout*, in order."""
+    ids: list[str] = []
     for line in stdout.split("\n"):
         match = _PARSABLE_LINE_RE.fullmatch(line.rstrip())
-        if match:
-            return match.group(1)
-    return None
+        if match and match.group(1) not in ids:
+            ids.append(match.group(1))
+    return ids
 
 
 def _run_sbatch(argv: list[str], env: dict[str, str] | None, label: str) -> str:
@@ -170,10 +173,18 @@ def _run_sbatch(argv: list[str], env: dict[str, str] | None, label: str) -> str:
     )
     stdout, stderr, returncode = result.stdout, result.stderr, result.returncode
     detail = f"stdout: {stdout}, stderr: {stderr}, exit_code: {returncode}"
+    ids = _parsable_job_ids(stdout)
+    if len(ids) > 1:
+        # Something besides sbatch (a site wrapper) printed a number too, so
+        # no line can be trusted to be the job.
+        raise SbatchIndeterminateError(
+            f"sbatch printed more than one job id ({', '.join(ids)}); a job may "
+            f"exist. {detail}"
+        )
     # SbatchIndeterminateError propagates unlogged, as on the SSH paths: its
     # message already carries sbatch's answer.
     job_id = judge_sbatch_answer(
-        _parsable_job_id(stdout),
+        ids[0] if ids else None,
         returncode,
         detail,
         stdout=stdout,

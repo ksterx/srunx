@@ -566,8 +566,10 @@ at `sbatch`'s own output and exit code (login-script output does not count):
 
 A local cluster's `sbatch` follows the same rule. srunx runs it with
 `--parsable`, so a line with only the job id (`<id>`, or `<id>;<cluster>` in a
-federation) takes the place of `Submitted batch job <id>`. If `sbatch` cannot
-be started (for example it is not installed), nothing was submitted.
+federation) takes the place of `Submitted batch job <id>`; if lines name
+different ids (a site wrapper printed a number too), srunx cannot tell which
+is the job and reports the outcome as unknown. If `sbatch` cannot be started
+(for example it is not installed), nothing was submitted.
 
 A job that is already running is not resubmitted when the cluster stops
 answering: the workflow keeps polling its state until the cluster answers
