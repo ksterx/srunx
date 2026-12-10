@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import getpass
 import shlex
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -36,6 +35,7 @@ from rich.console import Console
 
 from srunx.common.exceptions import TransportError, TransportSelectionError
 from srunx.common.logging import get_logger
+from srunx.slurm.clients.local import run_local_argv
 from srunx.slurm.local import Slurm
 from srunx.slurm.protocols import (
     Client,
@@ -765,9 +765,6 @@ def resolve_transport(
         close()
 
 
-_LOCAL_COMMAND_TIMEOUT = 60.0
-
-
 def slurm_runner_for(
     rt: ResolvedTransport,
 ) -> Callable[[Sequence[str]], tuple[str, str, int]]:
@@ -791,27 +788,7 @@ def slurm_runner_for(
 
         return ssh_run
 
-    def local_run(argv: Sequence[str]) -> tuple[str, str, int]:
-        # Popen rather than subprocess.run so the child is killed on timeout.
-        try:
-            proc = subprocess.Popen(
-                list(argv),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
-            )
-        except OSError as exc:
-            return "", str(exc), 127
-        try:
-            out, err = proc.communicate(timeout=_LOCAL_COMMAND_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            return "", f"{argv[0]} timed out", 124
-        return out, err, proc.returncode
-
-    return local_run
+    return run_local_argv
 
 
 class TransportRegistry:

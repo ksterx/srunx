@@ -5,28 +5,57 @@ from typing import Annotated, Any
 
 import typer
 
-import srunx.slurm.local as _slurm_local  # noqa: E402,I001 — kept so ``patch("srunx.slurm.local.Slurm")`` intercepts all call sites
 from srunx.cli._helpers.job_id_args import parse_job_id
 from srunx.cli._helpers.transport import job_target, resolve_transport
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
 from srunx.common.exceptions import JobNotFoundError, TransportError
+from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
+from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
 
-def _run_tail_follow_ssh(
+def _write(chunk: Any) -> bool:
+    """Print a chunk raw (stdout / stderr); true when it held anything."""
+    if chunk.stdout:
+        sys.stdout.write(chunk.stdout)
+        sys.stdout.flush()
+    if chunk.stderr:
+        sys.stderr.write(chunk.stderr)
+        sys.stderr.flush()
+    return bool(chunk.stdout or chunk.stderr)
+
+
+def _job_end(job_ops: Any, job_id: str) -> str | None:
+    """A notice saying the job has ended, or ``None`` while it may still write."""
+    try:
+        state = str(job_ops.status(job_id).status.value)
+    except JobNotFoundError:
+        return f"(job {job_id} is no longer known to SLURM)"
+    except Exception:  # noqa: BLE001 — a failed status check just means "keep following"
+        return None
+    if state in SLURM_TERMINAL_JOB_STATES:
+        return f"(job {job_id} finished: {state})"
+    return None
+
+
+def _run_tail_follow(
     job_ops: Any,
     *,
     job_id: str,
+    job_name: str | None,
     last: int | None,
     interval: float,
+    stop_when_done: bool,
 ) -> None:
-    """Stream incremental log output from an SSH-hosted SLURM job.
+    """Stream incremental log output of a job until Ctrl+C.
 
-    Mirrors the structural pattern of :func:`_run_squeue_live` — ``fetch``
-    runs inside a ``try`` that renders transient failures (log file not
-    yet created, SSH hiccup) without killing the loop, and
-    :class:`KeyboardInterrupt` exits cleanly. Follows ``tail -f``
-    convention of polling forever; the user is expected to stop via
-    Ctrl+C.
+    Mirrors the structural pattern of :func:`_run_squeue_live` — each poll
+    runs inside a ``try`` that renders transient failures (log file not yet
+    created, SSH hiccup) as a dim notice without killing the loop, and
+    :class:`KeyboardInterrupt` exits cleanly. A notice is printed only when
+    its text differs from the previous one, so a job that has no log yet
+    does not repeat the same line every poll. Offsets stay where they were
+    on a failed poll, so the log is picked up from its start once it
+    appears.
 
     Log writes go straight to ``sys.stdout`` / ``sys.stderr`` (not
     through Rich) because this is an append-oriented stream, not a
@@ -36,58 +65,48 @@ def _run_tail_follow_ssh(
 
     ``last`` applies to the **initial** chunk only; subsequent ticks
     print every new byte. Matches how ``tail -fn N`` works at the OS
-    level.
+    level. With ``stop_when_done`` (local clusters) the loop also ends
+    once a poll printed nothing and the job is in a terminal state, after
+    one last poll for bytes written just before the end; over SSH it polls
+    until Ctrl+C, as ``tail -f`` does.
     """
     import time as _time
 
-    offset_out = 0
-    offset_err = 0
+    offsets = [0, 0]
+    shown: list[str | None] = [None]
 
-    # First poll uses ``last_n=last`` so the remote runs ``tail -n N``
-    # and only the tail ships over SSH — we never bring a multi-GB log
-    # across the wire just to show its last 50 lines. The chunk
-    # returns an offset at current EOF; subsequent ticks resume from
-    # there.
-    try:
-        chunk = job_ops.tail_log_incremental(
-            job_id, offset_out, offset_err, last_n=last
-        )
-    except Exception as exc:  # noqa: BLE001 — first poll can race the log file's creation
-        typer.secho(
-            f"(log not yet available: {exc})",
-            err=True,
-            fg=typer.colors.BRIGHT_BLACK,
-        )
-    else:
-        if chunk.stdout:
-            sys.stdout.write(chunk.stdout)
-            sys.stdout.flush()
-        if chunk.stderr and chunk.stderr != chunk.stdout:
-            sys.stderr.write(chunk.stderr)
-            sys.stderr.flush()
-        offset_out = chunk.stdout_offset
-        offset_err = chunk.stderr_offset
+    def notice(text: str) -> None:
+        if text != shown[0]:
+            typer.secho(text, err=True, fg=typer.colors.BRIGHT_BLACK)
+            shown[0] = text
+
+    def poll(last_n: int | None) -> bool:
+        try:
+            chunk = job_ops.tail_log_incremental(
+                job_id, offsets[0], offsets[1], last_n=last_n, job_name=job_name
+            )
+        except (LogNotFoundError, LogUnreadableError) as exc:
+            notice(f"(log not yet available: {exc})")
+            return False
+        except Exception as exc:  # noqa: BLE001 — keep the tail alive through transient errors
+            notice(f"(poll failed, retrying: {exc})")
+            return False
+        offsets[0], offsets[1] = chunk.stdout_offset, chunk.stderr_offset
+        return _write(chunk)
 
     try:
+        # First poll with ``last_n`` so only the tail of a large log is
+        # read (over SSH: only the tail crosses the wire).
+        printed = poll(last)
         while True:
+            if stop_when_done and not printed:
+                ended = _job_end(job_ops, job_id)
+                if ended is not None:
+                    poll(None)
+                    typer.secho(ended, err=True, fg=typer.colors.BRIGHT_BLACK)
+                    return
             _time.sleep(interval)
-            try:
-                chunk = job_ops.tail_log_incremental(job_id, offset_out, offset_err)
-            except Exception as exc:  # noqa: BLE001 — keep the tail alive through transient errors
-                typer.secho(
-                    f"(poll failed, retrying: {exc})",
-                    err=True,
-                    fg=typer.colors.BRIGHT_BLACK,
-                )
-                continue
-            if chunk.stdout:
-                sys.stdout.write(chunk.stdout)
-                sys.stdout.flush()
-            if chunk.stderr:
-                sys.stderr.write(chunk.stderr)
-                sys.stderr.flush()
-            offset_out = chunk.stdout_offset
-            offset_err = chunk.stderr_offset
+            printed = poll(None)
     except KeyboardInterrupt:
         return
 
@@ -105,11 +124,7 @@ def tail(
         float,
         typer.Option(
             "--interval",
-            help=(
-                "Seconds between polls when --follow is set over SSH "
-                "(local follow inherits Slurm.tail_log's existing cadence). "
-                "Default 2s."
-            ),
+            help="Seconds between polls when --follow is set. Default 2s.",
         ),
     ] = 2.0,
     last: Annotated[
@@ -119,7 +134,8 @@ def tail(
             "-n",
             help=(
                 "Show only the last N lines (default 10, matches native "
-                "``tail``). Use ``--all`` to dump the entire log."
+                "``tail``; at most the last 16 MiB). Use ``--all`` to dump "
+                "the entire log."
             ),
         ),
     ] = 10,
@@ -129,8 +145,7 @@ def tail(
             "--all",
             help=(
                 "Dump the entire log instead of the last ``--last`` lines. "
-                "Skips the ``tail -n`` optimization and ``cat``s the whole "
-                "file — a multi-GB log will transfer across SSH as-is."
+                "A multi-GB log will transfer across SSH as-is."
             ),
         ),
     ] = False,
@@ -148,6 +163,11 @@ def tail(
     dump everything. With ``--follow`` / ``-f``, the default also
     applies to the initial frame — subsequent ticks stream only the
     delta regardless.
+
+    The log is found through SLURM (scontrol, squeue, sacct), then under
+    the job's working directory, then by file name in ``$SLURM_LOG_DIR``
+    and the current directory (local) or the home directory (SSH). Exits 1
+    when no log is found or it cannot be read.
     """
     if follow and interval <= 0:
         typer.secho(
@@ -164,8 +184,7 @@ def tail(
         )
         raise typer.Exit(code=2)
 
-    # ``--all`` wins over ``--last``: passing ``last_n=None`` to the
-    # adapter triggers the legacy ``cat`` full-read path.
+    # ``--all`` wins over ``--last``: ``last_n=None`` reads the whole file.
     effective_last: int | None = None if show_all else last
 
     try:
@@ -173,37 +192,32 @@ def tail(
         with resolve_transport(
             cluster=cluster, source_override=source, quiet=quiet
         ) as rt:
-            if rt.transport_type == "local":
-                # Local keeps the interactive ``Slurm.tail_log`` path for
-                # follow + last_n + file-discovery behaviour the Protocol
-                # does not yet expose.
-                client = _slurm_local.Slurm()
-                client.tail_log(
-                    job_id=job_id,
-                    job_name=job_name,
-                    follow=follow,
-                    last_n=effective_last,
-                )
-            elif follow:
-                _run_tail_follow_ssh(
+            if follow:
+                _run_tail_follow(
                     rt.job_ops,
                     job_id=job_id,
+                    job_name=job_name,
                     last=effective_last,
                     interval=interval,
+                    stop_when_done=rt.transport_type == "local",
                 )
             else:
-                # One-shot SSH read. ``last_n`` flows through so the
-                # remote runs ``tail -n N`` — only the tail bytes cross
-                # the SSH link. ``--all`` passes ``last_n=None`` which
-                # falls back to ``cat`` for a full dump.
-                chunk = rt.job_ops.tail_log_incremental(
-                    job_id, 0, 0, last_n=effective_last
+                _write(
+                    rt.job_ops.tail_log_incremental(
+                        job_id, 0, 0, last_n=effective_last, job_name=job_name
+                    )
                 )
-                if chunk.stdout:
-                    sys.stdout.write(chunk.stdout)
-                if chunk.stderr and chunk.stderr != chunk.stdout:
-                    sys.stderr.write(chunk.stderr)
 
+    except LogNotFoundError as exc:
+        typer.secho(
+            f"No log found for job {job_id} (tried: {'; '.join(exc.tried)})",
+            err=True,
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(code=1) from None
+    except LogUnreadableError as exc:
+        typer.secho(str(exc), err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1) from None
     except JobNotFoundError:
         typer.secho(
             f"Job {job_id} not found",

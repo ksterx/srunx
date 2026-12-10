@@ -31,6 +31,12 @@ from srunx.domain.job_ids import (
 )
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
+from srunx.slurm.logs import (
+    LocationCache,
+    default_search_dirs,
+    job_log_details,
+    read_job_logs,
+)
 from srunx.slurm.parsing import GPU_TRES_RE
 from srunx.slurm.scancel import (
     ScancelResult,
@@ -48,6 +54,37 @@ if TYPE_CHECKING:
     from srunx.slurm.protocols import JobSnapshot, LogChunk
 
 logger = get_logger(__name__)
+
+_LOCAL_COMMAND_TIMEOUT = 60.0
+
+
+def run_local_argv(argv: Sequence[str]) -> tuple[str, str, int]:
+    """Run *argv* on this machine without a shell; ``(stdout, stderr, exit code)``.
+
+    The argv runner of the local transport (see
+    :func:`srunx.transport.registry.slurm_runner_for` and
+    :mod:`srunx.slurm.logs`): a path inside it is never interpreted. A
+    command that cannot be started is exit code 127, one still running after
+    60 s is killed and exit code 124; neither raises.
+    """
+    # Popen rather than subprocess.run so the child is killed on timeout.
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        return "", str(exc), 127
+    try:
+        out, err = proc.communicate(timeout=_LOCAL_COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return "", f"{argv[0]} timed out", 124
+    return out, err, proc.returncode
 
 
 def _sbatch_invocation(
@@ -119,6 +156,8 @@ class LocalClient:
         """
         self.default_template = default_template or self._get_default_template()
         self._sink: JobLifecycleSink = sink if sink is not None else NoOpSink()
+        # Log locations found for follow polls (see tail_log_incremental).
+        self._log_locations = LocationCache()
 
     def submit(
         self,
@@ -363,39 +402,43 @@ class LocalClient:
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
+        job_name: str | None = None,
     ) -> LogChunk:
         """Return new log content since the given byte offsets.
 
-        Reads local log files using ``open`` + ``seek`` instead of a
-        subprocess ``tail``, so the Protocol contract (pure, no side
-        effects, no stdout writes) is honoured. If the log file does not
-        yet exist (e.g. the job is still PENDING), returns an empty chunk
-        with the offsets unchanged — callers should treat a missing file
-        as "no new data" rather than a hard error.
+        The log is found by :func:`srunx.slurm.logs.read_job_logs` (scontrol,
+        squeue, sacct, WorkDir, then ``$SLURM_LOG_DIR`` and the current
+        directory) and read in this process with ``O_NOFOLLOW``, so a
+        symlinked log is refused. Pure: no stdout writes, no blocking.
 
-        ``last_n`` is honoured on the initial read (both offsets 0):
-        we still read the full file from disk (it's local, no network
-        cost), then slice to the last N lines and set the offset to
-        file size. This keeps the Protocol symmetric with the SSH
-        implementation's optimization.
+        ``last_n`` is honoured on the initial read (both offsets 0): only
+        the last N lines are returned (at most 16 MiB) and the offsets point
+        at the end of the file. A call with an offset above 0 reuses the
+        location found by the previous call for this job.
+
+        Raises:
+            LogNotFoundError: No log path could be found.
+            LogUnreadableError: A path is known but no stream could be read
+                (the job is still pending, permission denied, a symlink).
         """
         from srunx.slurm.protocols import LogChunk
 
-        stdout_path, stderr_path = self._find_log_paths(job_id)
-        stdout_content, new_stdout_offset = self._read_file_from_offset(
-            stdout_path, stdout_offset, last_n=last_n
+        chunk = read_job_logs(
+            job_id,
+            run_local_argv,
+            local=True,
+            job_name=job_name,
+            search_dirs=default_search_dirs("local"),
+            stdout_offset=stdout_offset,
+            stderr_offset=stderr_offset,
+            last_n=last_n,
+            cache=self._log_locations,
         )
-        if stderr_path is not None and stderr_path != stdout_path:
-            stderr_content, new_stderr_offset = self._read_file_from_offset(
-                stderr_path, stderr_offset, last_n=last_n
-            )
-        else:
-            stderr_content, new_stderr_offset = "", stderr_offset
         return LogChunk(
-            stdout=stdout_content,
-            stderr=stderr_content,
-            stdout_offset=new_stdout_offset,
-            stderr_offset=new_stderr_offset,
+            stdout=chunk.stdout,
+            stderr=chunk.stderr,
+            stdout_offset=chunk.stdout_offset,
+            stderr_offset=chunk.stderr_offset,
         )
 
     @staticmethod
@@ -1005,30 +1048,22 @@ class LocalClient:
     ) -> dict[str, str | list[str] | None]:
         """Get detailed job output information including found log files.
 
+        Same lookup as :meth:`tail_log_incremental`; see
+        :func:`srunx.slurm.logs.job_log_details` for the dict.
+
         Args:
             job_id: SLURM job ID
             job_name: Job name for better log file detection
             skip_content: If True, only find log files without reading content
-
-        Returns:
-            Dictionary with detailed log information
         """
-        found_files, searched_dirs = self._find_log_files(job_id, job_name)
-        primary_log = found_files[0] if found_files else None
-
-        if skip_content:
-            output_content, error_content = "", ""
-        else:
-            output_content, error_content = self._read_log_contents(found_files)
-
-        return {
-            "found_files": found_files,
-            "primary_log": primary_log,
-            "output": output_content,
-            "error": error_content,
-            "slurm_log_dir": os.environ.get("SLURM_LOG_DIR"),
-            "searched_dirs": searched_dirs,
-        }
+        return job_log_details(
+            str(job_id),
+            run_local_argv,
+            local=True,
+            job_name=job_name,
+            search_dirs=default_search_dirs("local"),
+            skip_content=skip_content,
+        )
 
     def tail_log(
         self,
