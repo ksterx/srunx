@@ -349,10 +349,17 @@ def query_states(
     except RuntimeError as exc:
         # squeue may fail if NO job IDs are currently in the queue;
         # this is normal when all queried jobs have already completed.
+        # Its stderr was read after its marker line, so a login file's
+        # ``Invalid job id`` does not count.
         squeue_out = ""
+        not_queued = (
+            isinstance(exc, _NotInQueueError)
+            if own_cluster
+            else is_invalid_job_id_error(str(exc))
+        )
         # Asked for several ids, squeue omits unknown ones and exits 0, so
         # ``Invalid job id`` then does not say which jobs left the queue.
-        squeue_answered = is_invalid_job_id_error(str(exc)) and len(ids) == 1
+        squeue_answered = not_queued and len(ids) == 1
         if not squeue_answered:
             squeue_error = exc
 
@@ -441,19 +448,28 @@ def query_states(
     )
 
 
+class _NotInQueueError(RuntimeError):
+    """The monitors' squeue exited non-zero with ``Invalid job id`` on its
+    own stderr: for one id, "not in the queue"."""
+
+
 def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
     """Rows of the monitors' ``squeue --local`` (see :func:`query_states`).
+
+    Only squeue's own stderr (after the marker line) is read.
 
     Raises:
         AmbiguousQueryClustersError: ``SLURM_CLUSTERS`` names several
             clusters in the shell squeue ran in.
-        RuntimeError: squeue did not answer: it failed (its message as
-            :func:`_run_slurm_cmd` words it, so ``Invalid job id`` is still
-            recognised) or the line after it is missing.
+        _NotInQueueError: squeue's exit status is not 0 and its stderr says
+            ``Invalid job id``.
+        RuntimeError: squeue did not answer: it failed otherwise or the line
+            after it is missing.
     """
     from srunx.common.exceptions import AmbiguousQueryClustersError
     from srunx.slurm.parsing import (
         SQUEUE_TRAILER,
+        is_invalid_job_id_error,
         names_several_clusters,
         split_squeue_trailer,
         squeue_rejected_local,
@@ -487,7 +503,10 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
             client._squeue_without_local = True  # noqa: SLF001
             local = False
             continue
-        raise RuntimeError(f"Remote command failed ({exit_code}): {stderr.strip()}")
+        message = f"Remote command failed ({exit_code}): {stderr.strip()}"
+        if is_invalid_job_id_error(stderr):
+            raise _NotInQueueError(message)
+        raise RuntimeError(message)
 
 
 def _own_scontrol_record(job_id: str, output: str) -> bool:

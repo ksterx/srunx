@@ -392,12 +392,12 @@ class _FakeCluster:
         job_id = re.search(r"--jobs (\S+)", cmd)
         assert job_id is not None, cmd
         squeue_rows, sacct_rows = self._answer(job_id[1], cmd.startswith("squeue"))
-        out = f"\n{marker}\n"
+        out = f"\n{marker}\n"  # the remote shell prints it on both streams
         if cmd.startswith("squeue"):
             assert cmd.startswith("squeue --local "), cmd
-            return out + squeue_rows + "\nsrunx-squeue-exit=0 srunx-clusters=\n", "", 0
+            return out + squeue_rows + "\nsrunx-squeue-exit=0 srunx-clusters=\n", out, 0
         assert cmd.startswith("sacct"), cmd
-        return out + sacct_rows, "", 0
+        return out + sacct_rows, out, 0
 
     def _answer(self, job_id: str, squeue: bool) -> tuple[str, str]:
         with self._lock:

@@ -92,11 +92,15 @@ def _execute_slurm_cmd(
     :class:`~srunx.common.exceptions.QueryEnvironmentError` naming it.
 
     ``after_marker=True`` returns only what *cmd* printed: the remote shell
-    prints a random marker line right before *cmd* (after the login files
-    and the unset loop), and the output up to that line is dropped, so login
-    output without a final newline cannot glue onto the first row. Without
-    the marker line :class:`RuntimeError` is raised, whatever the exit code:
+    prints a random marker line on stderr and on stdout right before *cmd*
+    (after the login files and the unset loop), and each stream up to its
+    last marker line is dropped, so login output without a final newline
+    cannot glue onto the first row, and a login file's error message on
+    stderr (``Invalid job id``) is not read as *cmd*'s. Without the stdout
+    marker line :class:`RuntimeError` is raised, whatever the exit code:
     *cmd* did not run, so neither its exit code nor stderr is an answer.
+    Without the stderr one (a login file sent stderr elsewhere) the returned
+    stderr is empty: nothing on it can be told from login output.
 
     Runs under the client's ``_io_lock`` so concurrent workflow / sweep
     threads cannot interleave SSH I/O on the shared paramiko session.
@@ -125,13 +129,24 @@ def _execute_slurm_cmd(
         # The marker first, whatever the exit code: without it the shell
         # stopped before *cmd* (a failing login file), and the stderr then is
         # not *cmd*'s, so it must not reach the caller as *cmd*'s answer.
-        lines = stdout.split("\n")
-        if marker not in lines:
+        after = _after_last_marker(stdout, marker)
+        if after is None:
             raise RuntimeError(
                 f"Remote {_command_name(cmd)} printed no answer marker line"
             )
-        stdout = "\n".join(lines[lines.index(marker) + 1 :])
+        stdout = after
+        stderr = _after_last_marker(stderr, marker) or ""
     return stdout, stderr, exit_code
+
+
+def _after_last_marker(stream: str, marker: str) -> str | None:
+    """*stream* after its last *marker* line; ``None`` without one. The last:
+    a login file merging stderr into stdout puts both marker lines there."""
+    lines = stream.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i] == marker:
+            return "\n".join(lines[i + 1 :])
+    return None
 
 
 def _command_name(cmd: str) -> str:

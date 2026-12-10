@@ -445,10 +445,12 @@ class SlurmRemoteClient:
         """Execute a SLURM command with proper environment.
 
         ``begin_marker`` (letters and digits) is printed on a line of its own
-        right before *command*, after the login files and the unset loop, so
-        a caller can read only what *command* printed: output of a login
-        file without a final newline would otherwise glue onto its first
-        line. ``printf '\\n%s\\n'`` starts the marker on a new line.
+        on stderr and then on stdout right before *command*, after the login
+        files and the unset loop, so a caller can read only what *command*
+        printed on each stream: output of a login file without a final
+        newline would otherwise glue onto its first line, and a login file's
+        error message would read as *command*'s. ``printf '\\n%s\\n'``
+        starts the marker on a new line.
 
         ``unset_env_prefixes`` is forwarded to :meth:`_get_slurm_env_setup`.
         ``source_secret`` is forwarded to :meth:`_get_slurm_env_setup` so a
@@ -466,7 +468,10 @@ class SlurmRemoteClient:
             unset_env_prefixes=unset_env_prefixes,
         )
         if begin_marker is not None:
-            env_setup = f"{env_setup} && printf '\\n%s\\n' {begin_marker}"
+            env_setup = (
+                f"{env_setup} && printf '\\n%s\\n' {begin_marker} >&2"
+                f" && printf '\\n%s\\n' {begin_marker}"
+            )
 
         if self._slurm_path:
             slurm_commands = [

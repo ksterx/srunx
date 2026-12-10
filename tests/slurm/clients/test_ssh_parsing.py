@@ -1124,11 +1124,13 @@ class TestLoginOutputOverSsh:
         marked: frozenset[str] = frozenset({"squeue", "sacct"}),
         squeue_err: str = "",
         squeue_rc: int = 0,
+        login_err: str = "",
     ) -> SlurmSSHClient:
         """An adapter whose remote shell prints *banner* from the login files,
-        then the marker line (``printf '\\n%s\\n'``) when asked for one and
-        *marked* names the command, then the command's own output.
-        *squeue_err* / *squeue_rc* are what the squeue call ends with."""
+        then the marker line (``printf '\\n%s\\n'``, on stderr and stdout)
+        when asked for one and *marked* names the command, then the command's
+        own output. *squeue_err* / *squeue_rc* are what the squeue call ends
+        with; *login_err* is what the login files print on stderr."""
         from types import SimpleNamespace
 
         def execute(cmd: str, **kw: object) -> tuple[str, str, int]:
@@ -1139,8 +1141,12 @@ class TestLoginOutputOverSsh:
             err, rc = (squeue_err, squeue_rc) if name == "squeue" else ("", 0)
             marker = kw.get("begin_marker")
             if marker is not None and name in marked:
-                return f"{banner}\n{marker}\n{out}", err, rc
-            return f"{banner}{out}", err, rc
+                return (
+                    f"{banner}\n{marker}\n{out}",
+                    f"{login_err}\n{marker}\n{err}",
+                    rc,
+                )
+            return f"{banner}{out}", f"{login_err}{err}", rc
 
         monkeypatch.setattr(
             "srunx.observability.storage.cli_helpers.recorded_array_ids",
@@ -1209,6 +1215,20 @@ class TestLoginOutputOverSsh:
             squeue_rc=1,
         )
         assert adapter.queue_by_ids(["7"])["7"].status == "UNKNOWN"
+
+    def test_login_file_invalid_job_id_before_the_marker_is_not_squeues_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Codex review of #299: only squeue's own stderr (after its marker
+        line) can say ``Invalid job id``."""
+        adapter = self._adapter(
+            monkeypatch,
+            sacct=self.SACCT_7,
+            squeue_err="slurm_load_jobs error: Unable to contact slurm controller",
+            squeue_rc=1,
+            login_err=INVALID_ID,
+        )
+        assert adapter.queue_by_ids(["7"])["7"].status == "RUNNING"
 
     def test_login_file_failing_with_invalid_job_id_is_not_squeues_answer(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1287,7 +1307,8 @@ class TestFullArrayExpressionsOverSsh:
             assert " && export SLURM_BITSTR_LEN='0' && " in cmd
             # The answer marker (#297) sits between the loop and the command.
             assert re.search(
-                r"; done && printf '\\n%s\\n' [0-9a-f]{16} && "
+                r"; done && printf '\\n%s\\n' ([0-9a-f]{16}) >&2 && "
+                r"printf '\\n%s\\n' \1 && "
                 rf"/opt/slurm/bin/{binary} --jobs 123 ",
                 cmd,
             )
@@ -1481,9 +1502,16 @@ class TestOwnClusterStatesInBash:
             sent.append(cmd)
             wrapper = shlex.split(cmd)
             assert wrapper[:3] == ["bash", "-l", "-c"]
+            # ``bash -l`` runs the login files before the command with their
+            # output intact; BASH_ENV does the same for this ``bash -c``.
+            # The command then sources them again itself (stderr discarded).
             done = subprocess.run(
                 [bash, "-c", wrapper[3]],
-                env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(home),
+                    "BASH_ENV": str(home / ".bashrc"),
+                },
                 capture_output=True,
                 text=True,
             )
@@ -1732,6 +1760,64 @@ class TestOwnClusterStatesInBash:
         assert "Unable to contact slurm controller" in str(answer.squeue_error)
         assert EndWatch("7").judge(answer) not in END_STATES
 
+    UNREACHABLE = "slurm_load_jobs error: Unable to contact slurm controller"
+
+    @pytest.mark.parametrize("own_cluster", [True, False], ids=["monitor", "poller"])
+    def test_login_file_printing_invalid_job_id_is_not_squeues_answer(
+        self, cluster, own_cluster: bool
+    ) -> None:
+        """Codex review of #299: a login file's ``Invalid job id`` on stderr
+        while squeue itself failed used to read as "not in the queue", and
+        sacct's old end state then ended (and retried) a running job."""
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(
+            profile=f"echo '{self.INVALID}' >&2\n",
+            squeue_err=self.UNREACHABLE,
+            squeue_rc=1,
+            sacct="7|PREEMPTED|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=own_cluster)
+
+        assert not answer.squeue_answered
+        assert "invalid job id" not in str(answer.squeue_error).lower()
+        assert EndWatch("7").judge(answer) not in END_STATES
+
+    def test_login_file_discarding_stderr_is_no_answer(self, cluster) -> None:
+        """squeue's ``Invalid job id`` cannot be told from a login file's
+        when stderr lost its marker line."""
+        adapter = cluster(
+            profile="exec 2>/dev/null\n",
+            squeue_err=self.INVALID,
+            squeue_rc=1,
+            sacct="7|NODE_FAIL|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+
+    def test_login_file_merging_stderr_into_stdout_still_answers(self, cluster) -> None:
+        adapter = cluster(profile="exec 2>&1\n", squeue=self.RUNNING_7)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "RUNNING"
+        assert set(answer.states) == {"7"}
+
+    def test_invalid_job_id_with_exit_status_zero_is_not_read_from_stderr(
+        self, cluster
+    ) -> None:
+        """squeue exiting 0 answered with its rows; its stderr is not read."""
+        adapter = cluster(squeue=self.RUNNING_7, squeue_err=self.INVALID)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "RUNNING"
+
     @pytest.mark.parametrize(
         "rejection",
         [
@@ -1835,10 +1921,13 @@ class TestOwnClusterStatesInBash:
             assert re.search(r"!\S", cmd) is None
         squeue_cmd = next(c for c in cluster.sent if "squeue --local" in c)
         inner = shlex.split(squeue_cmd)[3]
-        assert re.search(
-            r"printf '\\n%s\\n' [0-9a-f]{16} && \S+/slurm-bin/squeue --local --jobs 7 ",
+        marker = re.search(
+            r"printf '\\n%s\\n' ([0-9a-f]{16}) >&2 && printf '\\n%s\\n' ([0-9a-f]{16}) "
+            r"&& \S+/slurm-bin/squeue --local --jobs 7 ",
             inner,
         )
+        assert marker is not None
+        assert marker.group(1) == marker.group(2)
         assert inner.endswith(
             "; printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
             '"$?" "${SLURM_CLUSTERS-}"'

@@ -671,6 +671,9 @@ class TestUnsetChainInBash:
         after = lines[lines.index(marker) + 1 :]
         assert after[0] == "ran"
         assert not [line for line in after if line.startswith("SQUEUE_STATES=")]
+        # stderr carries the marker line too, so a login file's error
+        # message is not read as the command's.
+        assert marker in done.stderr.split("\n")
 
     def test_loop_and_command_are_joined_with_and(self, client):
         sent: list[str] = []
@@ -712,8 +715,8 @@ class TestUnsetChainInBash:
         )
         inner = shlex.split(sent[0])[3]
         assert inner.endswith(
-            "esac; done && printf '\\n%s\\n' 0123456789abcdef && "
-            "/opt/slurm/bin/squeue --jobs 1"
+            "esac; done && printf '\\n%s\\n' 0123456789abcdef >&2 && "
+            "printf '\\n%s\\n' 0123456789abcdef && /opt/slurm/bin/squeue --jobs 1"
         )
         assert re.search(r"!\S", sent[0]) is None
 
