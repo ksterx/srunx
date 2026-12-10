@@ -20,6 +20,7 @@ from srunx.common.exceptions import (
     SbatchSubmitError,
 )
 from srunx.common.logging import get_logger
+from srunx.common.sbatch_answer import judge_sbatch_answer
 from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 
 if TYPE_CHECKING:
@@ -68,25 +69,6 @@ _EXPORT_REDACT_RE = re.compile(r"(export\s+[A-Za-z_][A-Za-z0-9_]*=')(?:[^']|'\\'
 # sbatch's answer once slurmctld has accepted the job, as a whole stdout line
 # ("on cluster <name>" when the job went to another cluster of a federation).
 _SUBMITTED_LINE_RE = re.compile(r"Submitted batch job (\d+)(?: on cluster \S+)?")
-_SBATCH_ERROR_PREFIX = "sbatch: error:"
-# sbatch errors raised after the request may already have reached slurmctld:
-# the job is often queued although sbatch reports a failure. The last three
-# are errors in slurmctld's reply, so the request itself arrived. "(connect
-# failure)" and "Communication connection failure" are not listed: with those
-# the request never left this host.
-_COMMUNICATION_FAILURES = (
-    "Socket timed out on send/recv operation",
-    "Zero Bytes were transmitted or received",
-    "(send failure)",
-    "(receive failure)",
-    "(shutdown failure)",
-    "Message send failure",
-    "Message receive failure",
-    "Communication shutdown failure",
-    "Protocol authentication error",
-    "Unexpected message received",
-    "Insane message length",
-)
 
 
 def _submitted_job_id(stdout: str) -> str | None:
@@ -100,15 +82,6 @@ def _submitted_job_id(stdout: str) -> str | None:
         if match:
             return match.group(1)
     return None
-
-
-def _last_sbatch_error(text: str) -> str | None:
-    errors = [
-        line.rstrip()
-        for line in text.split("\n")
-        if line.startswith(_SBATCH_ERROR_PREFIX)
-    ]
-    return errors[-1] if errors else None
 
 
 @dataclass(frozen=True)
@@ -699,45 +672,26 @@ class SlurmRemoteClient:
     ) -> str:
         """Judge sbatch's own *stdout*, *stderr* and *exit_code*.
 
-        * A whole ``Submitted batch job <id>`` line on stdout: the job
-          exists, whatever the exit code (sbatch killed by a signal after
-          slurmctld accepted the job exits 137). The id is returned; a
-          non-zero exit is only logged.
-        * Exit 0 without an id, or 128 and above (killed by a signal):
-          :class:`SbatchIndeterminateError`.
-        * Exit 1-127 is a rejection (:class:`SbatchRejectedError`) unless
-          the last ``sbatch: error:`` line is a communication failure after
-          the request may have reached slurmctld (``Socket timed out on
-          send/recv operation`` and the like); a job is often queued then,
-          so that is :class:`SbatchIndeterminateError` too. Earlier error
-          lines ("sleeping and retrying") do not decide.
+        The rule every sbatch route shares
+        (:func:`~srunx.common.sbatch_answer.judge_sbatch_answer`), with the
+        job id on a whole ``Submitted batch job <id>`` stdout line: an id
+        means the job exists whatever the exit code; exit 0 without one, a
+        signal exit (128 and above) or a communication failure after the
+        request may have reached slurmctld is
+        :class:`SbatchIndeterminateError`; any other exit 1-127 is a
+        rejection (:class:`SbatchRejectedError`).
         """
-        job_id = _submitted_job_id(stdout)
-        if job_id is not None:
-            if exit_code != 0:
-                self.logger.warning(
-                    f"sbatch exited {exit_code} after reporting job {job_id}; "
-                    f"the job exists, so it is used. {detail}"
-                )
-            return job_id
-        if exit_code == 0:
-            raise SbatchIndeterminateError(
-                f"sbatch exited 0 without a job id; a job may exist. {detail}"
-            )
-        if exit_code >= 128:
-            raise SbatchIndeterminateError(
-                f"sbatch was killed by signal {exit_code - 128}; a job may exist. "
-                f"{detail}"
-            )
-        last_error = _last_sbatch_error(stderr) or _last_sbatch_error(stdout)
-        if last_error is not None and any(
-            failure in last_error for failure in _COMMUNICATION_FAILURES
-        ):
-            raise SbatchIndeterminateError(
-                f"sbatch lost contact with the controller after sending the job "
-                f"({last_error}); a job may exist. {detail}"
-            )
-        raise SbatchRejectedError(f"sbatch rejected the job. {detail}")
+        job_id = judge_sbatch_answer(
+            _submitted_job_id(stdout),
+            exit_code,
+            detail,
+            stdout=stdout,
+            stderr=stderr,
+            logger=self.logger,
+        )
+        if job_id is None:
+            raise SbatchRejectedError(f"sbatch rejected the job. {detail}")
+        return job_id
 
     def submit_sbatch_file(
         self, script_path: str, job_name: str | None = None, cleanup: bool = True

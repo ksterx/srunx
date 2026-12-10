@@ -75,8 +75,9 @@ def submit_sbatch(
             and ``sbatch`` failures carry ``exit_code=2`` (they exit 2 in
             the CLI); uploaded-script ``sbatch`` and snapshot failures exit 1.
             When ``sbatch`` was sent and a job may exist the message says so,
-            the exit code is 1 on every route and the cause is the
-            ``SbatchIndeterminateError`` (see :func:`sbatch_failure`).
+            the exit code is 1 on every route (local included) and the cause
+            is the ``SbatchIndeterminateError`` (see :func:`sbatch_failure`).
+        subprocess.CalledProcessError: the local ``sbatch`` refused the job.
         SyncNotApprovedError: the first sync to a remote path needs approval
             (propagates unchanged so callers can ask for it).
         TransportError: the transport cannot submit in place.
@@ -107,12 +108,16 @@ def _submit(
 
     if plan.route == "local":
         client = _slurm_local.Slurm(callbacks=list(callbacks))
-        submitted = client.submit(
-            job,
-            template_path=plan.template,
-            verbose=verbose,
-            extra_sbatch_args=extra,
-        )
+        try:
+            submitted = client.submit(
+                job,
+                template_path=plan.template,
+                verbose=verbose,
+                extra_sbatch_args=extra,
+            )
+        except SbatchSubmitError as exc:
+            # A job may exist (#292); a refusal stays ``CalledProcessError``.
+            raise sbatch_failure(exc) from exc
         return _result(submitted, "local")
 
     profile_name = rt.profile_name

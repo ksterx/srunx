@@ -14,7 +14,9 @@ from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from srunx.common.exceptions import SbatchIndeterminateError
 from srunx.common.logging import get_logger
+from srunx.common.sbatch_answer import judge_sbatch_answer
 from srunx.domain import (
     BaseJob,
     Job,
@@ -55,6 +57,11 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _LOCAL_COMMAND_TIMEOUT = 60.0
+
+# ``sbatch --parsable``'s answer once slurmctld has accepted the job, as a
+# whole stdout line (``;<cluster>`` when it went to another cluster of a
+# federation).
+_PARSABLE_LINE_RE = re.compile(r"(\d+)(?:;\S+)?")
 
 
 def run_local_argv(argv: Sequence[str]) -> tuple[str, str, int]:
@@ -133,6 +140,69 @@ def _sbatch_invocation(
     )
 
 
+def _parsable_job_ids(stdout: str) -> list[str]:
+    """The distinct job ids on whole ``<id>`` / ``<id>;<cluster>`` lines of
+    *stdout*, in order."""
+    ids: list[str] = []
+    for line in stdout.split("\n"):
+        match = _PARSABLE_LINE_RE.fullmatch(line.rstrip())
+        if match and match.group(1) not in ids:
+            ids.append(match.group(1))
+    return ids
+
+
+def _run_sbatch(argv: list[str], env: dict[str, str] | None, label: str) -> str:
+    """Run a local ``sbatch --parsable`` and return the job id.
+
+    sbatch's answer is judged by the rule every route shares
+    (:func:`~srunx.common.sbatch_answer.judge_sbatch_answer`). There is no
+    timeout: sbatch retries a busy controller on its own, and a timeout here
+    could only end in "a job may exist".
+
+    Raises:
+        OSError: sbatch could not be started; nothing was submitted.
+        subprocess.CalledProcessError: sbatch refused the job; nothing was
+            submitted.
+        SbatchIndeterminateError: sbatch ran and a job may exist (a signal,
+            exit 0 without an id, a communication failure after sending).
+    """
+    logger.debug("Executing command: {}", " ".join(argv))
+    # errors="replace": undecodable output must not hide a submitted job.
+    result = subprocess.run(
+        argv, capture_output=True, text=True, errors="replace", env=env
+    )
+    stdout, stderr, returncode = result.stdout, result.stderr, result.returncode
+    detail = f"stdout: {stdout}, stderr: {stderr}, exit_code: {returncode}"
+    ids = _parsable_job_ids(stdout)
+    if len(ids) > 1:
+        # Something besides sbatch (a site wrapper) printed a number too, so
+        # no line can be trusted to be the job.
+        raise SbatchIndeterminateError(
+            f"sbatch printed more than one job id ({', '.join(ids)}); a job may "
+            f"exist. {detail}"
+        )
+    # SbatchIndeterminateError propagates unlogged, as on the SSH paths: its
+    # message already carries sbatch's answer.
+    job_id = judge_sbatch_answer(
+        ids[0] if ids else None,
+        returncode,
+        detail,
+        stdout=stdout,
+        stderr=stderr,
+        logger=logger,
+    )
+    if job_id is None:
+        logger.error("Failed to submit job '{}'", label)
+        logger.error("Command: {}", " ".join(argv))
+        logger.error("Return code: {}", returncode)
+        logger.error("Stdout: {}", stdout)
+        logger.error("Stderr: {}", stderr)
+        raise subprocess.CalledProcessError(
+            returncode, argv, output=stdout, stderr=stderr
+        )
+    return normalize_job_id(job_id)
+
+
 class LocalClient:
     """Client for interacting with the local SLURM workload manager."""
 
@@ -208,11 +278,13 @@ class LocalClient:
             Job instance with updated job_id and status.
 
         Raises:
-            subprocess.CalledProcessError: If job submission fails.
+            subprocess.CalledProcessError: sbatch refused the job.
+            SbatchIndeterminateError: sbatch ran and a job may exist; do not
+                simply submit again.
+            OSError: sbatch could not be started.
         """
         del submission_context  # unused on the local path (see docstring)
         del inject_job_name  # unused on the local path (see docstring)
-        result = None
 
         if isinstance(job, Job):
             template = template_path or self.default_template
@@ -237,23 +309,7 @@ class LocalClient:
                 if job.environment.container:
                     logger.debug(f"Using container: {job.environment.container}")
 
-                logger.debug(f"Executing command: {' '.join(sbatch_cmd)}")
-
-                try:
-                    result = subprocess.run(
-                        sbatch_cmd,
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                        env=proc_env,
-                    )
-                except subprocess.CalledProcessError as e:
-                    logger.error(f"Failed to submit job '{job.name}': {e}")
-                    logger.error(f"Command: {' '.join(e.cmd)}")
-                    logger.error(f"Return code: {e.returncode}")
-                    logger.error(f"Stdout: {e.stdout}")
-                    logger.error(f"Stderr: {e.stderr}")
-                    raise
+                job_id = _run_sbatch(sbatch_cmd, proc_env, job.name)
 
         elif isinstance(job, ShellJob):
             with tempfile.TemporaryDirectory() as temp_dir:
@@ -268,33 +324,11 @@ class LocalClient:
                     extra_sbatch_args,
                     job.script_args,
                 )
-                try:
-                    result = subprocess.run(
-                        sbatch_cmd,
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                        env=proc_env,
-                    )
-                except subprocess.CalledProcessError as e:
-                    logger.error(f"Failed to submit job '{job.script_path}': {e}")
-                    logger.error(f"Command: {' '.join(e.cmd)}")
-                    logger.error(f"Return code: {e.returncode}")
-                    logger.error(f"Stdout: {e.stdout}")
-                    logger.error(f"Stderr: {e.stderr}")
-                    raise
+                job_id = _run_sbatch(sbatch_cmd, proc_env, job.script_path)
 
         else:
             raise ValueError("Either 'command' or 'path' must be set")
 
-        if result is None:
-            render_job_script(template, job, output_dir=None, verbose=verbose)
-            raise RuntimeError(
-                f"Failed to submit job '{job.name}': No result from subprocess"
-            )
-
-        # --parsable outputs "job_id" or "job_id;cluster_name"
-        job_id = normalize_job_id(result.stdout.strip().split(";")[0])
         job.job_id = job_id
         job.status = JobStatus.PENDING
 
