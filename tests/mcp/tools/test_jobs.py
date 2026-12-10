@@ -1160,7 +1160,7 @@ def _patch_logs(rt, runner):
         patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt))
     )
     stack.enter_context(
-        patch("srunx.mcp.tools.jobs.slurm_runner_for", lambda _rt: runner)
+        patch("srunx.mcp.tools.jobs.slurm_runner_for", lambda _rt, **_kw: runner)
     )
     return stack
 
@@ -1379,6 +1379,37 @@ class TestGetJobLogsNotFound:
             r = get_job_logs(job_id="55", cluster="prod")
         assert r["error_code"] == "log_not_found"
         assert r["tried"][-1] == "pattern: no match in /home/alice"
+
+    def test_ssh_searches_get_the_long_command_timeout(self, monkeypatch):
+        """``find ... -exec ls -t {} +`` prints nothing until it ends, so a home
+        search longer than the command timeout must not end the connection
+        (``unavailable``); CLI and Web give it ``long_command_timeout`` too."""
+        import shlex
+
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT
+
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        rt = _make_rt("ssh")
+        rt.job_ops.long_command_timeout = 600.0
+        calls: list[tuple[str, float | None]] = []
+
+        def run_slurm_command(cmd, *, timeout=None):
+            argv = shlex.split(cmd)
+            if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
+                calls.append(("home", timeout))
+                return f"srunx-home-{argv[4]}=/home/alice\n", "", 0
+            if argv[:3] == ["sh", "-c", _FIND_SCRIPT]:
+                calls.append(("find", timeout))
+            else:
+                calls.append((argv[0], timeout))
+            return "", "", 1
+
+        rt.job_ops.run_slurm_command = run_slurm_command
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["error_code"] == "log_not_found", r
+        assert ("find", 600.0) in calls
+        assert all((t == 600.0) == (k == "find") for k, t in calls), calls
 
     def test_unreachable_cluster_is_unavailable_not_not_found(self):
         from srunx.common.exceptions import SSHConnectError

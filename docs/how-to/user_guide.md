@@ -629,9 +629,10 @@ cluster cannot be reached it reports the connection error and exits 1.
 `srunx tail --follow` polls every `--interval` seconds (default 2). When the
 log becomes shorter than what was already shown (a requeued job rewrote it),
 also while it was being read, a notice is printed and the log is shown again
-from its start. Like `tail -f`, srunx notices a rewrite only by the smaller
-size: a log that was rewritten and has grown past the shown part again before
-the next poll is not noticed. On a local cluster it stops once the job has
+from its start (from its last lines when that happens during the first read).
+Like `tail -f`, srunx notices a rewrite only by the smaller size: a log that
+was rewritten and has grown past the shown part again before the next poll is
+not noticed. On a local cluster it stops once the job has
 finished; over SSH it keeps polling until Ctrl+C, like `tail -f`.
 
 Over SSH the log lookup and reads also work when your login shell on the

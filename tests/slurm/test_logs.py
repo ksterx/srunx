@@ -1796,6 +1796,74 @@ class TestFileShrunkDuringTheRead:
         r = read_log(str(f), _never, local=True, tail_lines=5, max_bytes=cap)
         assert (r.content, r.next_offset, r.size, r.reset) == ("abc", 3, 3, True)
 
+    # Cut again while it was read the second time: nothing was read from a
+    # known start, so the next read starts over at 0 (as over SSH). An offset
+    # left at the second window's start (70 below) skips the new log's first
+    # bytes once it grows past it.
+
+    @pytest.mark.parametrize("cap", [1 << 20, 10])
+    @pytest.mark.parametrize("tail_lines", [None, 5])
+    def test_local_read_cut_twice_starts_over(
+        self, tmp_path, monkeypatch, cap, tail_lines
+    ):
+        from types import SimpleNamespace
+
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("abc")
+        real = os.fstat
+        sizes = iter([100, 80])  # measured before each cut; the file has 3 bytes
+
+        def fstat(fd):
+            st = real(fd)
+            size = next(sizes, st.st_size)
+            return SimpleNamespace(st_size=size, st_mode=st.st_mode, st_uid=st.st_uid)
+
+        monkeypatch.setattr("srunx.slurm.logs.os.fstat", fstat)
+        r = read_log(str(f), _never, local=True, tail_lines=tail_lines, max_bytes=cap)
+        assert (r.content, r.next_offset, r.truncated, r.size, r.reset) == (
+            "",
+            0,
+            True,
+            3,
+            True,
+        )
+
+
+class TestLogCutToEmpty:
+    """An empty log behind a forward offset was rewritten, on both transports."""
+
+    @pytest.mark.parametrize("local", [True, False])
+    def test_offset_past_an_empty_log_restarts(self, tmp_path, local):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("")
+        r = read_log(str(f), _local_runner(), offset=10, local=local)
+        assert (r.content, r.next_offset, r.size, r.reset) == ("", 0, 0, True)
+
+    @pytest.mark.parametrize("local", [True, False])
+    @pytest.mark.parametrize("tail_lines", [None, 5])
+    def test_empty_log_from_its_start_is_not_a_restart(
+        self, tmp_path, local, tail_lines
+    ):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("")
+        r = read_log(str(f), _local_runner(), tail_lines=tail_lines, local=local)
+        assert (r.content, r.next_offset, r.size, r.reset) == ("", 0, 0, False)
+
+    def test_local_follow_reports_the_restart(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        f = tmp_path / "a.out"
+        f.write_text("")
+        loc = _located(str(f), None)
+        chunk = read_job_logs("55", _never, local=True, stdout_offset=10, location=loc)
+        assert (chunk.stdout, chunk.stdout_offset, chunk.restarted) == ("", 0, True)
+
 
 class TestSlurmAnswersAfterUnfinishedLoginOutput:
     """Login output without a final newline glues to the first answer line."""

@@ -223,9 +223,10 @@ task 4 as pending) is `log_not_found` with `task 123_4 has not started` in
 older data was left out (tail read). An empty log file is a success with
 `empty: true`. When a log is shorter than the `offset` passed (a requeued job
 rewrote it), or became shorter while it was read (tail reads too), it is read
-again and the stream has `restarted: true`. A rewrite is noticed only by the
-smaller size: a log rewritten and grown past `offset` again between two calls
-is not (as with `tail -f`).
+again (a tail read returns the new log's last lines) and the stream has
+`restarted: true`. A rewrite is noticed only by the smaller size: a log
+rewritten and grown past `offset` again between two calls is not (as with
+`tail -f`).
 
 **Errors:** `log_not_found` (with `tried`, the sources consulted),
 `log_unreadable` (with `path`, e.g. the job is still pending), `usage_error`

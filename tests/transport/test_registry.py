@@ -620,6 +620,26 @@ class TestSlurmRunnerFor:
         (cmd,), _ = handle.job_ops.run_slurm_command.call_args
         assert cmd == "tail -c 5 -- '/w/a b; $(touch x).out'"
 
+    def test_ssh_long_running_runner_gets_the_long_command_timeout(self):
+        from srunx.transport import slurm_runner_for
+
+        handle = _fake_ssh_handle("foo")
+        handle.job_ops.long_command_timeout = 600.0
+        handle.job_ops.run_slurm_command.return_value = ("", "", 0)
+        rt = ResolvedTransport(label="foo", source="--cluster", handle=handle)
+        slurm_runner_for(rt)(["scontrol", "show", "job", "5"])
+        assert handle.job_ops.run_slurm_command.call_args.kwargs == {}
+        slurm_runner_for(rt, long_running=True)(["find", "/home/a"])
+        assert handle.job_ops.run_slurm_command.call_args.kwargs == {"timeout": 600.0}
+
+    def test_local_long_running_runner_is_the_local_runner(self):
+        from srunx.slurm.clients.local import run_local_argv
+        from srunx.transport import slurm_runner_for
+
+        _write_user(CLUSTERS)
+        with resolve_transport(cluster="local", banner=False) as rt:
+            assert slurm_runner_for(rt, long_running=True) is run_local_argv
+
     def test_ssh_maps_paramiko_errors(self):
         """A raw paramiko error is a transport error, not a failed command (#272)."""
         import paramiko

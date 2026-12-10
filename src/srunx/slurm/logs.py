@@ -43,7 +43,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import BinaryIO, Literal
 
 from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
@@ -927,6 +927,12 @@ def _split_lines(text: str) -> list[str]:
     return out
 
 
+def _cut_twice(f: BinaryIO) -> LogRead:
+    """Cut again while it was read the second time: nothing was read from a
+    known start, so the next read starts over at 0 (as over SSH)."""
+    return LogRead("", 0, True, os.fstat(f.fileno()).st_size, True)
+
+
 def _read_local(
     path: str, *, offset: int, max_bytes: int, tail_lines: int | None, owned: bool
 ) -> LogRead:
@@ -945,7 +951,9 @@ def _read_local(
                 raise LogUnreadableError(path, _NOT_YOURS)
             size = st.st_size
             if size == 0:
-                return LogRead("", 0, False, 0)
+                # Shorter than a forward offset: rewritten, as over SSH. No
+                # seek here, so an empty FIFO is not an error.
+                return LogRead("", 0, False, 0, tail_lines is None and offset > 0)
             if tail_lines is not None:
                 # Bounded to the measured size: bytes appended since belong
                 # to the next call (next_offset is ``size``).
@@ -959,6 +967,8 @@ def _read_local(
                     want = min(max_bytes, size)
                     f.seek(size - want)
                     data = f.read(want)
+                    if len(data) < want:
+                        return _cut_twice(f)
                     reset = True
                 text = data.decode("utf-8", "replace")
                 cut = size > max_bytes
@@ -978,8 +988,11 @@ def _read_local(
             if len(data) < want:
                 # Cut while it was read (rewritten): the new file from the start.
                 size = os.fstat(f.fileno()).st_size
+                want = min(max_bytes, size)
                 f.seek(0)
-                data = f.read(min(max_bytes, size))
+                data = f.read(want)
+                if len(data) < want:
+                    return _cut_twice(f)
                 offset, reset = 0, True
             next_offset = offset + len(data)
             return LogRead(
@@ -1011,8 +1024,10 @@ def read_log(
     *offset* onward are returned; when the file is shorter than *offset* it
     was rewritten (a requeued job), so it is read from the start and
     ``reset`` is true. A file that became shorter than the window while it
-    was read (forward or tail) is read once more, also with ``reset`` true,
-    so ``next_offset`` never points past what was read. A rewrite is seen
+    was read is read once more (forward: from its start; tail: its last
+    lines), also with ``reset`` true, so ``next_offset`` never points past
+    what was read; if it is cut again during that read, the content is empty
+    and ``next_offset`` is 0, so the next read starts over. A rewrite is seen
     only by that size, as with ``tail -f``: one that grew past the window
     again before it was measured is not. ``truncated`` is true when more
     data remains (forward read) or was dropped (tail read). Offsets and caps
@@ -1063,9 +1078,10 @@ def read_log(
     if w.cut:
         # Rewritten while it was read: what arrived may be short or mixed,
         # and the old size must not become the next offset. The new file is
-        # read again (a forward read from its start).
+        # read again: a forward read from its start, a tail read at its end.
         w, reset = window(tail=tail, offset=0), True
         if w.cut:
+            # Cut again: nothing was read from a known start; start over at 0.
             return LogRead("", 0, True, w.size_after, True)
 
     if tail_lines is not None:

@@ -639,8 +639,9 @@ def get_job_logs(
     reads forward from the start. ``truncated`` tells you more data exists
     (forward read) or older data was left out (tail read). A log shorter
     than its offset, or one that became shorter while it was read, was
-    rewritten (e.g. a requeued job): it is read from the start and the
-    stream has ``restarted: true``.
+    rewritten (e.g. a requeued job): the stream has ``restarted: true`` and
+    holds the new log's start (forward read) or its last lines (tail read);
+    keep passing ``next_offset`` back as usual.
 
     Errors: ``log_not_found`` (with ``tried``, the sources consulted),
     ``log_unreadable`` (with ``path``), ``usage_error``. An empty log file is
@@ -668,6 +669,9 @@ def get_job_logs(
                 run,
                 job_name=job_name,
                 search_dirs=default_search_dirs(rt.transport_type),
+                # A ``find`` prints nothing until it ends; a deep home search
+                # gets the long timeout, as on the CLI and Web.
+                find_run_cmd=slurm_runner_for(rt, long_running=True),
             )
             wanted = ("stdout", "stderr") if stream == "both" else (stream,)
             paths = {"stdout": loc.stdout, "stderr": loc.stderr}
@@ -717,7 +721,7 @@ def get_job_logs(
                     "empty": read.size == 0,
                 }
                 if read.reset:
-                    # Rewritten (e.g. requeued): read from the start.
+                    # Rewritten (e.g. requeued): the new log was read instead.
                     result[name]["restarted"] = True
             return ok(**result)
     except Exception as e:

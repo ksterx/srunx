@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rich.console import Console
 
@@ -767,6 +767,8 @@ def resolve_transport(
 
 def slurm_runner_for(
     rt: ResolvedTransport,
+    *,
+    long_running: bool = False,
 ) -> Callable[[Sequence[str]], tuple[str, str, int]]:
     """An argv runner for SLURM and file commands on *rt*'s machine.
 
@@ -776,20 +778,29 @@ def slurm_runner_for(
     Returns ``(stdout, stderr, exit code)``; a command that cannot be started
     is exit code 127 rather than an exception. Over SSH a lost connection is
     raised as a :class:`TransportError`.
+
+    ``long_running=True`` gives the SSH runner the adapter's
+    ``long_command_timeout``, for commands that can stay silent for minutes
+    (the log searches' ``find``); the local runner is unchanged.
     """
     if rt.transport_type == "ssh":
-        run_slurm = getattr(rt.job_ops, "run_slurm_command", None)
-        if not callable(run_slurm):
+        found = getattr(rt.job_ops, "run_slurm_command", None)
+        if not callable(found):
             raise TransportError(
                 f"Cluster {rt.label!r} has no SLURM command runner over SSH"
             )
+        run_slurm = cast(Callable[..., tuple[str, str, int]], found)
+        timeout = (
+            getattr(rt.job_ops, "long_command_timeout", None) if long_running else None
+        )
+        options = {} if timeout is None else {"timeout": timeout}
 
         from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
 
         def ssh_run(argv: Sequence[str]) -> tuple[str, str, int]:
             # A dropped connection must not read as a failed command (#272).
             with ssh_transport_errors():
-                return run_slurm(shlex.join(argv))  # type: ignore[no-any-return]
+                return run_slurm(shlex.join(argv), **options)
 
         return ssh_run
 
