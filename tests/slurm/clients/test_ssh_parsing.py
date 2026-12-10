@@ -20,6 +20,7 @@ from srunx.slurm.clients._ssh_helpers import (
 )
 from srunx.slurm.clients.ssh import SlurmSSHClient
 from srunx.slurm.parsing import GPU_TRES_RE
+from srunx.slurm.protocols import QueueAnswer
 
 # ── Input Validation ──────────────────────────────
 
@@ -867,6 +868,62 @@ class TestArrayJobIds:
         with pytest.raises(TransportTimeoutError):
             adapter.query_states(["7"])
 
+    @staticmethod
+    def _monitor_query(
+        monkeypatch: pytest.MonkeyPatch, scontrol: str | None
+    ) -> QueueAnswer:
+        """The monitor's query where squeue answered without a row and sacct
+        times out; scontrol prints *scontrol* or (``None``) times out too."""
+        from srunx.common.exceptions import TransportTimeoutError
+
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
+            if cmd.startswith("scontrol") and scontrol is not None:
+                return scontrol
+            raise TransportTimeoutError("dgx: no output for 60 s")
+
+        monkeypatch.setattr(
+            "srunx.slurm.clients._ssh_queries._own_cluster_squeue",
+            lambda _client, _ids: "",
+        )
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        return adapter.query_states(["7"], own_cluster=True)
+
+    def test_monitor_sacct_timeout_still_asks_scontrol(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Codex final review of #299: a sacct that timed out on every poll
+        used to raise past the monitor's judgement, so its 1 hour limit
+        never applied and the monitor never ended."""
+        from srunx.slurm.monitor import EndWatch
+
+        answer = self._monitor_query(
+            monkeypatch, "JobId=7 JobName=x JobState=FAILED ExitCode=1:0\n"
+        )
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "FAILED"
+        assert answer.accounting_error is not None
+        assert "no output for 60 s" in answer.accounting_error
+        assert EndWatch("7").judge(answer) == "FAILED"
+
+    def test_monitor_sacct_and_scontrol_timeouts_end_after_an_hour(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.slurm.monitor import EndWatch
+
+        answer = self._monitor_query(monkeypatch, None)
+
+        assert answer.squeue_answered
+        assert answer.states == {}
+        assert answer.unseen == {"7"}
+        assert "no output for 60 s" in (answer.accounting_error or "")
+        now = [0.0]
+        watch = EndWatch("7", clock=lambda: now[0])
+        assert watch.judge(answer) is None
+        now[0] = 3600.0
+        assert watch.judge(answer) == "NOT_FOUND"
+
     def test_strict_invalid_job_id_is_no_rows(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1532,12 +1589,23 @@ class TestScontrolProbeOfAnArray:
         ],
         ids=["two-tasks", "one-task-left"],
     )
-    def test_ended_array_records_do_not_answer(
+    def test_ended_array_records_are_unknown_and_unseen(
         self, monkeypatch: pytest.MonkeyPatch, scontrol: str
     ) -> None:
         """Re-review of #299: records of ended tasks do not say how the
-        array ended (purged tasks are missing); the array is unseen."""
-        assert self._states(monkeypatch, "123", scontrol) == {}
+        array ended (purged tasks are missing). Callers still get UNKNOWN
+        (scontrol knows the job); for the monitors the array is unseen."""
+        assert self._states(monkeypatch, "123", scontrol) == {"123": "UNKNOWN"}
+        answer = object.__new__(SlurmSSHClient).query_states(["123"])
+        assert answer.unseen == {"123"}
+
+    def test_a_plain_record_is_not_unseen(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scontrol = "JobId=7 JobName=x JobState=COMPLETED ExitCode=0:0\n"
+        assert self._states(monkeypatch, "7", scontrol) == {"7": "COMPLETED"}
+        answer = object.__new__(SlurmSSHClient).query_states(["7"])
+        assert answer.unseen == frozenset()
 
     def test_several_records_are_unknown(self, monkeypatch: pytest.MonkeyPatch) -> None:
         scontrol = "JobId=7 JobState=FAILED\n\nJobId=8 JobState=RUNNING\n"
@@ -2163,7 +2231,8 @@ class TestOwnClusterStatesInBash:
         """Re-review of #299: squeue lists no task, sacct cannot answer and
         scontrol still has some ended tasks. Purged tasks are missing from
         those records, so the worst one is not the array's end state: the
-        array counts as unknown to every command and ends NOT_FOUND."""
+        monitor counts the array as unknown to every command and ends it
+        NOT_FOUND, while other callers get UNKNOWN."""
         from srunx.slurm.monitor import EndWatch
 
         adapter = cluster(
@@ -2176,7 +2245,7 @@ class TestOwnClusterStatesInBash:
         answer = adapter.query_states(["123"], own_cluster=True)
 
         assert answer.squeue_answered
-        assert "123" not in answer.states
+        assert answer.states["123"].status == "UNKNOWN"
         assert answer.unseen == {"123"}
         assert answer.accounting_error is not None
         assert self.DISABLED in answer.accounting_error

@@ -1235,6 +1235,53 @@ class TestLocalMonitor:
         assert error is None
         assert job.status.value == "UNKNOWN"
 
+    ENDED_ARRAY = (
+        "JobId=124 ArrayJobId=123 ArrayTaskId=1 JobName=a\n   JobState=COMPLETED "
+        "Reason=None\n\nJobId=123 ArrayJobId=123 ArrayTaskId=0 JobName=a\n"
+        "   JobState=FAILED Reason=None\n\n"
+    )
+
+    @pytest.mark.parametrize(
+        "sacct_err",
+        [
+            "Slurm accounting storage is disabled",
+            "sacct: error: Problem talking to the database: Connection refused",
+        ],
+    )
+    def test_status_of_an_ended_array_known_to_scontrol_is_unknown(
+        self, monkeypatch: pytest.MonkeyPatch, sacct_err: str
+    ) -> None:
+        """Final review of #299: scontrol still knows the array, so status()
+        is UNKNOWN, not JobNotFoundError (MCP: not_found)."""
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: set(),
+        )
+        cluster = _LocalCluster(
+            {"sacct_rc": 1, "sacct_err": sacct_err, "scontrol": self.ENDED_ARRAY}
+        )
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=cluster):
+            client = LocalClient(sink=MagicMock())
+            assert client.queue_by_ids(["123"])["123"].status == "UNKNOWN"
+            assert client.status("123").status.value == "UNKNOWN"
+            assert client.query_states(["123"]).unseen == {"123"}
+
+    def test_ended_array_without_accounting_ends_as_not_found(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("srunx.slurm.monitor.NOT_FOUND_AFTER", 0.0)
+        cluster = _LocalCluster(
+            _queued("RUNNING", "123"),
+            {
+                "sacct_rc": 1,
+                "sacct_err": "Slurm accounting storage is disabled",
+                "scontrol": self.ENDED_ARRAY,
+            },
+        )
+        job, _sink, error = self._monitor(cluster, "123")
+        assert error is None
+        assert job.status.value == "UNKNOWN"
+
     def test_scontrol_answers_while_accounting_is_down(self) -> None:
         cluster = _LocalCluster(
             _queued("RUNNING"),

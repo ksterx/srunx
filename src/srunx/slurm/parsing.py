@@ -241,8 +241,9 @@ def scontrol_job_snapshot(job_id: str, output: str) -> JobSnapshot | None:
     It counts only as the job's own record: several records, or for a bare
     id an array's (``ArrayJobId=<job_id>``: the array, or its one remaining
     task), are ``UNKNOWN``, because the first ``JobState=`` is then one
-    task's. An array whose records have all ended is ``None`` (see
-    :func:`scontrol_array_ended`). A task id's record is its own. The
+    task's (also when they have all ended: :func:`scontrol_array_ended`
+    tells the monitors' query to count such an array as unseen). A task
+    id's record is its own. The
     records of a heterogeneous job's components (each ``HetJobId=<job_id>``)
     are that job's, folded as its ``squeue`` / ``sacct`` rows are (see
     :func:`~srunx.slurm.array_state.aggregate_parent_state`).
@@ -256,8 +257,6 @@ def scontrol_job_snapshot(job_id: str, output: str) -> JobSnapshot | None:
         het = _het_records_state(job_id, output)
         if het is not None:
             return het
-        if scontrol_array_ended(job_id, output):
-            return None
     if output.count("JobState=") != 1 or (
         array_task(job_id) is None
         and re.search(rf"\bArrayJobId={re.escape(job_id)}\b", output) is not None
@@ -272,8 +271,10 @@ def scontrol_array_ended(job_id: str, output: str) -> bool:
 
     The controller drops each task's record ``MinJobAge`` after it ended, so
     the records left do not say how the array ended (the worst task may be
-    gone): only that it did. The monitors then count the array as unknown
-    to every command, which ends it as ``NOT_FOUND`` (#299).
+    gone): only that it did. Such a record still answers ``UNKNOWN`` (see
+    :func:`scontrol_job_snapshot`), but the clients' query leaves the id in
+    :attr:`~srunx.slurm.protocols.QueueAnswer.unseen`, so the monitors end
+    it as ``NOT_FOUND`` (#299).
     """
     from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
     from srunx.ssh.core.utils import parse_scontrol_job_state

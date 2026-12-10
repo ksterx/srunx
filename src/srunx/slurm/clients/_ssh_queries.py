@@ -325,7 +325,11 @@ def query_states(
     theirs then becomes ``accounting_error`` instead of hiding the refusal.
     """
     from srunx.slurm.array_state import resolve_queue_by_ids
-    from srunx.slurm.parsing import is_invalid_job_id_error, scontrol_job_snapshot
+    from srunx.slurm.parsing import (
+        is_invalid_job_id_error,
+        scontrol_array_ended,
+        scontrol_job_snapshot,
+    )
 
     if not job_ids:
         return QueueAnswer(
@@ -400,8 +404,15 @@ def query_states(
                 unset_env_prefixes=QUERY_ENV_PREFIXES,
                 after_marker=True,
             )
-        except TransportConnectionError:
-            raise
+        except TransportError as exc:
+            # The monitor's query got here only with squeue's answer, and
+            # its judgement must run: a sacct timing out on every poll then
+            # counts as no accounting (bounded by the monitor), not as a
+            # missed poll forever. The poller misses the cycle.
+            if not own_cluster:
+                raise
+            accounting_down.append(f"sacct: {exc}")
+            return None
         except RuntimeError as exc:
             accounting_down.append(str(exc))
             return None
@@ -417,19 +428,25 @@ def query_states(
     # runs every 15s and the missing set is only the final-transition
     # tail, not the full active set.
     probed: set[str] = set()
+    # Arrays whose records have all ended: answered UNKNOWN, still unseen.
+    ended_arrays: set[str] = set()
 
     def probe(jid: str) -> JobSnapshot | None:
         try:
             scontrol_out = _run_slurm_cmd(
                 client, f"scontrol show job {shlex.quote(jid)} 2>/dev/null"
             )
-        except TransportConnectionError:
-            raise
+        except TransportError:
+            if not own_cluster:
+                raise
+            return None  # as sacct's above: no record this poll
         except RuntimeError:
             return None
         snapshot = scontrol_job_snapshot(jid, scontrol_out)
         if snapshot is not None:
             probed.add(jid)
+            if scontrol_array_ended(jid, scontrol_out):
+                ended_arrays.add(jid)
         return snapshot
 
     try:
@@ -479,7 +496,7 @@ def query_states(
         unseen=ids_without_rows(
             ids,
             [rid for rid, _ in (*squeue_rows, *accounting_rows)],
-            records=probed,
+            records=probed - ended_arrays,
             unreadable=unreadable,
         ),
     )

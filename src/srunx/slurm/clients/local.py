@@ -752,6 +752,7 @@ class LocalClient:
             parse_sacct_status_rows,
             parse_squeue_status_rows,
             query_env,
+            scontrol_array_ended,
             scontrol_job_snapshot,
             squeue_rejected_local,
         )
@@ -892,6 +893,8 @@ class LocalClient:
             return rows
 
         probed: set[str] = set()
+        # Arrays whose records have all ended: answered UNKNOWN, still unseen.
+        ended_arrays: set[str] = set()
 
         def probe(jid: str) -> JobSnapshot | None:
             # Last resort, e.g. while slurmdbd is down (best effort).
@@ -910,6 +913,8 @@ class LocalClient:
             snapshot = scontrol_job_snapshot(jid, res.stdout or "")
             if snapshot is not None:
                 probed.add(jid)
+                if scontrol_array_ended(jid, res.stdout or ""):
+                    ended_arrays.add(jid)
             return snapshot
 
         recorded = recorded_array_ids(
@@ -942,7 +947,7 @@ class LocalClient:
             unseen=ids_without_rows(
                 ids,
                 [rid for rid, _ in (*squeue_rows, *accounting_rows)],
-                records=probed,
+                records=probed - ended_arrays,
                 unreadable=unreadable,
             ),
         )

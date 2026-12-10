@@ -280,13 +280,14 @@ class TestScontrolJobSnapshot:
         )
         assert snap is not None and snap.status == "UNKNOWN"
 
-    def test_an_arrays_ended_records_do_not_answer_for_the_array_id(self) -> None:
+    def test_an_arrays_ended_records_are_unknown_for_the_array_id(self) -> None:
         """Re-review of #299: the worst task's record may be gone already, so
-        the ones left do not name the array's end state."""
+        the ones left do not name the array's end state; scontrol still
+        knows the job (status() must not call it not found)."""
         snap = parsing.scontrol_job_snapshot(
             "123", "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED\n"
         )
-        assert snap is None
+        assert snap is not None and snap.status == "UNKNOWN"
 
     def test_a_tasks_record_answers_for_the_task(self) -> None:
         snap = parsing.scontrol_job_snapshot(
