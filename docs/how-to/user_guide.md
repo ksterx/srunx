@@ -544,17 +544,28 @@ srunx config delete command_timeout --cluster gpu   # back to the default
 rsync, `git push` for snapshots and the snapshot scripts run through the
 OpenSSH client and keep their own timeouts.
 
-srunx judges what `sbatch` answered the same way on every path. A
-`Submitted batch job <id>` line means the job exists, even when `sbatch`
-exited non-zero (for example killed after the controller accepted the job).
-A non-zero exit with an `sbatch: error:` line is a rejection. In every other
-case (the answer never came back, a bare non-zero exit, exit 0 without a job
-id) srunx cannot tell whether the job was queued. It reports the submission
-outcome as unknown instead of a rejection, `srunx sbatch` exits 1, and a
-workflow does not retry that job: check `srunx squeue` before you submit it
-again. A job that is already running is not resubmitted when the cluster
-stops answering: the workflow keeps polling its state until the cluster
-answers again.
+srunx judges what `sbatch` answered the same way on every path, looking only
+at `sbatch`'s own output and exit code (login-script output does not count):
+
+- A `Submitted batch job <id>` line means the job exists, even when `sbatch`
+  exited non-zero (for example killed after the controller accepted the job)
+  or its exit status was lost.
+- If `sbatch` never started (the environment setup or the change to the
+  submit directory failed, or `sbatch` was not found), nothing was submitted
+  and the submission fails as usual.
+- A non-zero exit below 128 without a job id is a rejection, unless the last
+  `sbatch: error:` line says the connection to the controller failed after the
+  job was sent (for example `Socket timed out on send/recv operation`). The
+  controller often queued the job in that case.
+- In every other case (the answer never came back, `sbatch` was killed by a
+  signal, exit 0 without a job id, or such a connection failure) srunx cannot
+  tell whether the job was queued. It reports the submission outcome as
+  unknown instead of a rejection, `srunx sbatch` exits 1, and a workflow does
+  not retry that job: check `srunx squeue` before you submit it again.
+
+A job that is already running is not resubmitted when the cluster stops
+answering: the workflow keeps polling its state until the cluster answers
+again.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.
