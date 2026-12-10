@@ -98,9 +98,10 @@ SBATCH_OPTIONS: dict[str, tuple[str | None, bool]] = {
 # long -> short | None. Rejected outright by validate_passthrough_args (R2.5).
 #
 # Every entry breaks srunx's reading of the submission result. That matters
-# more than it sounds: the local path parses the job ID with
-# ``int(stdout.split(";")[0])`` and the SSH paths with
-# ``re.search(r"Submitted batch job (\d+)")``. When either fails on a job
+# more than it sounds: the local path parses the job ID from ``--parsable``
+# output (``stdout.split(";")[0]``) and the SSH paths from a whole
+# ``Submitted batch job N`` line (``_submitted_job_id`` in
+# ``srunx.ssh.core.slurm``). When either fails on a job
 # that *was* submitted, srunx reports a failure the user then retries —
 # double-submitting to the cluster.
 #
