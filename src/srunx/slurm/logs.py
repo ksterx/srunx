@@ -15,11 +15,15 @@ All take a :data:`RunCmd`: a callable that runs an argv list and returns
 ``(stdout, stderr, exit_code)``. The local runner passes the argv to
 ``subprocess`` without a shell and the SSH runner joins it with
 ``shlex.quote``, so a path that came from another user's job record is never
-interpreted by a shell. Over SSH every command runs in a login shell whose
-profile may print on stdout, so the searches, the ``$HOME`` lookup and every
-read print marker lines carrying a token new for each call, and only the
-output after (and, for reads, before) them is used; SLURM answers are parsed
-record by record and ignore lines that are not one. A runner that raises
+interpreted by a shell. Over SSH every command is handed to the account's
+login shell, which may be csh / tcsh: those cannot carry a newline through
+quotes and expand ``!`` followed by a character as a history event even in
+``-c`` mode. So the scripts are single lines without such a ``!``, and paths
+and names travel escaped (see :func:`_wire`). A login profile may also print
+on stdout, so the searches, the ``$HOME`` lookup and every read print marker
+lines carrying a token new for each call, and only the output after (and,
+for reads, before) them is used; SLURM answers are parsed record by record
+and ignore lines that are not one. A runner that raises
 :class:`~srunx.common.exceptions.TransportError` means the cluster gave no
 answer; that error propagates instead of being reported as a missing or
 unreadable log.
@@ -33,6 +37,7 @@ import fnmatch
 import os
 import re
 import secrets
+import stat
 import sys
 import threading
 from collections import OrderedDict
@@ -80,6 +85,15 @@ class LogLocation:
     stderr: str | None
     source: LogSource
     workdir: str | None
+
+    @property
+    def searched(self) -> bool:
+        """The paths came from a directory search, so reads pass ``owned=True``.
+
+        A search accepts only regular files of yours, but someone may replace
+        one after it was found (see :func:`read_log`).
+        """
+        return self.source in ("workdir", "pattern")
 
 
 @dataclass(frozen=True)
@@ -233,7 +247,15 @@ _NO_VAL = "4294967294"
 
 
 class _NoUsableRecord(Exception):
-    """The source knows the job, but none of its records can name its log."""
+    """The source knows the job, but none of its records can name its log.
+
+    ``final``: the source said the job has no log yet (a pending array task),
+    so the lookup ends instead of searching directories for it.
+    """
+
+    def __init__(self, reason: str, *, final: bool = False) -> None:
+        super().__init__(reason)
+        self.final = final
 
 
 @dataclass(frozen=True)
@@ -249,6 +271,31 @@ def _single_task(task: str | None) -> bool:
     return task is not None and task.isdigit() and task != _NO_VAL
 
 
+_TASK_SPAN = re.compile(r"([0-9]+)(?:-([0-9]+))?")
+
+
+def _digits_key(digits: str) -> tuple[int, str]:
+    """Orders digit strings by value without ``int()`` (job ids stay strings)."""
+    digits = digits.lstrip("0") or "0"
+    return len(digits), digits
+
+
+def _lists_task(spec: str | None, task: str) -> bool:
+    """Whether the task list *spec* (``3-9``, ``[1,4-6%2]``) names *task*.
+
+    A list in another form (Slurm's hex bitmap of a very large array) names
+    nothing, so the lookup goes on as for any other record.
+    """
+    if not spec:
+        return False
+    body = spec.removeprefix("[").removesuffix("]").split("%", 1)[0]
+    for part in body.split(","):
+        m = _TASK_SPAN.fullmatch(part)
+        if m and _digits_key(m[1]) <= _digits_key(task) <= _digits_key(m[2] or m[1]):
+            return True
+    return False
+
+
 def _pick(records: Sequence[_Record], job_id: str) -> _JobFacts | None:
     """The record whose log paths belong to *job_id*.
 
@@ -257,7 +304,7 @@ def _pick(records: Sequence[_Record], job_id: str) -> _JobFacts | None:
     4294967294, as with array states, where range rows never decide a single
     task. For an array's own id the started task with the lowest id is used.
     Raises :class:`_NoUsableRecord` when the source knows the job but no
-    record fits.
+    record fits; a final one when a pending record lists the requested task.
     """
     if not records:
         return None
@@ -270,7 +317,14 @@ def _pick(records: Sequence[_Record], job_id: str) -> _JobFacts | None:
             # The source answered for the task without array fields; the
             # requested id fills %A / %a (see _finalize).
             return records[0].facts
-        raise _NoUsableRecord(f"task {job_id} has not started")
+        if any(
+            r.pending
+            and r.facts.array_job_id in (None, req_array)
+            and _lists_task(r.task, req_task)
+            for r in records
+        ):
+            raise _NoUsableRecord(f"task {job_id} has not started", final=True)
+        raise _NoUsableRecord(f"no record of task {job_id}")
 
     array = [
         r for r in records if r.task is not None and r.facts.array_job_id == job_id
@@ -428,7 +482,7 @@ def _from_sacct(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
             array_task_id=task if _single_task(task) else None,
         )
         # A task has its own row once it started; pending ones share a range row.
-        records.append(_Record(facts, task))
+        records.append(_Record(facts, task, task is not None and task[:1] == "["))
     return _pick(records, job_id)
 
 
@@ -450,29 +504,62 @@ def _has_control(text: str) -> bool:
     return any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in text)
 
 
-# Prints the marker, then the matches newest first. The search root is
-# followed when it is a symlink (-H), nothing below it is. Only regular files
-# of the user running it count, whose path has no control character: a name
-# with a newline in it cannot pose as another path, and a file planted by
-# someone else in a shared directory is not a candidate.
+def _wire(value: str) -> str:
+    """*value* as an argument to one of the scripts: printable ASCII, no ``!``.
+
+    Every other byte, ``!`` and ``\\`` become ``\\0ooo`` octal escapes, which
+    the script turns back with ``printf %b``. So a path with a newline or a
+    ``!`` in it reaches a csh login shell as plain characters it leaves alone.
+    """
+    out: list[str] = []
+    for byte in value.encode("utf-8", "surrogateescape"):
+        if 0x20 <= byte < 0x7F and byte not in b"!\\":
+            out.append(chr(byte))
+        else:
+            out.append(f"\\0{byte:03o}")
+    return "".join(out)
+
+
+# Shell code turning the escapes of _wire back (an argument without a
+# backslash has none, and is left alone without a subshell).
+_UNWIRE = 'case $a in *\\\\*) a=$(printf "%bx" "$a"); a=${a%x};; esac'
+
+# Prints the marker on a line of its own (a login profile may have left a
+# line unfinished), then the matches newest first. Every argument after the
+# marker comes through _wire. The search root is followed when it is a
+# symlink (-H), nothing below it is. Only regular files of the user running
+# it count, whose path has no control character: a name with a newline in it
+# cannot pose as another path, and a file planted by someone else in a shared
+# directory is not a candidate. One line, and its only ``!`` is followed by a
+# blank, for csh login shells (see the module docstring).
 _FIND_SCRIPT = (
-    'm=$1; shift; u=$(id -u) || exit 1; printf "%s\\n" "$m"; '
+    f'm=$1; shift; for a in "$@"; do shift; {_UNWIRE}; set -- "$@" "$a"; done; '
+    'u=$(id -u) || exit 1; printf "\\n%s\\n" "$m"; '
     'exec find -H "$@" -uid "$u" ! -path "*[[:cntrl:]]*" -exec ls -t -- {} +'
 )
 
 
 def _find_newest(
-    run_cmd: RunCmd, directory: str, names: Sequence[str], *, depth: int
+    run_cmd: RunCmd,
+    directory: str,
+    names: Sequence[str],
+    *,
+    depth: int,
+    keep: Sequence[str] | None = None,
 ) -> list[str]:
-    """Your files under *directory* matching any of *names*, newest first."""
+    """Your files under *directory* matching any of *names*, newest first.
+
+    *names* go to ``find -name``; a found file is kept when its name matches
+    one of *keep* (default *names*) in Python as well.
+    """
     root = directory.rstrip("/") or "/"
     marker = _token()
-    argv = ["sh", "-c", _FIND_SCRIPT, "sh", marker, root]
+    argv = ["sh", "-c", _FIND_SCRIPT, "sh", marker, _wire(root)]
     argv += ["-maxdepth", str(depth), "-type", "f", "("]
     for i, name in enumerate(names):
         if i:
             argv.append("-o")
-        argv += ["-name", name]
+        argv += ["-name", _wire(name)]
     argv.append(")")
     # The exit status is not checked: find exits 1 when one subdirectory is
     # unreadable, and the matches it printed are still real files.
@@ -486,36 +573,47 @@ def _find_newest(
         parts = line[len(prefix) :].split("/")
         if len(parts) > depth or any(p in {"", ".", ".."} for p in parts):
             continue
-        if any(fnmatch.fnmatchcase(parts[-1], n) for n in names):
+        if any(fnmatch.fnmatchcase(parts[-1], n) for n in keep or names):
             found.append(line)
     return found
 
 
-def _id_names(job_id: str, own_id: str | None) -> list[str]:
-    ids = [job_id]
-    if own_id and own_id != job_id:
-        ids.append(own_id)
-    names: list[str] = []
-    for i in ids:
-        names += [f"*[!0-9]{i}.*", f"{i}.*", f"*[!0-9]{i}"]
-    return names
+def _ids(job_id: str, own_id: str | None) -> list[str]:
+    """*job_id*, and its own id when that differs (an array task's ``%j``)."""
+    return list(dict.fromkeys(i for i in (job_id, own_id) if i))
 
 
-def _pattern_names(job_id: str, own_id: str | None) -> list[str]:
-    """Usual log names of *job_id*, and of its own id when that differs.
+def _id_names(ids: Sequence[str]) -> tuple[list[str], list[str]]:
+    """``find`` names and the exact names of files named after one of *ids*.
+
+    Exact: the id at the start or after a non-digit, then a dot or the end.
+    ``[!0-9]`` would be a csh history event, so ``find`` gets wider names
+    and the exact ones (``fnmatch``'s ``[!...]``) are checked in Python.
+    """
+    wide = [n for i in ids for n in (f"*{i}.*", f"*{i}")]
+    exact = [n for i in ids for n in (f"*[!0-9]{i}.*", f"{i}.*", f"*[!0-9]{i}")]
+    return wide, exact
+
+
+def _pattern_names(ids: Sequence[str]) -> list[str]:
+    """Usual log names of *ids*.
 
     An array task keeps its ``123_4`` name (``%A_%a``) next to its own id
     (``%j``): which one a log is named after depends on the job's ``--output``.
     """
     names: list[str] = []
-    for ident in dict.fromkeys(i for i in (job_id, own_id) if i):
+    for ident in ids:
         names += [f"*_{ident}.log", f"*_{ident}.out", f"slurm-{ident}.out"]
         names += [f"slurm-{ident}.err", f"job_{ident}.log", f"{ident}.log"]
     return names
 
 
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
 def _is_stderr_name(path: str) -> bool:
-    return path.rsplit("/", 1)[-1].endswith((".err", ".error", ".stderr"))
+    return _basename(path).endswith((".err", ".error", ".stderr"))
 
 
 def _split_streams(files: list[str]) -> tuple[str | None, str | None]:
@@ -524,7 +622,7 @@ def _split_streams(files: list[str]) -> tuple[str | None, str | None]:
     return stdout, stderr
 
 
-_HOME_SCRIPT = 'printf "srunx-home-%s=%s\\n" "$1" "$HOME"'
+_HOME_SCRIPT = 'printf "\\nsrunx-home-%s=%s\\n" "$1" "$HOME"'
 
 
 def _home_dir(run_cmd: RunCmd) -> str | None:
@@ -609,9 +707,12 @@ def resolve_log_paths(
     Paths Slurm reports are used as they are. The two searches accept only
     regular files owned by the user running them, whose path has no control
     character, under the directory searched (a symlinked search root is
-    followed, nothing below it is). Files named after *job_name* win over
-    other matches. Raises :class:`LogNotFoundError` listing every source
-    consulted.
+    followed, nothing below it is); reads check that again (see
+    :func:`read_log`'s ``owned``). In the pattern search a file named after
+    *job_name* wins for its stream (stdout or stderr); a stream without one
+    takes the first match. Raises :class:`LogNotFoundError` listing every
+    source consulted, at once when a source reports the job as a pending
+    array task.
     """
     find_run = find_run_cmd or run_cmd
     job_id = normalize_job_id(job_id)
@@ -630,6 +731,10 @@ def resolve_log_paths(
             facts = fetch(job_id, run_cmd)
         except _NoUsableRecord as exc:
             tried.append(f"{source}: {exc}")
+            if exc.final:
+                # No log exists yet; searching (a deep find over SSH on every
+                # follow poll) could only find another job's file.
+                raise LogNotFoundError(job_id, tried) from None
             continue
         if facts is None:
             tried.append(f"{source}: no record or command unavailable")
@@ -642,8 +747,10 @@ def resolve_log_paths(
             return LogLocation(stdout, stderr, source, facts.workdir or workdir)
         tried.append(f"{source}: record has no StdOut/StdErr")
 
+    ids = _ids(job_id, own_id)
     if workdir and workdir.startswith("/"):
-        files = _find_newest(find_run, workdir, _id_names(job_id, own_id), depth=3)
+        wide, exact = _id_names(ids)
+        files = _find_newest(find_run, workdir, wide, depth=3, keep=exact)
         stdout, stderr = _split_streams(files)
         if stdout or stderr:
             return LogLocation(stdout, stderr, "workdir", workdir)
@@ -654,24 +761,25 @@ def resolve_log_paths(
     dirs, home_unknown = _absolute_dirs(search_dirs, run_cmd)
     note = "; home directory unknown" if home_unknown else ""
     if dirs:
-        names = _pattern_names(job_id, own_id)
+        names = _pattern_names(ids)
         named: list[str] = []
         if safe_name:
-            ids = dict.fromkeys(i for i in (job_id, own_id) if i)
             named = [f"{safe_name}_{i}.{ext}" for i in ids for ext in ("log", "out")]
-        other_match: tuple[str | None, str | None] | None = None
+        seen: list[str] = []
         for d in dirs:
-            files = _find_newest(find_run, d.path, [*named, *names], depth=d.depth)
-            mine = [f for f in files if f.rsplit("/", 1)[-1] in named]
-            if mine:
-                stdout, stderr = _split_streams(mine)
-                return LogLocation(stdout, stderr, "pattern", workdir)
-            if files and other_match is None:
-                other_match = _split_streams(files)
-                if not named:
-                    break  # without a job name the first match is the answer
-        if other_match is not None:
-            return LogLocation(*other_match, "pattern", workdir)
+            seen += _find_newest(find_run, d.path, [*named, *names], depth=d.depth)
+            # Without a job name the first directory with a match is the
+            # answer; with one, later directories may hold a file named so.
+            if seen and (not named or any(_basename(f) in named for f in seen)):
+                break
+        if seen:
+            own_out, own_err = _split_streams(
+                [f for f in seen if _basename(f) in named]
+            )
+            first_out, first_err = _split_streams(seen)
+            return LogLocation(
+                own_out or first_out, own_err or first_err, "pattern", workdir
+            )
         tried.append("pattern: no match in " + ", ".join(d.path for d in dirs) + note)
     else:
         tried.append("pattern: no search directories" + note)
@@ -681,32 +789,44 @@ def resolve_log_paths(
 
 # --- bounded reading ------------------------------------------------------
 
-# One fixed script per read; the token, offset, cap and path travel as
-# positional parameters, so the path is never parsed by a shell. It measures
-# the file, then prints a header line ``srunx-log-<token> size start length
-# reset``, the window of the measured bytes and an end line. Output of a login
-# shell around it (over SSH every command runs in one) is cut off by those two
-# lines, which only this call prints: the token is new for every read. A file
-# shorter than the offset was rewritten and is read from the start, as
-# ``tail -f`` does.
-_READ_SCRIPT = """t=$1 mode=$2 off=$3 max=$4 p=$5
-s=$(wc -c -- "$p") || exit 3
-s=${s#"${s%%[! ]*}"}
-s=${s%% *}
-case $s in ''|*[!0-9]*) echo "could not determine file size" >&2; exit 4;; esac
-r=0
-if [ "$mode" = tail ]; then
-  st=0; n=$s
-  if [ "$s" -gt "$max" ]; then st=$((s - max)); n=$max; fi
-else
-  if [ "$off" -gt "$s" ]; then off=0; r=1; fi
-  st=$off; n=$((s - off))
-  if [ "$n" -gt "$max" ]; then n=$max; fi
-fi
-printf 'srunx-log-%s %s %s %s %s\\n' "$t" "$s" "$st" "$n" "$r"
-if [ "$n" -gt 0 ]; then tail -c "+$((st + 1))" -- "$p" | head -c "$n"; fi
-printf '\\nsrunx-log-end-%s\\n' "$t"
-"""
+# One fixed script per read; the token, mode, owner check, offset, cap and
+# path (through _wire) travel as positional parameters, so the path is never
+# parsed by a shell. With the owner check (a path a search found) the file
+# must be a regular file of the user running it, not a symlink, at the time
+# of the read. It measures the file, then prints a header line
+# ``srunx-log-<token> size start length reset``, the window of the measured
+# bytes and an end line ``srunx-log-end-<token> size-after``. Output of a
+# login shell around it (over SSH every command runs in one) is cut off by
+# those two lines, which only this call prints: the token is new for every
+# read, and each starts on a line of its own. A file shorter than the offset
+# was rewritten and is read from the start, as ``tail -f`` does; the size
+# measured after the read tells a file cut while it was read (see read_log).
+# One line without a ``!``, for csh login shells (see the module docstring).
+_NOT_YOURS = "not a regular file owned by you"
+_READ_SCRIPT = (
+    "t=$1; m=$2; o=$3; off=$4; max=$5; a=$6; "
+    f"{_UNWIRE}; p=$a; "
+    'if [ "$o" = 1 ]; then '
+    f'if [ -L "$p" ]; then echo "{_NOT_YOURS}" >&2; exit 5; fi; '
+    f'[ -f "$p" ] && [ -O "$p" ] || {{ echo "{_NOT_YOURS}" >&2; exit 5; }}; '
+    "fi; "
+    's=$(wc -c < "$p") || exit 3; s=${s##* }; '
+    '[ "$s" -ge 0 ] 2>/dev/null || '
+    '{ echo "could not determine file size" >&2; exit 4; }; s=$((s)); '
+    'r=0; if [ "$m" = tail ]; then st=0; n=$s; '
+    'if [ "$s" -gt "$max" ]; then st=$((s - max)); n=$max; fi; '
+    'else if [ "$off" -gt "$s" ]; then off=0; r=1; fi; st=$off; n=$((s - off)); '
+    'if [ "$n" -gt "$max" ]; then n=$max; fi; fi; '
+    'printf "\\nsrunx-log-%s %s %s %s %s\\n" "$t" "$s" "$st" "$n" "$r"; '
+    'if [ "$n" -gt 0 ]; then tail -c "+$((st + 1))" -- "$p" | head -c "$n"; fi; '
+    'e=$(wc -c < "$p") && e=${e##* } && [ "$e" -ge 0 ] 2>/dev/null || e=-; '
+    'printf "\\nsrunx-log-end-%s %s\\n" "$t" "$e"'
+)
+
+# Offsets and caps beyond this are cut to it before they reach the cluster's
+# 64-bit shell arithmetic; no file is that large.
+_MAX_POSITION = 1 << 62
+_DIGITS = re.compile(r"[0-9]+")
 
 
 def _checked(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, str, int]:
@@ -725,6 +845,14 @@ class _Window:
     start: int
     length: int
     reset: bool
+    size_after: int | None  # measured after the read; None: unknown
+
+    @property
+    def cut(self) -> bool:
+        """The file became shorter than the window while it was read."""
+        return (
+            self.size_after is not None and self.size_after < self.start + self.length
+        )
 
 
 def _last_line(text: str) -> str:
@@ -733,24 +861,37 @@ def _last_line(text: str) -> str:
 
 
 def _read_window(
-    run_cmd: RunCmd, path: str, *, tail: bool, offset: int, max_bytes: int
+    run_cmd: RunCmd,
+    path: str,
+    *,
+    tail: bool,
+    offset: int,
+    max_bytes: int,
+    owned: bool,
 ) -> _Window:
     """Run :data:`_READ_SCRIPT` on *path* and cut its window out of the output."""
     token = _token()
-    mode = "tail" if tail else "forward"
-    argv = ["sh", "-c", _READ_SCRIPT, "sh", token, mode, str(offset)]
-    out, err, rc = _checked(run_cmd, [*argv, str(max_bytes), path])
-    head = f"srunx-log-{token} "
-    start = out.find(head)
-    if start < 0 or (start and out[start - 1] != "\n"):
+    argv = ["sh", "-c", _READ_SCRIPT, "sh", token, "tail" if tail else "forward"]
+    argv += ["1" if owned else "0", str(offset), str(max_bytes), _wire(path)]
+    out, err, rc = _checked(run_cmd, argv)
+    head, end_mark = f"\nsrunx-log-{token} ", f"\nsrunx-log-end-{token} "
+    pos = out.find(head)
+    if pos < 0:
         raise LogUnreadableError(path, _last_line(err) or f"exit status {rc}")
-    nl = out.find("\n", start)
-    end = out.rfind(f"\nsrunx-log-end-{token}\n")
-    fields = out[start + len(head) : nl].split() if nl > 0 else []
-    if end < nl or len(fields) != 4 or not all(f.isdigit() for f in fields):
+    nl = out.find("\n", pos + len(head))
+    end = out.rfind(end_mark)
+    fields = out[pos + len(head) : nl].split() if nl > 0 else []
+    after = out[end + len(end_mark) :].split("\n", 1)[0].strip() if end >= 0 else ""
+    if (
+        end < nl
+        or len(fields) != 4
+        or not all(_DIGITS.fullmatch(f) for f in fields)
+        or not (_DIGITS.fullmatch(after) or after == "-")
+    ):
         raise LogUnreadableError(path, "incomplete output from the read")
     size, first, length, reset = (int(f) for f in fields)
-    return _Window(out[nl + 1 : end], size, first, length, reset == 1)
+    size_after = int(after) if after != "-" else None
+    return _Window(out[nl + 1 : end], size, first, length, reset == 1, size_after)
 
 
 def _split_lines(text: str) -> list[str]:
@@ -768,10 +909,11 @@ def _split_lines(text: str) -> list[str]:
 
 
 def _read_local(
-    path: str, *, offset: int, max_bytes: int, tail_lines: int | None
+    path: str, *, offset: int, max_bytes: int, tail_lines: int | None, owned: bool
 ) -> LogRead:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: opening a FIFO must not wait for a writer.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         # ELOOP is what O_NOFOLLOW reports for a symlink.
         if exc.errno == errno.ELOOP:
@@ -779,7 +921,10 @@ def _read_local(
         raise LogUnreadableError(path, exc.strerror or str(exc)) from exc
     try:
         with os.fdopen(fd, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
+            st = os.fstat(f.fileno())
+            if owned and not (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()):
+                raise LogUnreadableError(path, _NOT_YOURS)
+            size = st.st_size
             if size == 0:
                 return LogRead("", 0, False, 0)
             if tail_lines is not None:
@@ -799,7 +944,14 @@ def _read_local(
             if offset == size:
                 return LogRead("", size, False, size, reset)
             f.seek(offset)
-            data = f.read(min(max_bytes, size - offset))
+            want = min(max_bytes, size - offset)
+            data = f.read(want)
+            if len(data) < want:
+                # Cut while it was read (rewritten): the new file from the start.
+                size = os.fstat(f.fileno()).st_size
+                f.seek(0)
+                data = f.read(min(max_bytes, size))
+                offset, reset = 0, True
             next_offset = offset + len(data)
             return LogRead(
                 data.decode("utf-8", "replace"),
@@ -820,6 +972,7 @@ def read_log(
     max_bytes: int = 65536,
     tail_lines: int | None = None,
     local: bool = False,
+    owned: bool = False,
 ) -> LogRead:
     """Read at most *max_bytes* of *path*, capped where the file lives.
 
@@ -828,15 +981,21 @@ def read_log(
     ``offset=next_offset`` continues from the end. Otherwise bytes from
     *offset* onward are returned; when the file is shorter than *offset* it
     was rewritten (a requeued job), so it is read from the start and
-    ``reset`` is true. ``truncated`` is true when more data remains (forward
-    read) or was dropped (tail read).
+    ``reset`` is true, as when it became shorter while it was read.
+    ``truncated`` is true when more data remains (forward read) or was
+    dropped (tail read). Offsets and caps above 2**62 count as 2**62.
+
+    ``owned=True`` (a path a search found, which someone may have replaced
+    since) reads only a regular file of the user running the read; a symlink
+    or another user's file raises :class:`LogUnreadableError`.
 
     ``local=True`` reads the file in this process with ``O_NOFOLLOW`` (a
     symlink as the final component is refused, with no gap between check and
-    open) and applies the bounds in Python; *run_cmd* is not used. Otherwise
-    one script run through *run_cmd* measures the file and returns the
-    bounded window between two marker lines (see :data:`_READ_SCRIPT`), so
-    output of a login shell is not taken for log content.
+    open) and applies the bounds and the owner check to the opened file;
+    *run_cmd* is not used. Otherwise one script run through *run_cmd* checks
+    and measures the file and returns the bounded window between two marker
+    lines (see :data:`_READ_SCRIPT`), so output of a login shell is not taken
+    for log content.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -844,16 +1003,26 @@ def read_log(
         raise ValueError("offset must not be negative")
     if tail_lines is not None and tail_lines <= 0:
         raise ValueError("tail_lines must be positive")
+    offset, max_bytes = min(offset, _MAX_POSITION), min(max_bytes, _MAX_POSITION)
 
     if local:
         return _read_local(
-            path, offset=offset, max_bytes=max_bytes, tail_lines=tail_lines
+            path,
+            offset=offset,
+            max_bytes=max_bytes,
+            tail_lines=tail_lines,
+            owned=owned,
+        )
+
+    def window(*, tail: bool, offset: int) -> _Window:
+        return _read_window(
+            run_cmd, path, tail=tail, offset=offset, max_bytes=max_bytes, owned=owned
         )
 
     if tail_lines is not None:
         # A window over the measured bytes only; ``tail -c N`` alone would
         # also return bytes appended after the size was taken.
-        w = _read_window(run_cmd, path, tail=True, offset=0, max_bytes=max_bytes)
+        w = window(tail=True, offset=0)
         content, truncated = w.content, w.size > max_bytes
         lines = _split_lines(content)
         if len(lines) > tail_lines:
@@ -861,9 +1030,16 @@ def read_log(
             truncated = True
         return LogRead(content, w.size, truncated, w.size)
 
-    w = _read_window(run_cmd, path, tail=False, offset=offset, max_bytes=max_bytes)
+    w = window(tail=False, offset=offset)
+    reset = w.reset
+    if w.cut:
+        # Rewritten while it was read: what arrived may be short or mixed,
+        # so the new file is read from the start.
+        w, reset = window(tail=False, offset=0), True
+        if w.cut:
+            return LogRead("", 0, True, w.size_after, True)
     next_offset = w.start + w.length
-    return LogRead(w.content, next_offset, next_offset < w.size, w.size, w.reset)
+    return LogRead(w.content, next_offset, next_offset < w.size, w.size, reset)
 
 
 _TAIL_WINDOW = 64 * 1024
@@ -871,7 +1047,13 @@ TAIL_CAP = 16 * 1024 * 1024
 
 
 def read_tail_lines(
-    path: str, run_cmd: RunCmd, lines: int, *, local: bool, cap: int = TAIL_CAP
+    path: str,
+    run_cmd: RunCmd,
+    lines: int,
+    *,
+    local: bool,
+    cap: int = TAIL_CAP,
+    owned: bool = False,
 ) -> LogRead:
     """The last *lines* lines of *path*, reading at most *cap* bytes.
 
@@ -879,13 +1061,20 @@ def read_tail_lines(
     at a time (up to *cap*) while it holds fewer lines than asked and does not
     reach the start of the file. One line more than asked is read, so a
     first line cut by the window edge is never returned. ``next_offset`` is
-    the file size measured for the read.
+    the file size measured for the read. *owned* as for :func:`read_log`.
     """
     if lines <= 0:
         raise ValueError("lines must be positive")
     window = min(_TAIL_WINDOW, cap)
     while True:
-        r = read_log(path, run_cmd, tail_lines=lines + 1, max_bytes=window, local=local)
+        r = read_log(
+            path,
+            run_cmd,
+            tail_lines=lines + 1,
+            max_bytes=window,
+            local=local,
+            owned=owned,
+        )
         got = _split_lines(r.content)
         if len(got) > lines:
             return LogRead("".join(got[-lines:]), r.next_offset, True, r.size)
@@ -953,7 +1142,9 @@ def read_job_logs(
 
     A stream that cannot be read is ``""`` with its offset unchanged;
     :class:`LogUnreadableError` is raised only when every stream with a path
-    failed. :class:`LogNotFoundError` and transport errors propagate.
+    failed, or any stream of a location a search found (its files are read
+    only while they are regular files of yours, see :func:`read_log`).
+    :class:`LogNotFoundError` and transport errors propagate.
 
     With a *cache*, every lookup is stored and a call with an offset above 0
     reads the stored location instead of looking up again; if that location
@@ -1006,12 +1197,18 @@ def _read_streams(
 ) -> JobLogChunk:
     tail = last_n if stdout_offset == 0 and stderr_offset == 0 else None
     forward_run = read_run_cmd or run_cmd
+    owned = location.searched
 
     def read(path: str, offset: int) -> LogRead:
         if tail is not None:
-            return read_tail_lines(path, run_cmd, tail, local=local)
+            return read_tail_lines(path, run_cmd, tail, local=local, owned=owned)
         return read_log(
-            path, forward_run, offset=offset, max_bytes=sys.maxsize, local=local
+            path,
+            forward_run,
+            offset=offset,
+            max_bytes=sys.maxsize,
+            local=local,
+            owned=owned,
         )
 
     streams = [(location.stdout, stdout_offset)]
@@ -1032,7 +1229,11 @@ def _read_streams(
             continue
         restarted = restarted or r.reset
         results.append((r.content, r.next_offset))
-    if failures and len(failures) == sum(1 for p, _ in streams if p is not None):
+    if failures and (
+        owned or len(failures) == sum(1 for p, _ in streams if p is not None)
+    ):
+        # Searched files existed and were yours a moment ago: a failure means
+        # one was replaced, so the location is not used at all.
         raise failures[0]
 
     (stdout, out_offset), *rest = results

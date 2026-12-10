@@ -154,9 +154,10 @@ The log is found the same way as `srunx tail` finds it: `scontrol`, `squeue`,
 `sacct` (finished jobs), a file named after the job ID under the job's
 `WorkDir`, then a file-name search in an absolute `$SLURM_LOG_DIR` and the
 home directory to depth 3 (the two searches accept only files owned by the
-cluster user). When stderr goes to the same file as stdout, `stderr` is
-empty. When a log is shorter than the offset passed (a requeued job rewrote
-it), it is read again from the start and the returned offsets are smaller.
+cluster user, and each read checks that again). When stderr goes to the same
+file as stdout, `stderr` is empty. When a log is shorter than the offset
+passed (a requeued job rewrote it), or became shorter while it was read, it is
+read again from the start and the returned offsets are smaller.
 
 **Response:**
 

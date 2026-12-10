@@ -1440,6 +1440,24 @@ class TestGetJobLogsLocal:
             r = get_job_logs(job_id="78", stream="stdout", cluster="prod")
         assert r["stdout"]["content"] == "data"
 
+    def test_ssh_searched_path_replaced_by_a_symlink_is_unreadable(self, tmp_path):
+        """A file the search found is checked again when it is read (#272)."""
+        from srunx.slurm.logs import LogLocation
+
+        secret = tmp_path / "secret"
+        secret.write_text("data")
+        link = tmp_path / "x_78.log"
+        link.symlink_to(secret)
+        found = LogLocation(str(link), None, "pattern", None)
+        with (
+            _patch_logs(_make_rt("ssh"), _real_runner_with(lambda argv: None)),
+            patch("srunx.mcp.tools.jobs.resolve_log_paths", lambda *a, **k: found),
+        ):
+            r = get_job_logs(job_id="78", stream="stdout", cluster="prod")
+        assert r["success"] is False
+        assert r["error_code"] == "log_unreadable"
+        assert "owned by you" in r["error"]
+
     def test_only_stdout_found_reports_missing_stderr_path(self, tmp_path, monkeypatch):
         (tmp_path / "train_79.log").write_text("x\n")
         monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path))

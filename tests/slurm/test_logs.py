@@ -699,15 +699,18 @@ class TestReadLogGrowingFile:
 
     @staticmethod
     def _growing_runner(path, extra, tmp_path, monkeypatch):
-        """A runner whose ``wc`` appends *extra* to *path* once it measured it."""
+        """A runner whose first ``wc`` appends *extra* to *path* once it measured it."""
         import shutil
         import subprocess
 
         bindir = tmp_path / "growing-bin"
         bindir.mkdir()
+        flag = tmp_path / "grown"
         wc = bindir / "wc"
         wc.write_text(
-            f'#!/bin/sh\n{shutil.which("wc")} "$@"\nprintf %s "{extra}" >> "{path}"\n'
+            f'#!/bin/sh\n{shutil.which("wc")} "$@"\n'
+            f'if [ ! -e "{flag}" ]; then : > "{flag}"; '
+            f'printf %s "{extra}" >> "{path}"; fi\n'
         )
         wc.chmod(0o755)
         monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
@@ -1440,3 +1443,414 @@ class TestShrunkFile:
             "55", _never, local=True, stdout_offset=4, location=_located(str(f), None)
         )
         assert chunk.restarted is False
+
+
+# --- review fixes, round 2 (#272) -----------------------------------------
+
+# A login shell runs every command srunx sends over SSH. csh / tcsh cannot carry
+# a newline through quotes and expand "!x" as a history event even in -c mode,
+# so no command may contain either; data travels in an escaped form.
+_HOSTILE_DIR = "/w/we ird!x/a\\b/é"
+_HOSTILE_PATH = "/w/odd!name\\n\nx'q'.out"
+_HISTORY_BANG = r"!\S"
+
+
+def _as_sent(argv: Sequence[str]) -> str:
+    """The string a login shell receives for *argv* (see execute_slurm_command)."""
+    import shlex
+
+    inner = 'export PATH=/opt/slurm/bin:"$PATH"; ' + shlex.join(argv)
+    return "bash -l -c " + shlex.quote("true && " + inner)
+
+
+class TestCshLoginShell:
+    def test_scripts_are_one_line_without_history_events(self):
+        import re
+
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT, _READ_SCRIPT
+
+        for script in (_FIND_SCRIPT, _HOME_SCRIPT, _READ_SCRIPT):
+            assert "\n" not in script
+            assert re.search(_HISTORY_BANG, script) is None
+
+    def test_no_command_carries_a_newline_or_history_event(self):
+        import re
+
+        from srunx.slurm.logs import LogUnreadableError, SearchDir, read_log
+
+        calls: list[list[str]] = []
+
+        def run(argv: Sequence[str]) -> tuple[str, str, int]:
+            calls.append(list(argv))
+            if argv[0] == "scontrol":
+                return f"JobId=55 JobName=j\n   WorkDir={_HOSTILE_DIR}\n", "", 0
+            return "", "", 1
+
+        dirs = [SearchDir(_HOSTILE_DIR, 2), SearchDir("/l/new\nline!dir"), "~"]
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run, job_name="train", search_dirs=dirs)
+        for kwargs in ({}, {"tail_lines": 3}, {"owned": True}, {"offset": 5}):
+            with pytest.raises(LogUnreadableError):
+                read_log(_HOSTILE_PATH, run, **kwargs)
+        assert {c[0] for c in calls} == {"scontrol", "squeue", "sacct", "sh"}
+        assert len([c for c in calls if c[0] == "sh"]) == 8
+        for argv in calls:
+            sent = _as_sent(argv)
+            assert "\n" not in sent
+            assert re.search(_HISTORY_BANG, sent) is None
+            assert sent.isascii()
+
+    @staticmethod
+    def _runner(shell: str):
+        """Run file commands the way *shell* would see them.
+
+        ``tcsh``: as the login shell paramiko hands the command to (the inner
+        bash skips profiles). ``dash``: as the ``sh`` running srunx's scripts,
+        the POSIX shell of most Linux clusters.
+        """
+        import shlex
+        import subprocess
+
+        def run(argv: Sequence[str]) -> tuple[str, str, int]:
+            if shell == "tcsh":
+                inner = "bash --noprofile --norc -c " + shlex.quote(shlex.join(argv))
+                cmd = ["/bin/tcsh", "-f", "-c", inner]
+            else:
+                cmd = ["/bin/dash" if argv[0] == "sh" else argv[0], *argv[1:]]
+            p = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            out, err = p.communicate()
+            return out, err, p.returncode
+
+        return run
+
+    @pytest.mark.parametrize("shell", ["tcsh", "dash"])
+    def test_reads_and_searches_work(self, tmp_path, monkeypatch, shell):
+        from srunx.slurm.logs import SearchDir, _home_dir, read_log
+
+        if not os.path.exists(f"/bin/{shell}"):
+            pytest.skip(f"/bin/{shell} is not installed")
+        files = self._runner(shell)
+        weird = tmp_path / "wé ird!dir"
+        weird.mkdir()
+        (weird / "slurm-55.out").write_text("hello\n")
+        (weird / "x_55.err").write_text("oops\n")
+        odd = tmp_path / "odd!name\\n\nx'q'.out"
+        odd.write_text("one\ntwo\n")
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+
+        assert read_log(str(odd), files).content == "one\ntwo\n"
+        assert read_log(str(odd), files, offset=4).content == "two\n"
+        assert read_log(str(odd), files, tail_lines=1).content == "two\n"
+        out = str(weird / "slurm-55.out")
+        assert read_log(out, files, owned=True).content == "hello\n"
+        assert _home_dir(files) == str(home)
+
+        def slurm(argv: Sequence[str]) -> tuple[str, str, int]:
+            if argv[0] == "scontrol":
+                return f"JobId=55 JobName=j\n   WorkDir={weird}\n", "", 0
+            if argv[0] in {"squeue", "sacct"}:
+                return "", "", 1
+            return files(argv)
+
+        loc = resolve_log_paths("55", slurm)
+        assert (loc.source, loc.stdout, loc.stderr) == (
+            "workdir",
+            out,
+            str(weird / "x_55.err"),
+        )
+
+        def no_slurm(argv: Sequence[str]) -> tuple[str, str, int]:
+            return files(argv) if argv[0] == "sh" else ("", "", 1)
+
+        loc = resolve_log_paths("55", no_slurm, search_dirs=[SearchDir(str(weird))])
+        assert (loc.source, loc.stdout) == ("pattern", out)
+
+
+def _root_owned_file() -> str:
+    path = "/etc/passwd"
+    if not os.path.isfile(path) or os.stat(path).st_uid == os.geteuid():
+        pytest.skip("needs a readable file owned by another user")
+    return path
+
+
+class TestReadTimeOwnership:
+    """A path a search found is re-checked when it is read (cached or not)."""
+
+    @pytest.mark.parametrize("local", [False, True])
+    def test_symlink_is_refused(self, tmp_path, local):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        mine = tmp_path / "secret"
+        mine.write_text("secret\n")
+        link = tmp_path / "x_55.log"
+        link.symlink_to(mine)
+        for kwargs in ({}, {"tail_lines": 5}):
+            with pytest.raises(LogUnreadableError, match="regular file|symlink"):
+                read_log(str(link), _local_runner(), owned=True, local=local, **kwargs)
+
+    @pytest.mark.parametrize("local", [False, True])
+    def test_another_users_file_is_refused(self, local):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        path = _root_owned_file()
+        assert read_log(path, _local_runner(), max_bytes=10, local=local).content
+        with pytest.raises(LogUnreadableError, match="owned by you"):
+            read_log(path, _local_runner(), owned=True, local=local)
+
+    @pytest.mark.parametrize("local", [False, True])
+    def test_fifo_is_refused_without_blocking(self, tmp_path, local):
+        from srunx.slurm.logs import LogUnreadableError, read_log
+
+        fifo = tmp_path / "x_55.log"
+        os.mkfifo(fifo)
+        with pytest.raises(LogUnreadableError, match="regular file"):
+            read_log(str(fifo), _local_runner(), owned=True, local=local)
+
+    def test_local_fifo_from_slurm_does_not_block(self, tmp_path):
+        from srunx.slurm.logs import read_log
+
+        fifo = tmp_path / "o.out"
+        os.mkfifo(fifo)
+        assert read_log(str(fifo), _never, local=True).content == ""
+
+    @pytest.mark.parametrize("local", [False, True])
+    def test_searched_location_fails_as_a_whole(self, tmp_path, local):
+        from srunx.slurm.logs import LogLocation, LogUnreadableError, read_job_logs
+
+        out = tmp_path / "x_55.log"
+        out.write_text("ok\n")
+        err = tmp_path / "x_55.err"
+        err.symlink_to(out)
+        for source in ("workdir", "pattern"):
+            loc = LogLocation(str(out), str(err), source, None)
+            with pytest.raises(LogUnreadableError):
+                read_job_logs("55", _local_runner(), local=local, location=loc)
+        # Paths Slurm reported are not owner-checked; one bad stream is skipped.
+        loc = LogLocation(str(out), str(tmp_path / "missing.err"), "scontrol", None)
+        chunk = read_job_logs("55", _local_runner(), local=local, location=loc)
+        assert chunk.stdout == "ok\n"
+
+    @pytest.mark.parametrize("local", [False, True])
+    def test_cached_path_replaced_by_a_symlink_is_dropped(self, tmp_path, local):
+        from srunx.slurm.logs import LocationCache, read_job_logs
+
+        log = tmp_path / "x_55.log"
+        log.write_text("first\n")
+        cache = LocationCache()
+        calls: list[list[str]] = []
+        run = _hybrid(calls=calls)
+        dirs = [str(tmp_path)]
+        chunk = read_job_logs("55", run, local=local, search_dirs=dirs, cache=cache)
+        assert (chunk.stdout, chunk.location.source) == ("first\n", "pattern")
+        assert cache.get("55") is not None
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.write_text("first\nsecret\n")
+        log.unlink()
+        log.symlink_to(elsewhere)
+        with pytest.raises(LogNotFoundError):
+            read_job_logs(
+                "55",
+                run,
+                local=local,
+                search_dirs=dirs,
+                cache=cache,
+                stdout_offset=chunk.stdout_offset,
+            )
+        assert cache.get("55") is None
+
+
+class TestNamePrecedencePerStream:
+    def test_named_stdout_keeps_the_stderr_match(self, tmp_path):
+        (tmp_path / "train_55.log").write_text("o")
+        (tmp_path / "slurm-55.err").write_text("e")
+        loc = resolve_log_paths(
+            "55", _hybrid(), job_name="train", search_dirs=[str(tmp_path)]
+        )
+        assert (loc.stdout, loc.stderr) == (
+            str(tmp_path / "train_55.log"),
+            str(tmp_path / "slurm-55.err"),
+        )
+
+    def test_named_stdout_wins_over_a_newer_one(self, tmp_path):
+        named, other = tmp_path / "train_55.log", tmp_path / "slurm-55.out"
+        named.write_text("o")
+        other.write_text("x")
+        os.utime(named, (1_000_000, 1_000_000))
+        (tmp_path / "slurm-55.err").write_text("e")
+        loc = resolve_log_paths(
+            "55", _hybrid(), job_name="train", search_dirs=[str(tmp_path)]
+        )
+        assert (loc.stdout, loc.stderr) == (str(named), str(tmp_path / "slurm-55.err"))
+
+
+class TestFileShrunkDuringTheRead:
+    """A file cut while it was read is read again from the start."""
+
+    @staticmethod
+    def _truncating_runner(path, tmp_path, monkeypatch):
+        """A runner whose first ``wc`` cuts *path* to ``abc`` after measuring it."""
+        import shutil
+        import subprocess
+
+        bindir = tmp_path / "cutting-bin"
+        bindir.mkdir()
+        flag = tmp_path / "cut-done"
+        wc = bindir / "wc"
+        wc.write_text(
+            f'#!/bin/sh\n{shutil.which("wc")} "$@"\n'
+            f'if [ ! -e "{flag}" ]; then : > "{flag}"; printf abc > "{path}"; fi\n'
+        )
+        wc.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+
+        def run(argv):
+            p = subprocess.Popen(
+                list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            out, err = p.communicate()
+            return out, err, p.returncode
+
+        return run
+
+    @pytest.mark.parametrize("offset", [0, 10])
+    def test_short_read_restarts(self, tmp_path, monkeypatch, offset):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("x" * 100)
+        run = self._truncating_runner(f, tmp_path, monkeypatch)
+        r = read_log(str(f), run, offset=offset, max_bytes=1 << 20)
+        assert (r.content, r.next_offset, r.size, r.reset) == ("abc", 3, 3, True)
+
+    @pytest.mark.parametrize("offset", [0, 10])
+    def test_local_short_read_restarts(self, tmp_path, monkeypatch, offset):
+        from types import SimpleNamespace
+
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("abc")
+        real = os.fstat
+        sizes = iter([100])  # measured before the file was cut to 3 bytes
+
+        def fstat(fd):
+            st = real(fd)
+            size = next(sizes, st.st_size)
+            return SimpleNamespace(st_size=size, st_mode=st.st_mode, st_uid=st.st_uid)
+
+        monkeypatch.setattr("srunx.slurm.logs.os.fstat", fstat)
+        r = read_log(str(f), _never, local=True, offset=offset, max_bytes=1 << 20)
+        assert (r.content, r.next_offset, r.size, r.reset) == ("abc", 3, 3, True)
+
+
+class TestLoginOutputWithoutNewline:
+    PREFIX = "\x1b]0;login-node\x07"  # a terminal-title escape, no newline
+
+    def test_read_home_and_searches(self, tmp_path, monkeypatch):
+        from srunx.slurm.logs import SearchDir, _home_dir, read_log
+
+        f = tmp_path / "slurm-55.out"
+        f.write_text("hello\n")
+        run = _hybrid(banner=self.PREFIX)
+        r = read_log(str(f), run, offset=0, max_bytes=99)
+        assert (r.content, r.next_offset) == ("hello\n", 6)
+        assert read_log(str(f), run, tail_lines=1).content == "hello\n"
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert _home_dir(run) == str(tmp_path)
+        loc = resolve_log_paths("55", run, search_dirs=[SearchDir("~")])
+        assert loc.stdout == str(f)
+        # The WorkDir search (SLURM's own answers are not wrapped in markers).
+        sacct = f"{tmp_path}|job|bob|55|55\n"
+
+        def workdir_run(argv: Sequence[str]) -> tuple[str, str, int]:
+            if argv[0] == "sacct" and "StdOut" not in argv[-1]:
+                return sacct, "", 0
+            return run(argv)
+
+        assert resolve_log_paths("55", workdir_run).source == "workdir"
+
+
+class TestPendingTaskEndsTheLookup:
+    PENDING = (
+        "JobId=123 ArrayJobId=123 ArrayTaskId=3-9 JobName=arr\n"
+        "   UserId=alice(1000) GroupId=g(1)\n"
+        "   JobState=PENDING Reason=Resources\n"
+        "   WorkDir=/w\n"
+        f"   StdErr=/w/slurm-123_{NO_VAL}.out\n"
+        f"   StdOut=/w/slurm-123_{NO_VAL}.out\n"
+    )
+
+    def test_scontrol_pending_range(self):
+        from srunx.slurm.logs import default_search_dirs
+
+        run = FakeRunner((_is("scontrol"), self.PENDING, 0))
+        with pytest.raises(LogNotFoundError) as ei:
+            resolve_log_paths("123_4", run, search_dirs=default_search_dirs("ssh"))
+        assert ei.value.tried == ("scontrol: task 123_4 has not started",)
+        assert [c[0] for c in run.calls] == ["scontrol"]
+
+    @pytest.mark.parametrize("task", ["[3-9]", "1,3-9%2", "[1,4,9]"])
+    def test_squeue_pending_row(self, task):
+        run = FakeRunner(
+            _squeue(
+                {
+                    "JobID": "123",
+                    "ArrayJobID": "123",
+                    "ArrayTaskID": task,
+                    "StateCompact": "PD",
+                    "StdOut": "/w/slurm-%A_%a.out",
+                }
+            )
+        )
+        with pytest.raises(LogNotFoundError) as ei:
+            resolve_log_paths("123_4", run, search_dirs=["/l"])
+        assert ei.value.tried[-1] == "squeue: task 123_4 has not started"
+        assert "sacct" not in {c[0] for c in run.calls}
+
+    def test_sacct_pending_row(self):
+        row = "/w/slurm-%A_%a.out||/w|arr|bob|123_[3-9]|123\n"
+        run = FakeRunner((lambda a: a[0] == "sacct" and "StdOut" in a[-1], row, 0))
+        with pytest.raises(LogNotFoundError) as ei:
+            resolve_log_paths("123_4", run, search_dirs=["/l"])
+        assert ei.value.tried[-1] == "sacct: task 123_4 has not started"
+        assert not _finds(run.calls)
+
+    @pytest.mark.parametrize("task", ["5-9", "1-3", "0x1F", "1-9:2"])
+    def test_range_without_the_task_keeps_looking(self, task):
+        out = self.PENDING.replace("ArrayTaskId=3-9", f"ArrayTaskId={task}")
+        run = FakeRunner((_is("scontrol"), out, 0), _found("/l/slurm-123_4.out"))
+        loc = resolve_log_paths("123_4", run, search_dirs=["/l"])
+        assert (loc.source, loc.stdout) == ("pattern", "/l/slurm-123_4.out")
+
+
+class TestHugeOffsets:
+    @pytest.mark.parametrize("local", [False, True])
+    def test_offset_beyond_any_file_reads_from_the_start(self, tmp_path, local):
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("abc")
+        for offset in (2**63 - 1, 2**63, 2**64 + 5):
+            r = read_log(str(f), _local_runner(), offset=offset, local=local)
+            assert (r.content, r.next_offset, r.reset) == ("abc", 3, True)
+
+    @pytest.mark.parametrize("local", [False, True])
+    def test_huge_byte_caps(self, tmp_path, local):
+        import sys
+
+        from srunx.slurm.logs import read_log
+
+        f = tmp_path / "a.out"
+        f.write_text("a\nb\n")
+        for cap in (sys.maxsize, 2**64):
+            r = read_log(str(f), _local_runner(), max_bytes=cap, local=local)
+            assert (r.content, r.next_offset) == ("a\nb\n", 4)
+            r = read_log(
+                str(f), _local_runner(), max_bytes=cap, tail_lines=1, local=local
+            )
+            assert r.content == "b\n"

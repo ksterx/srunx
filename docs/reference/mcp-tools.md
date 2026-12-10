@@ -183,9 +183,13 @@ job ID under the job's `WorkDir` (depth 3), then a file-name search in an
 absolute `$SLURM_LOG_DIR` and the MCP server's current directory (local) or
 the home directory to depth 3 (SSH); `/tmp` is not one of these directories.
 The two searches accept only regular files owned by the cluster user, under
-the directory searched and without control characters in their path. `%A` /
-`%a` / `%j` / `%x` / `%u` in the path are expanded; for an array's own id the
-started task with the lowest id is used.
+the directory searched and without control characters in their path, and
+every read of a file found this way checks that again (a file replaced in
+between, for example by a symlink, is `log_unreadable`). `%A` / `%a` / `%j` /
+`%x` / `%u` in the path are expanded; for an array's own id the started task
+with the lowest id is used. A pending array task (`123_4` while Slurm lists
+task 4 as pending) is `log_not_found` with `task 123_4 has not started` in
+`tried`, without a directory search.
 
 **Return value:**
 
@@ -216,7 +220,8 @@ started task with the lowest id is used.
 `workdir`, `pattern`). `truncated` means more data exists (forward read) or
 older data was left out (tail read). An empty log file is a success with
 `empty: true`. When a log is shorter than the `offset` passed (a requeued job
-rewrote it), it is read from the start and the stream has `restarted: true`.
+rewrote it), or became shorter while it was read, it is read from the start and
+the stream has `restarted: true`.
 
 **Errors:** `log_not_found` (with `tried`, the sources consulted),
 `log_unreadable` (with `path`, e.g. the job is still pending), `usage_error`
