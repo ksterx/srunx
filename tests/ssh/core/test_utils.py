@@ -250,6 +250,16 @@ class TestQuerySlurmJobStateRequeue:
 
         assert query_slurm_job_state("123_4", execute, self._Log()) == ended
 
+    @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
+    def test_plain_id_with_no_row_is_not_an_end(self, ended: str) -> None:
+        """Codex review: squeue answers an unknown plain id with ``Invalid
+        job id``. Exit 0 with no row only comes from a partial answer: in a
+        federation where two clusters hold local id 123, an RPC failure to
+        the job's cluster leaves the other one's answer, whose 123 is
+        filtered out (job_info.c ``_load_fed_jobs``). The job may be
+        requeued or running there."""
+        assert self._state(ended, _squeue_answer()) == "ERROR"
+
     @pytest.mark.parametrize(
         "squeue",
         [
@@ -317,13 +327,19 @@ class TestQuerySlurmJobStateRequeue:
             "  srunx-state=PENDING  extra\n",
         ],
     )
-    def test_login_profile_output_is_not_a_row(self, prefix: str) -> None:
+    @pytest.mark.parametrize(
+        ("job_id", "expected"), [("123", "ERROR"), ("123_4", "PREEMPTED")]
+    )
+    def test_login_profile_output_is_not_a_row(
+        self, prefix: str, job_id: str, expected: str
+    ) -> None:
         """Only a line ending in ``srunx-state=<STATE>`` is a row: profile
-        output alone is no row, so with exit 0 the controller no longer
-        holds the job (it is never read as a state)."""
+        output alone is no row, never a state (exit 0 with no row: ERROR for
+        a plain id, a purged task for an array task)."""
         answer = _squeue_answer(stdout_prefix=prefix)
+        execute, _calls = self._cluster("PREEMPTED", answer, sacct_id=job_id)
 
-        assert self._state("PREEMPTED", answer) == "PREEMPTED"
+        assert query_slurm_job_state(job_id, execute, self._Log()) == expected
 
     @pytest.mark.parametrize("banner", ["banner:", "motd "])
     @pytest.mark.parametrize("sacct_id", ["123", "123_4"])

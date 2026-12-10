@@ -806,6 +806,12 @@ class TestJobStatusInBash:
 
         assert slurm.get_job_status("123_4") == "PREEMPTED"
 
+    def test_plain_id_with_no_row_keeps_polling(self, cluster):
+        """A partial (federation) answer: no row, exit 0, for a plain id."""
+        slurm = cluster()
+
+        assert slurm.get_job_status("123") == "ERROR"
+
     def test_squeue_variables_of_the_profile_are_removed(self, cluster):
         """A profile's SQUEUE_STATES would hide the job's rows (this fake
         squeue prints none while it is set)."""

@@ -20,6 +20,7 @@ import paramiko
 
 from srunx.common.exceptions import QueryEnvironmentError
 from srunx.common.logging import get_logger
+from srunx.domain.job_ids import array_task
 
 _logger = get_logger(__name__)
 
@@ -255,11 +256,14 @@ def _confirm_requeueable_end(
     is returned whatever the exit status, so the monitor keeps polling. With
     exit 0 and every row ended, the most severe end state. When the
     controller no longer holds the job, *ended* stands: ``Invalid job id``
-    with no row (one unknown id), or exit 0 with no row (an array task
-    purged while its siblings remain: squeue loads the array by its parent
-    id and filters the task out; a requeued task would still be listed).
-    Everything else is ``"ERROR"``, never an end: no marker (the command did
-    not finish), another failure, or ``SLURM_CLUSTERS`` naming several
+    with no row (one unknown id), or, for an array task (``123_4``) only,
+    exit 0 with no row (a task purged while its siblings remain: squeue
+    loads the array by its parent id and filters the task out; a requeued
+    task would still be listed). Everything else is ``"ERROR"``, never an
+    end: no marker (the command did not finish), another failure, exit 0
+    with no row for a plain id (squeue answers an unknown one with ``Invalid
+    job id``, so this is a partial answer, e.g. a federation whose cluster
+    holding the job did not reply), or ``SLURM_CLUSTERS`` naming several
     clusters or ``all`` (the rows may be another cluster's job with this
     id; scancel refuses this case too). A :class:`QueryEnvironmentError`
     from *execute* propagates.
@@ -294,14 +298,18 @@ def _confirm_requeueable_end(
     if active:
         return active[0]
     squeue_exit = int(marker.group(1))
-    if squeue_exit == 0:
-        if not states:
-            return ended
+    if squeue_exit == 0 and states:
         return min(states, key=_END_STATES_BY_SEVERITY.index)
-    if not states and "invalid job id" in stderr.lower():
+    if squeue_exit == 0:
+        if array_task(job_id) is not None:
+            return ended
+        reason = "exit 0 without a row for the job (a partial answer)"
+    elif not states and "invalid job id" in stderr.lower():
         return ended
-    detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
-    _warn_unconfirmed(job_id, ended, f"exit {squeue_exit}: {detail}", logger)
+    else:
+        detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
+        reason = f"exit {squeue_exit}: {detail}"
+    _warn_unconfirmed(job_id, ended, reason, logger)
     return "ERROR"
 
 
