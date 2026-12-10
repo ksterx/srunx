@@ -28,6 +28,12 @@ def _job_end(job_ops: Any, job_id: str) -> str | None:
     """A notice saying the job has ended, or ``None`` while it may still write."""
     try:
         state = str(job_ops.status(job_id).status.value)
+        if state == "UNKNOWN":
+            # ``status()`` has no JobStatus for some end states (NODE_FAIL,
+            # BOOT_FAIL, DEADLINE, ...); the queue snapshot keeps SLURM's.
+            snap = job_ops.queue_by_ids([job_id]).get(job_id)
+            if snap is not None:
+                state = str(snap.status)
     except JobNotFoundError:
         return f"(job {job_id} is no longer known to SLURM)"
     except Exception:  # noqa: BLE001 — a failed status check just means "keep following"

@@ -29,22 +29,11 @@ from collections.abc import Callable, Collection, Sequence
 
 from srunx.domain.job_ids import array_task, base_job_id
 from srunx.slurm.protocols import JobSnapshot
-from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
+from srunx.slurm.states import SEVERITY, SLURM_TERMINAL_JOB_STATES
 
-# Most severe first.
-SEVERITY: tuple[str, ...] = (
-    "FAILED",
-    "NODE_FAIL",
-    "OUT_OF_MEMORY",
-    "BOOT_FAIL",
-    "DEADLINE",
-    "TIMEOUT",
-    "PREEMPTED",
-    "CANCELLED",
-    "COMPLETED",
-)
-
-TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
+# ``SEVERITY`` (most severe first) and the end states are defined once, in
+# ``srunx.slurm.states`` (#298); both names stay importable from here.
+TERMINAL_STATES: frozenset[str] = SLURM_TERMINAL_JOB_STATES
 PENDING_STATES: frozenset[str] = frozenset(
     {
         "PENDING",

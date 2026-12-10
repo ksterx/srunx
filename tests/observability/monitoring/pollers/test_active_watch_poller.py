@@ -693,6 +693,43 @@ class TestWorkflowAggregation:
         assert run.status in {"pending", "running"}
         assert run.completed_at is None
 
+    @pytest.mark.parametrize("end_state", ["BOOT_FAIL", "DEADLINE"])
+    def test_child_end_closes_its_watch_notifies_and_fails_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """#298: one cycle stores the child's end, closes its job watch,
+        delivers its ``terminal`` notification and fails the run."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"841": "RUNNING"})
+        job_watch = _seed_open_job_watch(conn, "841")
+        _seed_pending_transition(conn, "841", "RUNNING")
+        endpoint_id = EndpointRepository(conn).create(
+            "slack_webhook", "primary", {"webhook_url": "https://example/hook"}
+        )
+        subscription_id = SubscriptionRepository(conn).create(
+            watch_id=job_watch, endpoint_id=endpoint_id, preset="terminal"
+        )
+
+        stub = StubSlurmClient({"841": JobSnapshot(status=end_state)})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        job_row = JobRepository(conn).get("841", scheduler_key="local")
+        assert job_row is not None and job_row.status == end_state
+        watch = WatchRepository(conn).get(job_watch)
+        assert watch is not None and watch.closed_at is not None
+        assert (
+            len(
+                DeliveryRepository(conn).list_by_subscription(
+                    subscription_id=subscription_id, status="pending"
+                )
+            )
+            == 1
+        )
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None and run.status == "failed"
+
 
 def _seed_run(conn: sqlite3.Connection, children: dict[str, str]) -> int:
     """A pending web run with a watch, its children stored with the given

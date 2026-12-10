@@ -302,6 +302,24 @@ class TestCancelWorkflowRun:
         assert result.status == "cancelled"
         assert _status(run_id) == "cancelled"
 
+    @pytest.mark.parametrize("end_state", ["BOOT_FAIL", "DEADLINE"])
+    def test_unknown_job_recorded_ended_is_no_warning(self, end_state: str) -> None:
+        """#298: every recorded end state counts as ended, not only those
+        JobStatus or the old terminal set had."""
+        from srunx.common.exceptions import JobNotFoundError
+
+        run_id = _run()
+        _job("10", run_id, name="a", status=end_state)
+
+        def forgotten(job_id: str) -> None:
+            raise JobNotFoundError(f"Job {job_id} not found")
+
+        result = cancel_workflow_run(run_id, cancel_job=forgotten)
+
+        assert result.cancelled_job_ids == ()
+        assert result.warnings == ()
+        assert _status(run_id) == "cancelled"
+
     def test_unknown_job_last_recorded_running_is_a_warning(self) -> None:
         """scancel may be asking another cluster than sbatch used, so an id it
         does not know only counts as ended when the run recorded it ended."""

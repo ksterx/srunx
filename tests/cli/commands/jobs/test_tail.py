@@ -526,6 +526,51 @@ class TestFollowEnd:
         assert result.exit_code == 0, result.output
         assert slept == [0.25]
 
+    @pytest.mark.parametrize("end_state", ["NODE_FAIL", "BOOT_FAIL", "DEADLINE"])
+    def test_local_follow_stops_at_an_end_state_status_cannot_name(
+        self, runner: CliRunner, end_state: str
+    ) -> None:
+        """#298: the local client's ``status()`` answers UNKNOWN for end
+        states JobStatus has no member for; SLURM's own state still ends it."""
+        import subprocess
+
+        from srunx.slurm.clients.local import LocalClient
+
+        def cluster(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            if cmd[0] == "squeue":
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "slurm_load_jobs error: Invalid job id specified"
+                )
+            assert cmd[0] == "sacct", cmd
+            if "JobID,JobName,State" in cmd:  # get_job_status
+                return subprocess.CompletedProcess(cmd, 0, f"12345|x|{end_state}\n", "")
+            row = f"12345|{end_state}|N/A|N/A|0:10|n1|1:0|x\n"
+            return subprocess.CompletedProcess(cmd, 0, row, "")
+
+        ticks: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            ticks.append(seconds)
+            if len(ticks) > 3:
+                raise KeyboardInterrupt  # still following: the test fails below
+
+        job_ops = LocalClient()
+        with (
+            patch.object(
+                job_ops,
+                "tail_log_incremental",
+                return_value=_chunk("", "", out_off=0, err_off=0),
+            ),
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=cluster),
+            _patched(job_ops, "local"),
+            patch("time.sleep", sleep),
+        ):
+            result = runner.invoke(app, _args("local", "--follow"))
+
+        assert result.exit_code == 0, result.output
+        assert f"finished: {end_state}" in result.stderr
+        assert ticks == []
+
     def test_ssh_follow_does_not_stop_at_job_end(self, runner: CliRunner) -> None:
         job_ops = MagicMock()
         job_ops.tail_log_incremental.return_value = _chunk("", "", out_off=0, err_off=0)
