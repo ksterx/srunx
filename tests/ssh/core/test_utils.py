@@ -239,9 +239,16 @@ class TestQuerySlurmJobStateRequeue:
 
         assert self._state(ended, answer) == ended
 
-    def test_exit_0_without_a_row_is_not_an_end(self) -> None:
-        """Codex review: the rows were lost or hidden, not a gone job."""
-        assert self._state("PREEMPTED", _squeue_answer()) == "ERROR"
+    @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
+    def test_array_task_gone_from_the_controller_has_ended(self, ended: str) -> None:
+        """Codex review: ``squeue -j 123_4`` loads the array by its parent id
+        and filters the task out (squeue opts.c / print.c ``_filter_job``),
+        so a task the controller purged while its siblings remain gets no
+        row and exit 0, not ``Invalid job id``. A requeued task would still
+        be listed (``-t all``), so the task has ended."""
+        execute, _calls = self._cluster(ended, _squeue_answer(), sacct_id="123_4")
+
+        assert query_slurm_job_state("123_4", execute, self._Log()) == ended
 
     @pytest.mark.parametrize(
         "squeue",
@@ -252,9 +259,18 @@ class TestQuerySlurmJobStateRequeue:
             ),
             ("", "", 255),
             ("srunx-state=PENDING\n", "", 0),  # no exit marker: did not finish
+            ("srunx-state=PREEMPTED\n", "", 0),  # an ended row, no exit marker
+            ("", "", 0),  # nothing at all
             TimeoutError("SSH command timed out"),
         ],
-        ids=["controller-down", "ssh-failure", "no-exit-marker", "timeout"],
+        ids=[
+            "controller-down",
+            "ssh-failure",
+            "no-exit-marker",
+            "ended-row-no-exit-marker",
+            "empty",
+            "timeout",
+        ],
     )
     def test_unconfirmed_end_is_not_an_end(self, squeue: object) -> None:
         """ERROR is not terminal: the monitor keeps polling (and its timeout
@@ -302,19 +318,23 @@ class TestQuerySlurmJobStateRequeue:
         ],
     )
     def test_login_profile_output_is_not_a_row(self, prefix: str) -> None:
-        """Only a line ending in ``srunx-state=<STATE>`` is a row. With no
-        row and exit 0 nothing is confirmed."""
+        """Only a line ending in ``srunx-state=<STATE>`` is a row: profile
+        output alone is no row, so with exit 0 the controller no longer
+        holds the job (it is never read as a state)."""
         answer = _squeue_answer(stdout_prefix=prefix)
 
-        assert self._state("PREEMPTED", answer) == "ERROR"
+        assert self._state("PREEMPTED", answer) == "PREEMPTED"
 
     @pytest.mark.parametrize("banner", ["banner:", "motd "])
-    def test_banner_glued_to_the_first_row(self, banner: str) -> None:
+    @pytest.mark.parametrize("sacct_id", ["123", "123_4"])
+    def test_banner_glued_to_the_first_row(self, banner: str, sacct_id: str) -> None:
         """Codex review: a login file printing without a final newline glues
-        its text to squeue's first row; the row still counts."""
+        its text to squeue's first row; the row still counts. Dropping it
+        would read as "no row", which now means the job has ended."""
         answer = _squeue_answer("PENDING", stdout_prefix=banner)
+        execute, _calls = self._cluster("PREEMPTED", answer, sacct_id=sacct_id)
 
-        assert self._state("PREEMPTED", answer) == "PENDING"
+        assert query_slurm_job_state(sacct_id, execute, self._Log()) == "PENDING"
 
     def test_profile_lines_around_the_rows_are_ignored(self) -> None:
         answer = _squeue_answer(

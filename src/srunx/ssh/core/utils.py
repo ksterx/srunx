@@ -252,15 +252,17 @@ def _confirm_requeueable_end(
     ``squeue -t all`` (no pipe; its exit status comes back on a marker line,
     :data:`_REQUEUE_CHECK`). Any row still active (``PENDING`` /
     ``REQUEUED`` / ``RUNNING`` after a requeue, also one task of an array)
-    is returned whatever the exit status, so the monitor keeps polling. Only
-    ``Invalid job id`` with no row (squeue's answer for one id the
-    controller no longer holds) means the job is gone and *ended* stands;
-    with exit 0 and every row ended, the most severe end state. Everything
-    else is ``"ERROR"``, never an end: no marker (the command did not
-    finish), exit 0 without a row (the rows were lost or hidden), another
-    failure, or ``SLURM_CLUSTERS`` naming several clusters or ``all`` (the
-    rows may be another cluster's job with this id; scancel refuses this
-    case too). A :class:`QueryEnvironmentError` from *execute* propagates.
+    is returned whatever the exit status, so the monitor keeps polling. With
+    exit 0 and every row ended, the most severe end state. When the
+    controller no longer holds the job, *ended* stands: ``Invalid job id``
+    with no row (one unknown id), or exit 0 with no row (an array task
+    purged while its siblings remain: squeue loads the array by its parent
+    id and filters the task out; a requeued task would still be listed).
+    Everything else is ``"ERROR"``, never an end: no marker (the command did
+    not finish), another failure, or ``SLURM_CLUSTERS`` naming several
+    clusters or ``all`` (the rows may be another cluster's job with this
+    id; scancel refuses this case too). A :class:`QueryEnvironmentError`
+    from *execute* propagates.
     """
     try:
         stdout, stderr, _ = execute(_REQUEUE_CHECK.format(job_id=job_id))
@@ -292,16 +294,14 @@ def _confirm_requeueable_end(
     if active:
         return active[0]
     squeue_exit = int(marker.group(1))
-    if squeue_exit == 0 and states:
-        return min(states, key=_END_STATES_BY_SEVERITY.index)
-    if squeue_exit != 0 and not states and "invalid job id" in stderr.lower():
-        return ended
     if squeue_exit == 0:
-        reason = "exit 0 without a row for the job"
-    else:
-        detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
-        reason = f"exit {squeue_exit}: {detail}"
-    _warn_unconfirmed(job_id, ended, reason, logger)
+        if not states:
+            return ended
+        return min(states, key=_END_STATES_BY_SEVERITY.index)
+    if not states and "invalid job id" in stderr.lower():
+        return ended
+    detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
+    _warn_unconfirmed(job_id, ended, f"exit {squeue_exit}: {detail}", logger)
     return "ERROR"
 
 

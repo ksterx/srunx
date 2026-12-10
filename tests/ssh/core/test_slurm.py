@@ -799,6 +799,13 @@ class TestJobStatusInBash:
 
         assert slurm.get_job_status("123") == "PREEMPTED"
 
+    def test_array_task_gone_from_the_controller_has_ended(self, cluster):
+        """squeue prints no row and exits 0 for a purged task of an array
+        whose siblings remain (it loads the array by its parent id)."""
+        slurm = cluster(sacct="123_4        PREEMPTED")
+
+        assert slurm.get_job_status("123_4") == "PREEMPTED"
+
     def test_squeue_variables_of_the_profile_are_removed(self, cluster):
         """A profile's SQUEUE_STATES would hide the job's rows (this fake
         squeue prints none while it is set)."""

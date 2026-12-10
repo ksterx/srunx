@@ -604,11 +604,12 @@ failed and is retried like any failed job. Slurm can requeue a `PREEMPTED`,
 `NODE_FAIL` or `BOOT_FAIL` job under the same id, so for these srunx first asks
 `squeue` whether the job (or, for an array, any of its tasks) is queued again;
 if it is, srunx keeps waiting for it instead of submitting a second copy. srunx
-treats the job as ended only when `squeue` says it no longer knows the job
-(`Invalid job id`). When `squeue` does not answer, answers without a row for
-the job, or `SLURM_CLUSTERS` names several clusters (or `all`) so its rows may
-belong to another cluster's job, srunx keeps waiting too, and warns at most
-every 5 minutes; `SRUNX_SSH_MONITOR_TIMEOUT` limits that wait.
+treats the job as ended only when `squeue` lists every row as ended, or no
+longer holds the job (`Invalid job id`, or no row for an array task). When
+`squeue` does not answer, or `SLURM_CLUSTERS` names several clusters (or
+`all`) so its rows may belong to another cluster's job, srunx keeps waiting
+too, and warns at most every 5 minutes; `SRUNX_SSH_MONITOR_TIMEOUT` limits
+that wait.
 
 srunx removes inherited `SQUEUE_*` and `SACCT_*` variables before it asks for
 a job's state, because they filter what `squeue` and `sacct` print. If your
