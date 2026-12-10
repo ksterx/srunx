@@ -774,7 +774,8 @@ def slurm_runner_for(
     joined with ``shlex.quote`` and run through the adapter's SLURM
     environment. Either way a path inside the argv is never interpreted.
     Returns ``(stdout, stderr, exit code)``; a command that cannot be started
-    is exit code 127 rather than an exception.
+    is exit code 127 rather than an exception. Over SSH a lost connection is
+    raised as a :class:`TransportError`.
     """
     if rt.transport_type == "ssh":
         run_slurm = getattr(rt.job_ops, "run_slurm_command", None)
@@ -783,8 +784,12 @@ def slurm_runner_for(
                 f"Cluster {rt.label!r} has no SLURM command runner over SSH"
             )
 
+        from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
+
         def ssh_run(argv: Sequence[str]) -> tuple[str, str, int]:
-            return run_slurm(shlex.join(argv))  # type: ignore[no-any-return]
+            # A dropped connection must not read as a failed command (#272).
+            with ssh_transport_errors():
+                return run_slurm(shlex.join(argv))  # type: ignore[no-any-return]
 
         return ssh_run
 

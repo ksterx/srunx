@@ -55,7 +55,9 @@ def _run_tail_follow(
     its text differs from the previous one, so a job that has no log yet
     does not repeat the same line every poll. Offsets stay where they were
     on a failed poll, so the log is picked up from its start once it
-    appears.
+    appears. A log that became shorter than the offset (a requeued job
+    rewrote it) is read again from the start after a notice, as ``tail -f``
+    does.
 
     Log writes go straight to ``sys.stdout`` / ``sys.stderr`` (not
     through Rich) because this is an append-oriented stream, not a
@@ -91,6 +93,14 @@ def _run_tail_follow(
         except Exception as exc:  # noqa: BLE001 — keep the tail alive through transient errors
             notice(f"(poll failed, retrying: {exc})")
             return False
+        if getattr(chunk, "restarted", False) is True:
+            # Each rewrite is news, so this bypasses the repeat filter.
+            typer.secho(
+                "(log file was rewritten; reading it from the start)",
+                err=True,
+                fg=typer.colors.BRIGHT_BLACK,
+            )
+            shown[0] = None
         offsets[0], offsets[1] = chunk.stdout_offset, chunk.stderr_offset
         return _write(chunk)
 

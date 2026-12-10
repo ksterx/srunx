@@ -46,7 +46,7 @@ from srunx.domain.job_ids import normalize_job_id
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
 # are referenced in default-value position on ``_record_job_submission``,
 # which ``from __future__ import annotations`` does not defer.
-from srunx.slurm.clients._ssh_helpers import _MountsOnly
+from srunx.slurm.clients._ssh_helpers import _MountsOnly, ssh_transport_errors
 from srunx.slurm.clients._ssh_queries import (
     get_job as _get_job,
 )
@@ -77,6 +77,7 @@ from srunx.slurm.clients._ssh_types import (
     _resolve_monitor_timeout_default,
 )
 from srunx.slurm.logs import (
+    JobLogChunk,
     LocationCache,
     RunCmd,
     default_search_dirs,
@@ -641,38 +642,20 @@ class SlurmSSHClient:
     def _log_runners(self) -> tuple[RunCmd, RunCmd]:
         """``(run, slow_run)``: argv runners for the log lookup and reads.
 
-        Both go through :meth:`run_slurm_command`, which takes ``_io_lock``
-        per command, so a status poll is not stuck behind a slow ``find``.
-        ``slow_run`` has :attr:`long_command_timeout` for the ``find``
-        searches and unbounded reads, which can stay silent for minutes. An
-        SSH failure is raised as a :class:`TransportError`, which ends the
-        lookup: a dropped connection is not a missing log.
+        Both go through :meth:`run_slurm_command`. Each command holds
+        ``_io_lock`` for as long as it runs (a slow ``find`` included), so
+        other calls on this adapter, such as a Web status poll, wait for that
+        command; the lock is released between commands. ``slow_run`` has
+        :attr:`long_command_timeout` for the ``find`` searches and unbounded
+        reads, which can stay silent for minutes. An SSH failure is raised as
+        a :class:`TransportError`, which ends the lookup: a dropped
+        connection is not a missing log.
         """
-        import paramiko
-
-        from srunx.common.exceptions import (
-            TransportAuthError,
-            TransportConnectionError,
-            TransportError,
-            TransportTimeoutError,
-        )
 
         def runner(timeout: float | None) -> RunCmd:
             def run(argv: Sequence[str]) -> tuple[str, str, int]:
-                try:
+                with ssh_transport_errors():
                     return self.run_slurm_command(shlex.join(argv), timeout=timeout)
-                except TransportError:
-                    raise
-                except paramiko.AuthenticationException as exc:
-                    raise TransportAuthError(
-                        f"SSH authentication failed: {exc}"
-                    ) from exc
-                except TimeoutError as exc:
-                    raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
-                except (paramiko.SSHException, OSError, EOFError) as exc:
-                    raise TransportConnectionError(
-                        f"SSH connection failed: {exc}"
-                    ) from exc
 
             return run
 
@@ -706,8 +689,21 @@ class SlurmSSHClient:
                 (job still pending, permission denied).
             TransportError: The cluster could not be asked.
         """
+        chunk = self._read_job_logs(
+            job_id, job_name, stdout_offset, stderr_offset, last_n
+        )
+        return chunk.stdout, chunk.stderr, chunk.stdout_offset, chunk.stderr_offset
+
+    def _read_job_logs(
+        self,
+        job_id: str,
+        job_name: str | None,
+        stdout_offset: int,
+        stderr_offset: int,
+        last_n: int | None,
+    ) -> JobLogChunk:
         run, slow_run = self._log_runners()
-        chunk = read_job_logs(
+        return read_job_logs(
             job_id,
             run,
             local=False,
@@ -720,7 +716,6 @@ class SlurmSSHClient:
             last_n=last_n,
             cache=self._log_locations,
         )
-        return chunk.stdout, chunk.stderr, chunk.stdout_offset, chunk.stderr_offset
 
     def get_job_status(self, job_id: str) -> str:
         """Get job status string.
@@ -745,8 +740,13 @@ class SlurmSSHClient:
         caller that must tell "the command failed" from "no rows" (snapshot
         prune) can judge the exit code itself. ``timeout`` overrides the
         cluster's command timeout (see :attr:`long_command_timeout`).
+
+        Raises:
+            TransportError: The command could not be run (connection lost,
+                authentication refused, timed out); paramiko and socket errors
+                are raised as its subclasses (see ``ssh_transport_errors``).
         """
-        with self._io_lock:
+        with ssh_transport_errors(), self._io_lock:
             self._ensure_connected()
             slurm = self._client.slurm
             # execute_slurm_command only rewrites a command that *starts with* a
@@ -1103,8 +1103,8 @@ class SlurmSSHClient:
     ) -> LogChunk:
         """Return new log content since the given byte offsets.
 
-        Thin wrapper around :meth:`get_job_output` which already returns
-        ``(stdout, stderr, new_stdout_offset, new_stderr_offset)``. Pure
+        Same read as :meth:`get_job_output`, plus ``restarted`` when a log
+        was shorter than its offset and was read again from the start. Pure
         function: no stdout writes, no blocking. Callers that want
         ``tail -f`` semantics poll this method in a loop.
 
@@ -1112,38 +1112,19 @@ class SlurmSSHClient:
         0, so a ``tail -f -n N`` kicks off with only the tail of a large log
         on the wire). ``job_name`` is used by the filename-pattern fallback.
         Raises ``LogNotFoundError`` / ``LogUnreadableError`` like
-        :meth:`get_job_output`.
+        :meth:`get_job_output`; SSH failures are ``TransportError`` subclasses.
         """
-
-        import paramiko
-
-        from srunx.common.exceptions import (
-            TransportAuthError,
-            TransportConnectionError,
-            TransportTimeoutError,
-        )
         from srunx.slurm.protocols import LogChunk
 
-        try:
-            stdout, stderr, new_stdout_offset, new_stderr_offset = self.get_job_output(
-                normalize_job_id(job_id),
-                job_name=job_name,
-                stdout_offset=stdout_offset,
-                stderr_offset=stderr_offset,
-                last_n=last_n,
-            )
-        except paramiko.AuthenticationException as exc:
-            raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
-        except TimeoutError as exc:
-            raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
-        except paramiko.SSHException as exc:
-            raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
-
+        chunk = self._read_job_logs(
+            normalize_job_id(job_id), job_name, stdout_offset, stderr_offset, last_n
+        )
         return LogChunk(
-            stdout=stdout,
-            stderr=stderr,
-            stdout_offset=new_stdout_offset,
-            stderr_offset=new_stderr_offset,
+            stdout=chunk.stdout,
+            stderr=chunk.stderr,
+            stdout_offset=chunk.stdout_offset,
+            stderr_offset=chunk.stderr_offset,
+            restarted=chunk.restarted,
         )
 
     # ── Workflow executor surface ────────────────

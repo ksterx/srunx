@@ -413,7 +413,8 @@ class LocalClient:
         ``last_n`` is honoured on the initial read (both offsets 0): only
         the last N lines are returned (at most 16 MiB) and the offsets point
         at the end of the file. A call with an offset above 0 reuses the
-        location found by the previous call for this job.
+        location found by the previous call for this job; a log shorter than
+        its offset is read from the start and ``restarted`` is set.
 
         Raises:
             LogNotFoundError: No log path could be found.
@@ -438,6 +439,7 @@ class LocalClient:
             stderr=chunk.stderr,
             stdout_offset=chunk.stdout_offset,
             stderr_offset=chunk.stderr_offset,
+            restarted=chunk.restarted,
         )
 
     def submit_remote_sbatch(

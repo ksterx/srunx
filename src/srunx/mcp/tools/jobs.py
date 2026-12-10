@@ -637,7 +637,9 @@ def get_job_logs(
     (stdout) / ``stderr_offset`` (stderr); an offset above 0 reads forward
     from that byte, up to ``max_bytes``. ``tail_lines=None`` with offset 0
     reads forward from the start. ``truncated`` tells you more data exists
-    (forward read) or older data was left out (tail read).
+    (forward read) or older data was left out (tail read). A log shorter
+    than its offset was rewritten (e.g. a requeued job): it is read from the
+    start and the stream has ``restarted: true``.
 
     Errors: ``log_not_found`` (with ``tried``, the sources consulted),
     ``log_unreadable`` (with ``path``), ``usage_error``. An empty log file is
@@ -712,6 +714,9 @@ def get_job_logs(
                     "truncated": read.truncated,
                     "empty": read.size == 0,
                 }
+                if read.reset:
+                    # Shorter than the offset: rewritten, read from the start.
+                    result[name]["restarted"] = True
             return ok(**result)
     except Exception as e:
         return error_from_exception(e)

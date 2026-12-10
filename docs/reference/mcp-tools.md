@@ -181,9 +181,11 @@ The log is found the same way as `srunx tail` finds it, on local and SSH
 clusters: `scontrol`, `squeue`, `sacct` (finished jobs), a file named after the
 job ID under the job's `WorkDir` (depth 3), then a file-name search in an
 absolute `$SLURM_LOG_DIR` and the MCP server's current directory (local) or
-the home directory to depth 3 (SSH). `/tmp` is not searched unless
-`$SLURM_LOG_DIR` points there. `%A` / `%a` / `%j` / `%x` / `%u` in the path are
-expanded.
+the home directory to depth 3 (SSH); `/tmp` is not one of these directories.
+The two searches accept only regular files owned by the cluster user, under
+the directory searched and without control characters in their path. `%A` /
+`%a` / `%j` / `%x` / `%u` in the path are expanded; for an array's own id the
+started task with the lowest id is used.
 
 **Return value:**
 
@@ -213,7 +215,8 @@ expanded.
 `source` says where the path came from (`scontrol`, `squeue`, `sacct`,
 `workdir`, `pattern`). `truncated` means more data exists (forward read) or
 older data was left out (tail read). An empty log file is a success with
-`empty: true`.
+`empty: true`. When a log is shorter than the `offset` passed (a requeued job
+rewrote it), it is read from the start and the stream has `restarted: true`.
 
 **Errors:** `log_not_found` (with `tried`, the sources consulted),
 `log_unreadable` (with `path`, e.g. the job is still pending), `usage_error`

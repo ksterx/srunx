@@ -82,3 +82,45 @@ class TestRunSlurmCmd:
         client._client.slurm.execute_slurm_command.assert_called_once_with(
             "squeue --jobs 1", timeout=None
         )
+
+
+class TestSshTransportErrors:
+    """paramiko / socket failures leave as TransportError subclasses (#272)."""
+
+    @pytest.mark.parametrize(
+        ("raised", "expected"),
+        [
+            ("auth", "TransportAuthError"),
+            ("channel", "TransportConnectionError"),
+            ("eof", "TransportConnectionError"),
+            ("oserror", "TransportConnectionError"),
+            ("timeout", "TransportTimeoutError"),
+        ],
+    )
+    def test_mapping(self, raised: str, expected: str) -> None:
+        import paramiko
+
+        from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
+
+        exc = {
+            "auth": paramiko.AuthenticationException("denied"),
+            "channel": paramiko.ChannelException(2, "Connect failed"),
+            "eof": EOFError(),
+            "oserror": ConnectionResetError("reset"),
+            "timeout": TimeoutError("slow"),
+        }[raised]
+        with pytest.raises(Exception) as info:
+            with ssh_transport_errors():
+                raise exc
+        assert type(info.value).__name__ == expected
+        assert info.value.__cause__ is exc
+
+    def test_transport_and_other_errors_pass_unchanged(self) -> None:
+        from srunx.common.exceptions import TransportTimeoutError
+        from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
+
+        for exc in (TransportTimeoutError("t"), ValueError("v")):
+            with pytest.raises(type(exc)) as info:
+                with ssh_transport_errors():
+                    raise exc
+            assert info.value is exc

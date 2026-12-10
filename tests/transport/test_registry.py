@@ -620,6 +620,24 @@ class TestSlurmRunnerFor:
         (cmd,), _ = handle.job_ops.run_slurm_command.call_args
         assert cmd == "tail -c 5 -- '/w/a b; $(touch x).out'"
 
+    def test_ssh_maps_paramiko_errors(self):
+        """A raw paramiko error is a transport error, not a failed command (#272)."""
+        import paramiko
+
+        from srunx.common.exceptions import TransportConnectionError
+        from srunx.slurm.logs import default_search_dirs, resolve_log_paths
+        from srunx.transport import slurm_runner_for
+
+        handle = _fake_ssh_handle("foo")
+        handle.job_ops.run_slurm_command.side_effect = paramiko.ChannelException(
+            2, "Connect failed"
+        )
+        rt = ResolvedTransport(label="foo", source="--cluster", handle=handle)
+        run = slurm_runner_for(rt)
+        with pytest.raises(TransportConnectionError):
+            resolve_log_paths("55", run, search_dirs=default_search_dirs("ssh"))
+        assert handle.job_ops.run_slurm_command.call_count == 1
+
     def test_ssh_without_runner_is_a_transport_error(self):
         import dataclasses
 

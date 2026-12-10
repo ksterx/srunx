@@ -192,13 +192,17 @@ class TestSlurmSSHClientProtocolCompliance:
     def test_ssh_adapter_tail_log_incremental_returns_log_chunk(self) -> None:
         """``tail_log_incremental`` returns a Pydantic LogChunk."""
         from srunx.slurm.clients.ssh import SlurmSSHClient
+        from srunx.slurm.logs import JobLogChunk, LogLocation
         from srunx.slurm.protocols import LogChunk
 
-        with patch.object(
-            SlurmSSHClient,
-            "get_job_output",
-            return_value=("stdout bytes", "stderr bytes", 12, 12),
-        ):
+        read = JobLogChunk(
+            "stdout bytes",
+            "stderr bytes",
+            12,
+            12,
+            LogLocation(None, None, "pattern", None),
+        )
+        with patch.object(SlurmSSHClient, "_read_job_logs", return_value=read):
             adapter = SlurmSSHClient.__new__(SlurmSSHClient)
             chunk = adapter.tail_log_incremental(
                 job_id="1",

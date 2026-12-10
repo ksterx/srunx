@@ -83,6 +83,23 @@ def test_connection_error_propagates() -> None:
         client.run_slurm_command("x")
 
 
+def test_paramiko_error_is_a_transport_error() -> None:
+    """Every caller sees a dropped channel as a transport failure (#272)."""
+    from unittest.mock import patch
+
+    import paramiko
+
+    from srunx.common.exceptions import TransportConnectionError
+
+    client, execute_mock = _client()
+    execute_mock.side_effect = paramiko.ChannelException(2, "Connect failed")
+    with (
+        patch.object(client, "_ensure_connected"),
+        pytest.raises(TransportConnectionError),
+    ):
+        client.run_slurm_command("squeue -h")
+
+
 def _bash_runner(client_exec: MagicMock, env_path: str):
     """Make the fake paramiko layer run commands through a real bash."""
 

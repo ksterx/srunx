@@ -15,7 +15,11 @@ All take a :data:`RunCmd`: a callable that runs an argv list and returns
 ``(stdout, stderr, exit_code)``. The local runner passes the argv to
 ``subprocess`` without a shell and the SSH runner joins it with
 ``shlex.quote``, so a path that came from another user's job record is never
-interpreted by a shell. A runner that raises
+interpreted by a shell. Over SSH every command runs in a login shell whose
+profile may print on stdout, so the searches, the ``$HOME`` lookup and every
+read print marker lines carrying a token new for each call, and only the
+output after (and, for reads, before) them is used; SLURM answers are parsed
+record by record and ignore lines that are not one. A runner that raises
 :class:`~srunx.common.exceptions.TransportError` means the cluster gave no
 answer; that error propagates instead of being reported as a missing or
 unreadable log.
@@ -25,8 +29,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fnmatch
 import os
 import re
+import secrets
 import sys
 import threading
 from collections import OrderedDict
@@ -82,6 +88,9 @@ class LogRead:
     next_offset: int
     truncated: bool
     size: int | None
+    # The file was shorter than the offset asked for (rewritten, e.g. by a
+    # requeued job), so it was read from the start.
+    reset: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,6 +114,8 @@ class JobLogChunk:
     stdout_offset: int
     stderr_offset: int
     location: LogLocation
+    # A stream was shorter than its offset and was read from the start.
+    restarted: bool = False
 
 
 @dataclass(frozen=True)
@@ -217,14 +228,70 @@ def _finalize(
 
 # --- sources ---------------------------------------------------------------
 
+# Slurm's NO_VAL: what ``%a`` becomes in the record of an array's pending tasks.
+_NO_VAL = "4294967294"
 
-def _from_scontrol(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
-    out, rc = _run(run_cmd, ["scontrol", "show", "job", job_id])
-    if rc != 0 or not out.strip():
+
+class _NoUsableRecord(Exception):
+    """The source knows the job, but none of its records can name its log."""
+
+
+@dataclass(frozen=True)
+class _Record:
+    """One job record of a source, with what decides whether it may be used."""
+
+    facts: _JobFacts
+    task: str | None = None  # array task id as reported; None: not an array task
+    pending: bool = False
+
+
+def _single_task(task: str | None) -> bool:
+    return task is not None and task.isdigit() and task != _NO_VAL
+
+
+def _pick(records: Sequence[_Record], job_id: str) -> _JobFacts | None:
+    """The record whose log paths belong to *job_id*.
+
+    A record of several array tasks (``ArrayTaskId=3-9``, ``123_[3-9]``) or
+    with Slurm's NO_VAL task id never names a log: its ``%a`` is a range or
+    4294967294, as with array states, where range rows never decide a single
+    task. For an array's own id the started task with the lowest id is used.
+    Raises :class:`_NoUsableRecord` when the source knows the job but no
+    record fits.
+    """
+    if not records:
         return None
-    # Several records come back for an array parent; the first is enough.
-    records = re.split(r"(?m)^(?=\s*JobId=)", out)
-    block = next((r for r in records if "JobId=" in r), out)
+    req_array, req_task = _requested_array_ids(job_id)
+    if req_task is not None:
+        for r in records:
+            if r.task == req_task and r.facts.array_job_id in (None, req_array):
+                return r.facts
+        if all(r.task is None and r.facts.array_job_id is None for r in records):
+            # The source answered for the task without array fields; the
+            # requested id fills %A / %a (see _finalize).
+            return records[0].facts
+        raise _NoUsableRecord(f"task {job_id} has not started")
+
+    array = [
+        r for r in records if r.task is not None and r.facts.array_job_id == job_id
+    ]
+    if not array:
+        usable = [r for r in records if r.task is None or _single_task(r.task)]
+        own = [r for r in usable if r.facts.own_id == job_id]
+        if own or usable:
+            return (own or usable)[0].facts
+        raise _NoUsableRecord("only records of several array tasks")
+    started = [r for r in array if _single_task(r.task) and not r.pending]
+    if started:
+        # Digit strings of different lengths: shorter is lower (no int()).
+        return min(started, key=lambda r: (len(r.task or ""), r.task or "")).facts
+    tasks = ", ".join(dict.fromkeys(r.task or "" for r in array))
+    raise _NoUsableRecord(
+        f"array job {job_id} has no started task (tasks {tasks}); use {job_id}_<task>"
+    )
+
+
+def _scontrol_record(block: str) -> _Record:
     values: dict[str, str] = {}
     for line in block.splitlines():
         stripped = line.strip()
@@ -239,10 +306,14 @@ def _from_scontrol(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
             m = re.search(r"JobName=(.*)$", stripped)
             if m:
                 values["JobName"] = m.group(1)
+        m = re.search(r"\bJobState=(\S+)", stripped)
+        if m:
+            values["JobState"] = m.group(1)
         m = re.search(r"UserId=([^(\s]+)", stripped)
         if m:
             values["UserId"] = m.group(1)
-    return _JobFacts(
+    task = _clean(values.get("ArrayTaskId"))
+    facts = _JobFacts(
         stdout=_clean(values.get("StdOut")),
         stderr=_clean(values.get("StdErr")),
         workdir=_clean(values.get("WorkDir")),
@@ -250,40 +321,87 @@ def _from_scontrol(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
         user=_clean(values.get("UserId")),
         own_id=_clean(values.get("JobId")),
         array_job_id=_clean(values.get("ArrayJobId")),
-        array_task_id=_clean(values.get("ArrayTaskId")),
+        array_task_id=task if _single_task(task) else None,
     )
+    return _Record(facts, task, values.get("JobState") == "PENDING")
 
 
-def _squeue_field(run_cmd: RunCmd, job_id: str, field: str) -> str | None:
-    out, rc = _run(run_cmd, ["squeue", "-h", "-j", job_id, "-O", f"{field}:2048"])
+def _from_scontrol(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
+    out, rc = _run(run_cmd, ["scontrol", "show", "job", job_id])
     if rc != 0:
         return None
-    first = out.strip().splitlines()
-    return _clean(first[0]) if first else None
+    # One record per array task Slurm keeps apart (its pending tasks share
+    # one); text before the first record, such as a login banner, is not one.
+    blocks = re.split(r"(?m)^(?=[ \t]*JobId=)", out)
+    records = [_scontrol_record(b) for b in blocks if re.match(r"[ \t]*JobId=", b)]
+    return _pick(records, job_id)
+
+
+# Each field is followed by this separator, so a row splits into exactly one
+# part per field plus an empty tail; any other count (a login banner, a value
+# containing the separator) is not used.
+_SQUEUE_SEP = "|srunx|"
+_SQUEUE_FIELDS = (
+    ("JobID", 64),
+    ("ArrayJobID", 64),
+    ("ArrayTaskID", 1024),
+    ("StateCompact", 32),
+    ("UserName", 256),
+    ("Name", 1024),
+    ("WorkDir", 4096),
+    ("StdOut", 4096),
+    ("StdErr", 4096),
+)
 
 
 def _from_squeue(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
-    # One call per field: a path containing spaces cannot blur the boundary
-    # between StdOut and StdErr.
-    stdout = _squeue_field(run_cmd, job_id, "StdOut")
-    stderr = _squeue_field(run_cmd, job_id, "StdErr")
-    if stdout is None and stderr is None:
+    # One call for every field, so the values of different rows cannot mix.
+    # Pending tasks of an array are left on one row (a range, never used).
+    fmt = ",".join(f"{name}:{width}{_SQUEUE_SEP}" for name, width in _SQUEUE_FIELDS)
+    out, rc = _run(run_cmd, ["squeue", "-h", "-j", job_id, "-O", fmt])
+    if rc != 0:
         return None
-    ids = _squeue_field(run_cmd, job_id, "JobID")
-    return _JobFacts(
-        stdout=stdout,
-        stderr=stderr,
-        workdir=_squeue_field(run_cmd, job_id, "WorkDir"),
-        name=_squeue_field(run_cmd, job_id, "Name"),
-        user=_squeue_field(run_cmd, job_id, "UserName"),
-        own_id=ids.split("_")[0] if ids and ids.split("_")[0].isdigit() else None,
-        array_job_id=_squeue_field(run_cmd, job_id, "ArrayJobID"),
-        array_task_id=_squeue_field(run_cmd, job_id, "ArrayTaskID"),
-    )
+    records: list[_Record] = []
+    for line in out.split("\n"):
+        parts = line.split(_SQUEUE_SEP)
+        if len(parts) != len(_SQUEUE_FIELDS) + 1 or parts[-1].strip():
+            continue
+        jid, array_job_id, task, state, user, name, workdir, stdout, stderr = (
+            _clean(p) for p in parts[:-1]
+        )
+        if jid is None:
+            continue
+        if task is None:
+            array_job_id = None  # squeue reports a plain job's own id here
+        facts = _JobFacts(
+            stdout=stdout,
+            stderr=stderr,
+            workdir=workdir,
+            name=name,
+            user=user,
+            own_id=jid if jid.isdigit() else None,
+            array_job_id=array_job_id,
+            array_task_id=task if _single_task(task) else None,
+        )
+        records.append(_Record(facts, task, state == "PD"))
+    if not any(r.facts.stdout or r.facts.stderr for r in records):
+        return None
+    return _pick(records, job_id)
 
 
-def _first_row(out: str, rc: int) -> list[str]:
-    return out.strip().splitlines()[0].split("|") if rc == 0 and out.strip() else []
+_SACCT_JOB_ID = re.compile(r"\d+(?:_(?:\d+|\[[^\]]*\]))?")
+
+
+def _sacct_rows(out: str, rc: int, width: int) -> list[list[str]]:
+    """Rows of *width* fields with a job id; anything else is not a row."""
+    if rc != 0:
+        return []
+    rows = []
+    for line in out.split("\n"):
+        row = [f.strip() for f in line.split("|")]
+        if len(row) == width and _SACCT_JOB_ID.fullmatch(row[-2]):
+            rows.append(row)
+    return rows
 
 
 def _from_sacct(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
@@ -291,43 +409,86 @@ def _from_sacct(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
     out, rc = _run(
         run_cmd, [*base, "StdOut,StdErr,WorkDir,JobName,User,JobID,JobIDRaw"]
     )
-    row = _first_row(out, rc)
-    has_paths = len(row) == 7
-    if not has_paths:
+    rows = _sacct_rows(out, rc, 7)
+    if not rows:
         # Older Slurm: sacct has no StdOut / StdErr fields.
         out, rc = _run(run_cmd, [*base, "WorkDir,JobName,User,JobID,JobIDRaw"])
-        row = _first_row(out, rc)
-        if len(row) != 5:
-            return None
-        row = ["", "", *row]
-    stdout, stderr, workdir, name, user, jid, raw = (f.strip() for f in row)
-    array_job_id, array_task_id = _requested_array_ids(jid)
-    return _JobFacts(
-        stdout=_clean(stdout),
-        stderr=_clean(stderr),
-        workdir=_clean(workdir),
-        name=_clean(name),
-        user=_clean(user),
-        own_id=raw if raw.isdigit() else None,
-        array_job_id=array_job_id,
-        array_task_id=array_task_id,
-    )
+        rows = [["", "", *row] for row in _sacct_rows(out, rc, 5)]
+    records: list[_Record] = []
+    for stdout, stderr, workdir, name, user, jid, raw in rows:
+        task = array_task(jid)
+        facts = _JobFacts(
+            stdout=_clean(stdout),
+            stderr=_clean(stderr),
+            workdir=_clean(workdir),
+            name=_clean(name),
+            user=_clean(user),
+            own_id=raw if raw.isdigit() else None,
+            array_job_id=base_job_id(jid) if task is not None else None,
+            array_task_id=task if _single_task(task) else None,
+        )
+        # A task has its own row once it started; pending ones share a range row.
+        records.append(_Record(facts, task))
+    return _pick(records, job_id)
+
+
+def _token() -> str:
+    """A marker no login banner, log line or job can contain in advance."""
+    return secrets.token_hex(8)
+
+
+def _after_marker(out: str, marker: str) -> list[str] | None:
+    """The lines after the first line that is exactly *marker*, if any."""
+    lines = out.split("\n")
+    try:
+        return lines[lines.index(marker) + 1 :]
+    except ValueError:
+        return None
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in text)
+
+
+# Prints the marker, then the matches newest first. The search root is
+# followed when it is a symlink (-H), nothing below it is. Only regular files
+# of the user running it count, whose path has no control character: a name
+# with a newline in it cannot pose as another path, and a file planted by
+# someone else in a shared directory is not a candidate.
+_FIND_SCRIPT = (
+    'm=$1; shift; u=$(id -u) || exit 1; printf "%s\\n" "$m"; '
+    'exec find -H "$@" -uid "$u" ! -path "*[[:cntrl:]]*" -exec ls -t -- {} +'
+)
 
 
 def _find_newest(
     run_cmd: RunCmd, directory: str, names: Sequence[str], *, depth: int
 ) -> list[str]:
-    """Files under *directory* matching any of *names*, newest first."""
-    argv: list[str] = ["find", directory, "-maxdepth", str(depth), "-type", "f", "("]
+    """Your files under *directory* matching any of *names*, newest first."""
+    root = directory.rstrip("/") or "/"
+    marker = _token()
+    argv = ["sh", "-c", _FIND_SCRIPT, "sh", marker, root]
+    argv += ["-maxdepth", str(depth), "-type", "f", "("]
     for i, name in enumerate(names):
         if i:
             argv.append("-o")
         argv += ["-name", name]
-    argv += [")", "-exec", "ls", "-t", "{}", "+"]
+    argv.append(")")
     # The exit status is not checked: find exits 1 when one subdirectory is
     # unreadable, and the matches it printed are still real files.
     out, _ = _run(run_cmd, argv)
-    return [line for line in out.splitlines() if line.startswith("/")]
+    lines = _after_marker(out, marker)
+    prefix = root if root == "/" else root + "/"
+    found: list[str] = []
+    for line in lines or ():
+        if not line.startswith(prefix) or _has_control(line):
+            continue
+        parts = line[len(prefix) :].split("/")
+        if len(parts) > depth or any(p in {"", ".", ".."} for p in parts):
+            continue
+        if any(fnmatch.fnmatchcase(parts[-1], n) for n in names):
+            found.append(line)
+    return found
 
 
 def _id_names(job_id: str, own_id: str | None) -> list[str]:
@@ -337,6 +498,19 @@ def _id_names(job_id: str, own_id: str | None) -> list[str]:
     names: list[str] = []
     for i in ids:
         names += [f"*[!0-9]{i}.*", f"{i}.*", f"*[!0-9]{i}"]
+    return names
+
+
+def _pattern_names(job_id: str, own_id: str | None) -> list[str]:
+    """Usual log names of *job_id*, and of its own id when that differs.
+
+    An array task keeps its ``123_4`` name (``%A_%a``) next to its own id
+    (``%j``): which one a log is named after depends on the job's ``--output``.
+    """
+    names: list[str] = []
+    for ident in dict.fromkeys(i for i in (job_id, own_id) if i):
+        names += [f"*_{ident}.log", f"*_{ident}.out", f"slurm-{ident}.out"]
+        names += [f"slurm-{ident}.err", f"job_{ident}.log", f"{ident}.log"]
     return names
 
 
@@ -350,8 +524,7 @@ def _split_streams(files: list[str]) -> tuple[str | None, str | None]:
     return stdout, stderr
 
 
-_HOME_SCRIPT = 'printf "srunx-home=%s\\n" "$HOME"'
-_HOME_MARKER = "srunx-home="
+_HOME_SCRIPT = 'printf "srunx-home-%s=%s\\n" "$1" "$HOME"'
 
 
 def _home_dir(run_cmd: RunCmd) -> str | None:
@@ -359,12 +532,14 @@ def _home_dir(run_cmd: RunCmd) -> str | None:
 
     Read from a marker line, so output of a login profile cannot mix in.
     """
-    out, rc = _run(run_cmd, ["sh", "-c", _HOME_SCRIPT])
+    token = _token()
+    out, rc = _run(run_cmd, ["sh", "-c", _HOME_SCRIPT, "sh", token])
     if rc != 0:
         return None
-    for line in out.splitlines():
-        if line.startswith(_HOME_MARKER):
-            home = line[len(_HOME_MARKER) :]
+    marker = f"srunx-home-{token}="
+    for line in out.split("\n"):
+        if line.startswith(marker):
+            home = line[len(marker) :]
             return (home.rstrip("/") or "/") if home.startswith("/") else None
     return None
 
@@ -401,7 +576,8 @@ def default_search_dirs(transport_type: Literal["local", "ssh"]) -> list[SearchD
     ``$SLURM_LOG_DIR`` when it is absolute (the job template's default
     ``--output`` directory), then the current directory for a local cluster or
     the home directory, three levels deep, on an SSH cluster. ``/tmp`` is
-    never searched: another user can plant ``*_<id>.log`` there.
+    not a default: another user can plant ``*_<id>.log`` there (only your own
+    files are accepted anyway, see :func:`resolve_log_paths`).
     """
     dirs: list[SearchDir] = []
     log_dir = os.environ.get("SLURM_LOG_DIR", "")
@@ -429,7 +605,13 @@ def resolve_log_paths(
     finally filename patterns in *search_dirs* (a bare string is depth 1; see
     :class:`SearchDir`). ``find_run_cmd`` (default *run_cmd*) runs the
     ``find`` searches, so a caller can give them a longer timeout.
-    Raises :class:`LogNotFoundError` listing every source consulted.
+
+    Paths Slurm reports are used as they are. The two searches accept only
+    regular files owned by the user running them, whose path has no control
+    character, under the directory searched (a symlinked search root is
+    followed, nothing below it is). Files named after *job_name* win over
+    other matches. Raises :class:`LogNotFoundError` listing every source
+    consulted.
     """
     find_run = find_run_cmd or run_cmd
     job_id = normalize_job_id(job_id)
@@ -444,7 +626,11 @@ def resolve_log_paths(
         ("sacct", _from_sacct),
     ]
     for source, fetch in sources:
-        facts = fetch(job_id, run_cmd)
+        try:
+            facts = fetch(job_id, run_cmd)
+        except _NoUsableRecord as exc:
+            tried.append(f"{source}: {exc}")
+            continue
         if facts is None:
             tried.append(f"{source}: no record or command unavailable")
             continue
@@ -468,16 +654,24 @@ def resolve_log_paths(
     dirs, home_unknown = _absolute_dirs(search_dirs, run_cmd)
     note = "; home directory unknown" if home_unknown else ""
     if dirs:
-        ident = own_id or job_id
-        names = [f"*_{ident}.log", f"*_{ident}.out", f"slurm-{ident}.out"]
-        names += [f"slurm-{ident}.err", f"job_{ident}.log", f"{ident}.log"]
+        names = _pattern_names(job_id, own_id)
+        named: list[str] = []
         if safe_name:
-            names = [f"{safe_name}_{ident}.log", f"{safe_name}_{ident}.out", *names]
+            ids = dict.fromkeys(i for i in (job_id, own_id) if i)
+            named = [f"{safe_name}_{i}.{ext}" for i in ids for ext in ("log", "out")]
+        other_match: tuple[str | None, str | None] | None = None
         for d in dirs:
-            files = _find_newest(find_run, d.path, names, depth=d.depth)
-            stdout, stderr = _split_streams(files)
-            if stdout or stderr:
+            files = _find_newest(find_run, d.path, [*named, *names], depth=d.depth)
+            mine = [f for f in files if f.rsplit("/", 1)[-1] in named]
+            if mine:
+                stdout, stderr = _split_streams(mine)
                 return LogLocation(stdout, stderr, "pattern", workdir)
+            if files and other_match is None:
+                other_match = _split_streams(files)
+                if not named:
+                    break  # without a job name the first match is the answer
+        if other_match is not None:
+            return LogLocation(*other_match, "pattern", workdir)
         tried.append("pattern: no match in " + ", ".join(d.path for d in dirs) + note)
     else:
         tried.append("pattern: no search directories" + note)
@@ -487,9 +681,32 @@ def resolve_log_paths(
 
 # --- bounded reading ------------------------------------------------------
 
-# Fixed script; the offset, path and cap travel as positional parameters so
-# the path is never parsed by the shell.
-_WINDOW_SCRIPT = 'tail -c "+$1" -- "$2" | head -c "$3"'
+# One fixed script per read; the token, offset, cap and path travel as
+# positional parameters, so the path is never parsed by a shell. It measures
+# the file, then prints a header line ``srunx-log-<token> size start length
+# reset``, the window of the measured bytes and an end line. Output of a login
+# shell around it (over SSH every command runs in one) is cut off by those two
+# lines, which only this call prints: the token is new for every read. A file
+# shorter than the offset was rewritten and is read from the start, as
+# ``tail -f`` does.
+_READ_SCRIPT = """t=$1 mode=$2 off=$3 max=$4 p=$5
+s=$(wc -c -- "$p") || exit 3
+s=${s#"${s%%[! ]*}"}
+s=${s%% *}
+case $s in ''|*[!0-9]*) echo "could not determine file size" >&2; exit 4;; esac
+r=0
+if [ "$mode" = tail ]; then
+  st=0; n=$s
+  if [ "$s" -gt "$max" ]; then st=$((s - max)); n=$max; fi
+else
+  if [ "$off" -gt "$s" ]; then off=0; r=1; fi
+  st=$off; n=$((s - off))
+  if [ "$n" -gt "$max" ]; then n=$max; fi
+fi
+printf 'srunx-log-%s %s %s %s %s\\n' "$t" "$s" "$st" "$n" "$r"
+if [ "$n" -gt 0 ]; then tail -c "+$((st + 1))" -- "$p" | head -c "$n"; fi
+printf '\\nsrunx-log-end-%s\\n' "$t"
+"""
 
 
 def _checked(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, str, int]:
@@ -499,6 +716,41 @@ def _checked(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, str, int]:
         raise  # no answer from the cluster: not a fact about the file
     except Exception as exc:  # noqa: BLE001 - surfaced as unreadable by the caller
         return "", str(exc), 1
+
+
+@dataclass(frozen=True)
+class _Window:
+    content: str
+    size: int
+    start: int
+    length: int
+    reset: bool
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _read_window(
+    run_cmd: RunCmd, path: str, *, tail: bool, offset: int, max_bytes: int
+) -> _Window:
+    """Run :data:`_READ_SCRIPT` on *path* and cut its window out of the output."""
+    token = _token()
+    mode = "tail" if tail else "forward"
+    argv = ["sh", "-c", _READ_SCRIPT, "sh", token, mode, str(offset)]
+    out, err, rc = _checked(run_cmd, [*argv, str(max_bytes), path])
+    head = f"srunx-log-{token} "
+    start = out.find(head)
+    if start < 0 or (start and out[start - 1] != "\n"):
+        raise LogUnreadableError(path, _last_line(err) or f"exit status {rc}")
+    nl = out.find("\n", start)
+    end = out.rfind(f"\nsrunx-log-end-{token}\n")
+    fields = out[start + len(head) : nl].split() if nl > 0 else []
+    if end < nl or len(fields) != 4 or not all(f.isdigit() for f in fields):
+        raise LogUnreadableError(path, "incomplete output from the read")
+    size, first, length, reset = (int(f) for f in fields)
+    return _Window(out[nl + 1 : end], size, first, length, reset == 1)
 
 
 def _split_lines(text: str) -> list[str]:
@@ -541,13 +793,20 @@ def _read_local(
                     text = "".join(lines[-tail_lines:])
                     cut = True
                 return LogRead(text, size, cut, size)
-            if offset >= size:
-                return LogRead("", size, False, size)
+            reset = offset > size
+            if reset:
+                offset = 0  # the file was rewritten: start over, as tail -f does
+            if offset == size:
+                return LogRead("", size, False, size, reset)
             f.seek(offset)
             data = f.read(min(max_bytes, size - offset))
             next_offset = offset + len(data)
             return LogRead(
-                data.decode("utf-8", "replace"), next_offset, next_offset < size, size
+                data.decode("utf-8", "replace"),
+                next_offset,
+                next_offset < size,
+                size,
+                reset,
             )
     except OSError as exc:
         raise LogUnreadableError(path, exc.strerror or str(exc)) from exc
@@ -567,13 +826,17 @@ def read_log(
     With *tail_lines* the last that many lines are returned (``offset`` is
     ignored) and ``next_offset`` is the file size, so a follow-up call with
     ``offset=next_offset`` continues from the end. Otherwise bytes from
-    *offset* onward are returned. ``truncated`` is true when more data
-    remains (forward read) or was dropped (tail read).
+    *offset* onward are returned; when the file is shorter than *offset* it
+    was rewritten (a requeued job), so it is read from the start and
+    ``reset`` is true. ``truncated`` is true when more data remains (forward
+    read) or was dropped (tail read).
 
     ``local=True`` reads the file in this process with ``O_NOFOLLOW`` (a
     symlink as the final component is refused, with no gap between check and
     open) and applies the bounds in Python; *run_cmd* is not used. Otherwise
-    the bounds are applied by argv commands run through *run_cmd*.
+    one script run through *run_cmd* measures the file and returns the
+    bounded window between two marker lines (see :data:`_READ_SCRIPT`), so
+    output of a login shell is not taken for log content.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -587,59 +850,20 @@ def read_log(
             path, offset=offset, max_bytes=max_bytes, tail_lines=tail_lines
         )
 
-    out, err, rc = _checked(run_cmd, ["wc", "-c", "--", path])
-    if rc != 0:
-        raise LogUnreadableError(path, err.strip())
-    first = out.split()
-    if not first or not first[0].isdigit():
-        raise LogUnreadableError(path, "could not determine file size")
-    size = int(first[0])
-    if size == 0:
-        return LogRead("", 0, False, 0)
-
     if tail_lines is not None:
         # A window over the measured bytes only; ``tail -c N`` alone would
         # also return bytes appended after the size was taken.
-        window = min(max_bytes, size)
-        content, err, rc = _checked(
-            run_cmd,
-            [
-                "sh",
-                "-c",
-                _WINDOW_SCRIPT,
-                "sh",
-                str(max(0, size - max_bytes) + 1),
-                path,
-                str(window),
-            ],
-        )
-        if rc != 0:
-            raise LogUnreadableError(path, err.strip())
-        truncated = size > max_bytes
+        w = _read_window(run_cmd, path, tail=True, offset=0, max_bytes=max_bytes)
+        content, truncated = w.content, w.size > max_bytes
         lines = _split_lines(content)
         if len(lines) > tail_lines:
             content = "".join(lines[-tail_lines:])
             truncated = True
-        return LogRead(content, size, truncated, size)
+        return LogRead(content, w.size, truncated, w.size)
 
-    if offset >= size:
-        return LogRead("", size, False, size)
-    content, err, rc = _checked(
-        run_cmd,
-        [
-            "sh",
-            "-c",
-            _WINDOW_SCRIPT,
-            "sh",
-            str(offset + 1),
-            path,
-            str(min(max_bytes, size - offset)),
-        ],
-    )
-    if rc != 0:
-        raise LogUnreadableError(path, err.strip())
-    next_offset = offset + min(max_bytes, size - offset)
-    return LogRead(content, next_offset, next_offset < size, size)
+    w = _read_window(run_cmd, path, tail=False, offset=offset, max_bytes=max_bytes)
+    next_offset = w.start + w.length
+    return LogRead(w.content, next_offset, next_offset < w.size, w.size, w.reset)
 
 
 _TAIL_WINDOW = 64 * 1024
@@ -795,6 +1019,7 @@ def _read_streams(
         streams.append((location.stderr, stderr_offset))
     results: list[tuple[str, int]] = []
     failures: list[LogUnreadableError] = []
+    restarted = False
     for path, offset in streams:
         if path is None:
             results.append(("", offset))
@@ -805,13 +1030,14 @@ def _read_streams(
             failures.append(exc)
             results.append(("", offset))
             continue
+        restarted = restarted or r.reset
         results.append((r.content, r.next_offset))
     if failures and len(failures) == sum(1 for p, _ in streams if p is not None):
         raise failures[0]
 
     (stdout, out_offset), *rest = results
     stderr, err_offset = rest[0] if rest else ("", stderr_offset)
-    return JobLogChunk(stdout, stderr, out_offset, err_offset, location)
+    return JobLogChunk(stdout, stderr, out_offset, err_offset, location, restarted)
 
 
 def job_log_details(

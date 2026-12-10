@@ -907,6 +907,13 @@ class _LocalSlurm:
         return out, err, p.returncode
 
 
+def _searches(calls: list[list[str]]) -> list[list[str]]:
+    """The file searches (srunx's ``find`` script) among *calls*."""
+    from srunx.slurm.logs import _FIND_SCRIPT
+
+    return [c for c in calls if c[:3] == ["sh", "-c", _FIND_SCRIPT]]
+
+
 @pytest.fixture
 def local_slurm(monkeypatch):
     """Install a :class:`_LocalSlurm` as the local client's argv runner."""
@@ -1003,7 +1010,7 @@ class TestLocalJobLogs:
         monkeypatch.chdir(cwd)
         fake = local_slurm()
         assert client.tail_log_incremental("55").stdout == "in cwd\n"
-        assert [c[1] for c in fake.calls if c[0] == "find"] == [str(logs), str(cwd)]
+        assert [c[5] for c in _searches(fake.calls)] == [str(logs), str(cwd)]
 
     def test_job_name_reaches_the_pattern_search(
         self, client, local_slurm, tmp_path, monkeypatch
@@ -1012,7 +1019,7 @@ class TestLocalJobLogs:
         monkeypatch.chdir(tmp_path)
         fake = local_slurm()
         assert client.tail_log_incremental("55", job_name="train").stdout == "named\n"
-        (find,) = [c for c in fake.calls if c[0] == "find"]
+        (find,) = _searches(fake.calls)
         assert "train_55.log" in find
 
     def test_no_log_raises_not_found(self, client, local_slurm, tmp_path, monkeypatch):

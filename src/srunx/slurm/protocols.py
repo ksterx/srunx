@@ -52,6 +52,9 @@ class LogChunk(BaseModel):
     stderr: str
     stdout_offset: int = Field(ge=0)
     stderr_offset: int = Field(ge=0)
+    # A log was shorter than its offset (rewritten, e.g. by a requeued job),
+    # so it was read again from the start, as ``tail -f`` does.
+    restarted: bool = False
 
 
 @runtime_checkable

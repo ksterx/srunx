@@ -11,11 +11,19 @@ duplicating private helpers.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from srunx.common.exceptions import SchedulerCommandDeniedError, denied_reason
+from srunx.common.exceptions import (
+    SchedulerCommandDeniedError,
+    TransportAuthError,
+    TransportConnectionError,
+    TransportError,
+    TransportTimeoutError,
+    denied_reason,
+)
 
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
@@ -32,6 +40,29 @@ def _validate_identifier(value: str, name: str) -> None:
     """Validate a SLURM identifier to prevent shell injection."""
     if not _SAFE_IDENTIFIER.match(value):
         raise ValueError(f"Invalid {name}: {value!r}")
+
+
+@contextmanager
+def ssh_transport_errors() -> Iterator[None]:
+    """Raise paramiko and socket failures as :class:`TransportError` subclasses.
+
+    A caller that runs a remote command and judges its output (a log lookup)
+    otherwise cannot tell a dropped connection from a failed command, and
+    reports "no log found" for an unreachable cluster. Transport errors and
+    unrelated exceptions pass through unchanged.
+    """
+    import paramiko
+
+    try:
+        yield
+    except TransportError:
+        raise
+    except paramiko.AuthenticationException as exc:
+        raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
+    except TimeoutError as exc:  # before OSError, which it subclasses
+        raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
+    except (paramiko.SSHException, OSError, EOFError) as exc:
+        raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
 
 
 def _run_slurm_cmd(

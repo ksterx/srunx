@@ -430,33 +430,53 @@ class _Cluster:
     """Stands in for ``run_slurm_command``.
 
     SLURM commands get the answer of ``slurm(argv)`` (``None``: the command
-    fails); ``$HOME`` is *home*; file commands (``find`` / ``wc`` / ``sh``)
-    really run here, after the same ``shlex`` round trip as over SSH.
+    fails); file commands (the search, ``$HOME`` and read scripts) really run
+    here with ``HOME`` set to *home*, after the same ``shlex`` round trip as
+    over SSH. *banner* is put in front of every stdout, as a login shell that
+    prints on stdout does.
     """
 
-    def __init__(self, slurm=None, *, home: str = "/nonexistent-home") -> None:
+    def __init__(
+        self, slurm=None, *, home: str = "/nonexistent-home", banner: str = ""
+    ) -> None:
         self.slurm = slurm or (lambda argv: None)
         self.home = home
+        self.banner = banner
         self.calls: list[tuple[list[str], float | None]] = []
 
     def __call__(self, cmd: str, *, timeout: float | None = None):
+        import os
         import shlex
         import subprocess
 
         argv = shlex.split(cmd)
         self.calls.append((argv, timeout))
         if argv[0] in _SLURM:
-            return self.slurm(argv) or ("", "", 1)
-        if argv[:2] == ["sh", "-c"] and "$HOME" in argv[2]:
-            return f"srunx-home={self.home}\n", "", 0
-        p = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
-        out, err = p.communicate()
-        return out, err, p.returncode
+            out, err, rc = self.slurm(argv) or ("", "", 1)
+        else:
+            p = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "HOME": self.home},
+            )
+            out, err = p.communicate()
+            rc = p.returncode
+        return self.banner + out, err, rc
+
+    @staticmethod
+    def kind(argv: list[str]) -> str:
+        """``find`` / ``home`` / ``read`` for srunx's scripts, else the binary."""
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT, _READ_SCRIPT
+
+        scripts = {_FIND_SCRIPT: "find", _HOME_SCRIPT: "home", _READ_SCRIPT: "read"}
+        if argv[:2] == ["sh", "-c"]:
+            return scripts.get(argv[2], "sh")
+        return argv[0]
 
     def ran(self, name: str) -> list[list[str]]:
-        return [argv for argv, _ in self.calls if argv[0] == name]
+        return [argv for argv, _ in self.calls if self.kind(argv) == name]
 
 
 def _scontrol(stdout: str, stderr: str | None = None, *, extra: str = ""):
@@ -534,7 +554,7 @@ class TestJobLogs:
         cluster = _Cluster(slurm)
         client = _log_adapter(monkeypatch, cluster)
         assert client.get_job_output("51053")[0] == "hello\n"
-        timeouts = {argv[0]: t for argv, t in cluster.calls}
+        timeouts = {cluster.kind(argv): t for argv, t in cluster.calls}
         assert timeouts["find"] == client.long_command_timeout
         assert timeouts["scontrol"] is None
         assert timeouts["sacct"] is None
@@ -556,9 +576,42 @@ class TestJobLogs:
         with pytest.raises(LogNotFoundError) as info:
             client.get_job_output("55")
         assert info.value.tried[-1] == f"pattern: no match in {tmp_path}"
-        assert [a[1:4] for a in cluster.ran("find")] == [
+        assert [a[5:8] for a in cluster.ran("find")] == [
             [str(tmp_path), "-maxdepth", "3"]
         ]
+
+    def test_login_shell_output_is_not_log_content(self, monkeypatch, tmp_path):
+        """A profile printing on stdout must not break reads or lookups (#272)."""
+        out = tmp_path / "o.out"
+        out.write_text("epoch 1\n")
+        banner = "Last login: today\nsrunx-log-0 5 0 5 0\n/etc/hosts\n"
+        cluster = _Cluster(_scontrol(str(out)), home=str(tmp_path), banner=banner)
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("55") == ("epoch 1\n", "", 8, 0)
+        assert client.get_job_output("55", last_n=1) == ("epoch 1\n", "", 8, 0)
+        with out.open("a") as f:
+            f.write("epoch 2\n")
+        assert client.get_job_output("55", stdout_offset=8)[:3] == ("epoch 2\n", "", 16)
+        # One command per read: measuring and reading are one script.
+        assert len(cluster.ran("read")) == 3
+
+        (tmp_path / "x_77.log").write_text("found\n")
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        cluster = _Cluster(home=str(tmp_path), banner=banner)
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("77")[0] == "found\n"
+
+    def test_rewritten_log_is_read_from_the_start(self, monkeypatch, tmp_path):
+        out = tmp_path / "o.out"
+        out.write_text("A" * 100)
+        client = _log_adapter(monkeypatch, _Cluster(_scontrol(str(out))))
+        out.write_text("again\n")
+        chunk = client.tail_log_incremental("55", 100, 0)
+        assert (chunk.stdout, chunk.stdout_offset, chunk.restarted) == (
+            "again\n",
+            6,
+            True,
+        )
 
     def test_home_search_finds_the_newest_match(self, monkeypatch, tmp_path):
         import os

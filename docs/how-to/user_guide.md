@@ -596,20 +596,30 @@ lookup). It tries, in order:
     Slurm version provides them;
 3.  a file named after the job ID under the job's `WorkDir`, to depth 3 (this
     covers `--output=logs/%x_%j.log`-style relative paths);
-4.  a file-name search (`<name>_<id>.log`, `slurm-<id>.out`, ...) in an
-    absolute `$SLURM_LOG_DIR`, then the current directory (local cluster) or
-    your home directory to depth 3 (SSH cluster). `/tmp` is not searched
-    unless `$SLURM_LOG_DIR` points there. Pass `--name` to search for the job
-    name as well.
+4.  a file-name search (`slurm-<id>.out`, `*_<id>.log`, ...) in an absolute
+    `$SLURM_LOG_DIR`, then the current directory (local cluster) or your home
+    directory to depth 3 (SSH cluster). `/tmp` is not one of these
+    directories. With `--name`, files named `<name>_<id>.log` / `.out` are
+    preferred over other matches.
+
+The two searches (steps 3 and 4) accept only regular files you own, under the
+directory searched and without control characters in their path, so a file
+someone else put in a shared working directory or in `/tmp` is never shown. A
+symlinked search directory is followed; symlinks below it are not. Paths that
+Slurm itself reports (steps 1 and 2) are used as they are.
 
 `%A`, `%a`, `%j`, `%x` and `%u` in the log path are expanded, so array tasks
-such as `srunx tail 123_4` work. When no log is found, `srunx tail` prints one
+such as `srunx tail 123_4` work. For an array's own id (`srunx tail 123`)
+srunx shows the log of its started task with the lowest id; when no task has
+started it says so and asks for `123_<task>`. When no log is found, `srunx tail` prints one
 `No log found for job <id> (tried: ...)` line and exits 1; when the log exists
 but cannot be read (the job is still pending, permission denied, or the file
 is a symlink on a local cluster) it prints the reason and exits 1. When the
 cluster cannot be reached it reports the connection error and exits 1.
 
-`srunx tail --follow` polls every `--interval` seconds (default 2). On a local
+`srunx tail --follow` polls every `--interval` seconds (default 2). When the
+log becomes shorter than what was already shown (a requeued job rewrote it), a
+notice is printed and the log is shown again from its start. On a local
 cluster it stops once the job has finished; over SSH it keeps polling until
 Ctrl+C, like `tail -f`.
 

@@ -1245,6 +1245,18 @@ class TestGetJobLogsBounded:
             )
         assert (r["stdout"]["content"], r["stdout"]["truncated"]) == ("456789", False)
 
+    def test_offset_past_a_rewritten_log_reads_from_the_start(self, tmp_path):
+        """A requeued job rewrote its log: say so instead of returning nothing."""
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("again\n")
+        err.write_text("")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout", offset=500)
+            assert r["stdout"]["content"] == "again\n"
+            assert (r["stdout"]["next_offset"], r["stdout"]["restarted"]) == (6, True)
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout", offset=6)
+        assert "restarted" not in r["stdout"]
+
     def test_stderr_offset_independent(self, tmp_path):
         out, err = tmp_path / "o.out", tmp_path / "o.err"
         out.write_text("abcdef")
@@ -1332,13 +1344,15 @@ class TestGetJobLogsNotFound:
         monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path / "slurm-logs"))
         finds: list[list[str]] = []
 
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT
+
         def fake(argv):
             if argv[0] in {"scontrol", "squeue", "sacct"}:
                 return "", "", 1
-            if argv[:2] == ["sh", "-c"] and "$HOME" in argv[2]:
-                return f"srunx-home={home}\n", "", 0
-            if argv[0] == "find":
-                finds.append(list(argv[1:4]))
+            if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
+                return f"srunx-home-{argv[4]}={home}\n", "", 0
+            if argv[:3] == ["sh", "-c", _FIND_SCRIPT]:
+                finds.append(list(argv[5:8]))
             return None
 
         with _patch_logs(_make_rt("ssh"), _real_runner_with(fake)):
@@ -1354,9 +1368,11 @@ class TestGetJobLogsNotFound:
     def test_ssh_not_found_names_the_searched_dirs(self, monkeypatch):
         monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
 
+        from srunx.slurm.logs import _HOME_SCRIPT
+
         def fake(argv):
-            if argv[:2] == ["sh", "-c"] and "$HOME" in argv[2]:
-                return "srunx-home=/home/alice\n", "", 0
+            if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
+                return f"srunx-home-{argv[4]}=/home/alice\n", "", 0
             return "", "", 1
 
         with _patch_logs(_make_rt("ssh"), fake):
