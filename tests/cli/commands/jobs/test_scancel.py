@@ -328,6 +328,21 @@ class TestFilters:
         assert "Cancelled 1 of your jobs or array ranges: 7" in result.stdout
         assert "Job 8 not cancelled: Access/permission denied" in result.stderr
 
+    def test_scancel_that_did_not_run_exits_1_with_one_line(self) -> None:
+        """#300: a read-only SCANCEL_* variable on the cluster stopped the
+        command before scancel; the reason is the one line printed."""
+        reason = "scancel did not run: SCANCEL_STATE is read-only"
+        job_ops = MagicMock()
+        job_ops.cancel_many.return_value = ScancelResult(
+            [], 1, "srunx-unset-failed=SCANCEL_STATE\n", completed=False, not_run=reason
+        )
+        with _ssh(("dgx", job_ops)):
+            result = _invoke("-Q", "-n", "train", "--cluster", "dgx")
+        assert result.exit_code == 1
+        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        assert lines == [f"Error: {reason}"]
+        assert "Cancelled" not in result.stdout
+
     def test_scancel_failure_exits_1_with_its_message(self) -> None:
         stderr = "scancel: error: Unable to contact slurm controller\n"
         with _ssh(("dgx", _answering(1, stderr))):

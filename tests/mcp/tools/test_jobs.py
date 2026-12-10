@@ -1151,6 +1151,16 @@ class TestCancelJobScancelVerdicts:
         assert result["success"] is False
         assert result["error_code"] == "unavailable"
 
+    def test_read_only_scancel_variable_is_unavailable(self):
+        """#300: the remote shell stopped before scancel; nothing confirmed."""
+        rt = _make_rt("ssh")
+        rt.job_ops = _ssh_ops("", "srunx-unset-failed=SCANCEL_STATE\n")
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            result = cancel_job(job_id="5", cluster="prod")
+        assert result["success"] is False
+        assert result["error_code"] == "unavailable"
+        assert "scancel did not run: SCANCEL_STATE is read-only" in result["error"]
+
     def test_several_slurm_clusters_is_a_refusal(self):
         """The remote shell stopped before scancel: SLURM_CLUSTERS lists several."""
         rt = _make_rt("ssh")

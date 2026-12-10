@@ -134,7 +134,48 @@ def test_known_slurm_dir_is_prepended_to_path_for_chained_commands() -> None:
     execute_mock.return_value = ("", "", 0)
     client.run_slurm_command("echo a; squeue -h")
     (sent,) = execute_mock.call_args.args
-    assert sent == "export PATH='/opt/slurm bin':\"$PATH\"; echo a; squeue -h"
+    assert sent == (
+        "{ export PATH='/opt/slurm bin':\"$PATH\" || true; } && echo a; squeue -h"
+    )
+
+
+def _run_after(setup: str, client_exec: MagicMock) -> None:
+    """Run each command as ``execute_slurm_command`` chains it: ``<setup> && cmd``."""
+
+    def run(cmd: str, **_kw: object) -> tuple[str, str, int]:
+        proc = REAL_RUN(
+            ["/bin/bash", "-c", f"{setup} && {cmd}"],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin"},
+            check=False,
+        )
+        return proc.stdout, proc.stderr, proc.returncode
+
+    client_exec.side_effect = run
+
+
+@pytest.mark.parametrize("slurm_path", ["/opt/slurm/bin", None])
+def test_failed_setup_stops_the_command(slurm_path: str | None) -> None:
+    """#300: the PATH prefix stays in the setup's ``&&`` chain, so a failed
+    setup step (or unset loop) stops the command, as without the prefix."""
+    client, execute_mock = _client(slurm_path)
+    client._ensure_connected = MagicMock()  # type: ignore[method-assign]
+    _run_after("false", execute_mock)
+    out, _, rc = client.run_slurm_command("echo ran")
+    assert rc == 1
+    assert "ran" not in out
+
+
+def test_read_only_path_does_not_stop_the_command() -> None:
+    """A login profile's ``readonly PATH`` left the command running before
+    the prefix joined the chain; it still does."""
+    client, execute_mock = _client("/opt/slurm/bin")
+    client._ensure_connected = MagicMock()  # type: ignore[method-assign]
+    _run_after("readonly PATH; true", execute_mock)
+    out, _, rc = client.run_slurm_command("echo ran")
+    assert rc == 0
+    assert out == "ran\n"
 
 
 def test_no_path_prefix_when_no_slurm_dir_is_known() -> None:

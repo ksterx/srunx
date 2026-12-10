@@ -35,10 +35,11 @@ Filters (``--name`` / ``--state``) always carry ``--user=<uid>``: native
 scancel only limits filters to the caller with ``--me`` / ``--user`` (``--me``
 needs Slurm 22.05; ``--user`` with a numeric uid is what ``--me`` sends).
 
-scancel runs with one inherited ``SLURM_CLUSTERS`` cluster kept (sbatch used
-it too) and is not run at all when the variable names several clusters
+scancel runs without ``SCANCEL_*`` variables, with one inherited
+``SLURM_CLUSTERS`` cluster kept (sbatch used it too), and is not run at all
+when the variable names several clusters
 (:class:`~srunx.common.exceptions.AmbiguousClustersError`); see
-:data:`SCANCEL_ENV_PREFIX`.
+:data:`SCANCEL_ENV_PREFIXES` and :data:`SCANCEL_CLUSTERS_CHECK`.
 
 The single-id ``cancel()`` of both clients runs the same call for one id and
 turns its outcome into an exception with :func:`raise_unless_cancelled`.
@@ -84,29 +85,36 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # ``SCANCEL_*`` add filters (NAME, USER, STATE, ...) or change behaviour
 # (INTERACTIVE prompts, BATCH, FULL, CTLD, ...); none selects clusters. They
-# are removed for scancel, by prefix.
+# are removed for scancel, by prefix: locally from its environment
+# (:func:`scancel_env`), over SSH by the shared unset loop after srunx's
+# environment setup (the SSH client's ``unset_env_prefixes``), where one that
+# cannot be unset (read-only) stops the command before scancel runs.
+SCANCEL_ENV_PREFIXES: tuple[str, ...] = ("SCANCEL_",)
 # ``SLURM_CLUSTERS`` picks the clusters scancel acts on (opt.c ``_opt_env``),
 # and sbatch / squeue / sacct honour it too, so one cluster is kept: it is
 # where sbatch put the job. Several (``a,b``) or ``all`` would make scancel act
 # on each of them while the job's cluster is unknown, so srunx refuses
 # (:class:`AmbiguousClustersError`); an empty value is dropped.
 # Remote form (bash, as commands run under ``bash -l -c``): runs after srunx's
-# environment setup (secrets file, login profile), so it judges what scancel
-# would see, and a refusal prints :data:`SCANCEL_REFUSED_MARKER` and exits
-# instead of running scancel.
+# environment setup (secrets file, login profile) and the unset loop, so it
+# judges what scancel would see. A refusal prints :data:`SCANCEL_REFUSED_MARKER`
+# and exits instead of running scancel; an empty value that cannot be unset
+# makes the check fail, which stops the command (see
+# :func:`remote_scancel_command`).
+# Every marker srunx prints is preceded by a newline, so it starts a line of
+# its own even after a login file that left its last line unfinished.
 SCANCEL_REFUSED_MARKER = "srunx-scancel-refused"
-SCANCEL_ENV_PREFIX = (
-    'for v in $(compgen -e); do case $v in SCANCEL_*) unset "$v";; esac; done; '
+SCANCEL_CLUSTERS_CHECK = (
     'case "${SLURM_CLUSTERS-}" in '
-    f"*,*|[Aa][Ll][Ll]) printf '{SCANCEL_REFUSED_MARKER}=SLURM_CLUSTERS\\n'; "
-    "exit 0;; '') unset SLURM_CLUSTERS;; esac; "
+    f"*,*|[Aa][Ll][Ll]) printf '\\n{SCANCEL_REFUSED_MARKER}=SLURM_CLUSTERS\\n'; "
+    "exit 0;; '') unset SLURM_CLUSTERS;; esac"
 )
 _REFUSED_LINE_RE = re.compile(rf"{SCANCEL_REFUSED_MARKER}=(\w+)")
 SCANCEL_EXIT_MARKER = "srunx-scancel-exit"
 _EXIT_LINE_RE = re.compile(rf"{SCANCEL_EXIT_MARKER}=(\d+)")
 
 # ``id -u`` behind a marker: ``bash -l`` may print profile output to stdout.
-UID_COMMAND = "printf 'srunx-uid=%s\\n' \"$(id -u)\""
+UID_COMMAND = "printf '\\nsrunx-uid=%s\\n' \"$(id -u)\""
 _UID_LINE_RE = re.compile(r"srunx-uid=(\d+)")
 
 
@@ -138,13 +146,16 @@ class ScancelResult:
     """``outcomes`` has one entry per requested id (empty for a filter-only call).
 
     ``completed`` is False when scancel may have stopped before sending its
-    kill requests (see the module docstring).
+    kill requests (see the module docstring). ``not_run`` says why scancel was
+    never started, when srunx knows (over SSH: a ``SCANCEL_*`` variable it
+    cannot unset); every outcome is then ``unknown`` with it as the detail.
     """
 
     outcomes: list[CancelOutcome]
     returncode: int
     stderr: str
     completed: bool
+    not_run: str | None = None
 
 
 def validate_scancel_job_id(value: str) -> str:
@@ -218,13 +229,19 @@ def parse_uid(stdout: str) -> str:
 
 
 def remote_scancel_command(argv: Sequence[str]) -> str:
-    """Shell command for *argv* on the cluster: scancel's environment checked
-    and cleaned (:data:`SCANCEL_ENV_PREFIX`), then :data:`SCANCEL_EXIT_MARKER`
-    with scancel's exit status on stdout."""
+    """Shell command for *argv* on the cluster, run after the unset loop of
+    :data:`SCANCEL_ENV_PREFIXES`: :data:`SCANCEL_CLUSTERS_CHECK`, then scancel
+    and :data:`SCANCEL_EXIT_MARKER` with scancel's exit status on stdout.
+
+    The steps are joined with ``&&`` and the marker is in one group with
+    scancel, so a step that fails first (the check, or the setup and loop
+    this command is chained to) runs neither: the marker means scancel ran.
+    A newline goes to stderr before scancel and to stdout before the marker,
+    so scancel's first line and the marker each start a line of their own.
+    """
     return (
-        SCANCEL_ENV_PREFIX
-        + shlex.join(argv)
-        + f"; printf '{SCANCEL_EXIT_MARKER}=%s\\n' \"$?\""
+        f"{SCANCEL_CLUSTERS_CHECK} && {{ printf '\\n' >&2; {shlex.join(argv)}; "
+        f"printf '\\n{SCANCEL_EXIT_MARKER}=%s\\n' \"$?\"; }}"
     )
 
 

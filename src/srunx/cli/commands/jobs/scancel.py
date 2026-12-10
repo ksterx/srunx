@@ -108,6 +108,9 @@ def _cancel_by_filter(
     except Exception as exc:  # noqa: BLE001 — reported as one line, exit 1
         typer.secho(f"Error running scancel: {exc}", err=True, fg=typer.colors.RED)
         raise typer.Exit(code=1) from None
+    if result.not_run:  # e.g. a read-only SCANCEL_* variable on the cluster
+        typer.secho(f"Error: {result.not_run}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1)
 
     filters = " ".join(
         f"--{flag}={value}"
