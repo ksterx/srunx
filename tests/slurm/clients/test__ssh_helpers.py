@@ -141,11 +141,37 @@ class TestRunSlurmCmdAfterMarker:
         assert "marker" in str(info.value)
         assert "invalid job id" not in str(info.value).lower()
 
-    def test_failed_command_keeps_its_error(self) -> None:
+    def test_failed_command_after_the_marker_keeps_its_error(self) -> None:
+        """squeue ran (the marker came first): its ``Invalid job id`` is an
+        answer the caller can read."""
+        client = self._client(
+            lambda cmd, **kw: (
+                f"\n{kw['begin_marker']}\n",
+                "slurm_load_jobs error: Invalid job id\n",
+                1,
+            )
+        )
+        with pytest.raises(RuntimeError, match="Invalid job id"):
+            _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
+
+    def test_failure_before_the_marker_is_no_answer_whatever_stderr_says(
+        self,
+    ) -> None:
+        """A login file failed (exit 1) before the marker and the command;
+        what it printed on stderr is not the command's answer."""
         client = self._client(
             lambda cmd, **kw: ("", "slurm_load_jobs error: Invalid job id\n", 1)
         )
-        with pytest.raises(RuntimeError, match="Invalid job id"):
+        with pytest.raises(RuntimeError) as info:
+            _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
+        assert "marker" in str(info.value)
+        assert "invalid job id" not in str(info.value).lower()
+
+    def test_denied_command_after_the_marker_is_still_detected(self) -> None:
+        client = self._client(
+            lambda cmd, **kw: (f"\n{kw['begin_marker']}\n", DENIED_STDERR, 126)
+        )
+        with pytest.raises(SchedulerCommandDeniedError):
             _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
 
 

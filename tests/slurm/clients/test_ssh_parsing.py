@@ -1100,6 +1100,9 @@ class TestAccountingBehindOverSsh:
         assert adapter.queue_by_ids(["123_4"])["123_4"].status == "UNKNOWN"
 
 
+INVALID_ID = "slurm_load_jobs error: Invalid job id specified\n"
+
+
 class TestLoginOutputOverSsh:
     """#297 review: a login profile printing without a final newline glued
     onto squeue's first row, so a running job looked unlisted and became
@@ -1119,10 +1122,13 @@ class TestLoginOutputOverSsh:
         sacct: str = "",
         banner: str = BANNER,
         marked: frozenset[str] = frozenset({"squeue", "sacct"}),
+        squeue_err: str = "",
+        squeue_rc: int = 0,
     ) -> SlurmSSHClient:
         """An adapter whose remote shell prints *banner* from the login files,
         then the marker line (``printf '\\n%s\\n'``) when asked for one and
-        *marked* names the command, then the command's own output."""
+        *marked* names the command, then the command's own output.
+        *squeue_err* / *squeue_rc* are what the squeue call ends with."""
         from types import SimpleNamespace
 
         def execute(cmd: str, **kw: object) -> tuple[str, str, int]:
@@ -1130,10 +1136,11 @@ class TestLoginOutputOverSsh:
             out = {"squeue": squeue, "sacct": sacct}.get(name)
             if out is None:
                 return "", "no scontrol record", 1
+            err, rc = (squeue_err, squeue_rc) if name == "squeue" else ("", 0)
             marker = kw.get("begin_marker")
             if marker is not None and name in marked:
-                return f"{banner}\n{marker}\n{out}", "", 0
-            return f"{banner}{out}", "", 0
+                return f"{banner}\n{marker}\n{out}", err, rc
+            return f"{banner}{out}", err, rc
 
         monkeypatch.setattr(
             "srunx.observability.storage.cli_helpers.recorded_array_ids",
@@ -1191,6 +1198,46 @@ class TestLoginOutputOverSsh:
             marked=frozenset({"squeue"}),
         )
         assert adapter.queue_by_ids(["7"]) == {}
+
+    def test_single_id_invalid_job_id_after_the_marker_is_squeues_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._adapter(
+            monkeypatch,
+            sacct=self.SACCT_7,
+            squeue_err=INVALID_ID,
+            squeue_rc=1,
+        )
+        assert adapter.queue_by_ids(["7"])["7"].status == "UNKNOWN"
+
+    def test_login_file_failing_with_invalid_job_id_is_not_squeues_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A login file ran squeue for an old id under ``set -e`` and the
+        shell stopped before the marker and the real query."""
+        adapter = self._adapter(
+            monkeypatch,
+            sacct=self.SACCT_7,
+            squeue_err=INVALID_ID,
+            squeue_rc=1,
+            marked=frozenset({"sacct"}),
+        )
+        assert adapter.queue_by_ids(["7"])["7"].status == "RUNNING"
+
+    def test_strict_login_file_failure_with_nothing_else_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ "Could not ask" must not read as "no such job"."""
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        adapter = self._adapter(
+            monkeypatch,
+            squeue_err=INVALID_ID,
+            squeue_rc=1,
+            marked=frozenset(),
+        )
+        with pytest.raises(SchedulerUnavailableError):
+            adapter.queue_by_ids(["7"], strict=True)
 
     def test_strict_without_any_marker_raises_unavailable(
         self, monkeypatch: pytest.MonkeyPatch

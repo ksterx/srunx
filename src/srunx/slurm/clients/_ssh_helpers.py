@@ -91,7 +91,8 @@ def _run_slurm_cmd(
     prints a random marker line right before *cmd* (after the login files
     and the unset loop), and the output up to that line is dropped, so login
     output without a final newline cannot glue onto the first row. Without
-    the marker line :class:`RuntimeError` is raised: *cmd* did not answer.
+    the marker line :class:`RuntimeError` is raised, whatever the exit code:
+    *cmd* did not run, so neither its exit code nor stderr is an answer.
 
     Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
     when the cluster refuses the command to this user (e.g. ``sinfo`` is
@@ -115,6 +116,14 @@ def _run_slurm_cmd(
             cmd, **options, timeout=timeout
         )
     command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
+    if marker is not None:
+        # The marker first, whatever the exit code: without it the shell
+        # stopped before *cmd* (a failing login file), and the stderr then is
+        # not *cmd*'s, so it must not reach the caller as *cmd*'s answer.
+        lines = stdout.split("\n")
+        if marker not in lines:
+            raise RuntimeError(f"Remote {command} printed no answer marker line")
+        stdout = "\n".join(lines[lines.index(marker) + 1 :])
     if exit_code != 0:
         # A site wrapper may print its refusal on stdout.
         reason = denied_reason(command, f"{stdout}\n{stderr}", exit_code)
@@ -125,12 +134,7 @@ def _run_slurm_cmd(
                 detail=reason,
             )
         raise RuntimeError(f"Remote command failed ({exit_code}): {stderr.strip()}")
-    if marker is None:
-        return stdout
-    lines = stdout.split("\n")
-    if marker not in lines:
-        raise RuntimeError(f"Remote {command} printed no answer marker line")
-    return "\n".join(lines[lines.index(marker) + 1 :])
+    return stdout
 
 
 @dataclass(frozen=True)
