@@ -339,6 +339,10 @@ class WorkflowJobExecutor(Protocol):
         :class:`~srunx.runtime.workflow.control.WorkflowCancelled` within one
         poll interval of a cancel. Callers pass it only when they have one,
         so executors without the parameter keep working.
+
+        Monitoring that stops before a terminal state once the job has an id
+        raises :class:`~srunx.common.exceptions.JobOutcomeUnknownError`: the
+        job may still run, so the runner never retries it (#291).
         """
         ...
 

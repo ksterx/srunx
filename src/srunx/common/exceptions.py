@@ -169,6 +169,48 @@ class JobNotFoundError(Exception):
     """
 
 
+class JobOutcomeUnknownError(RuntimeError):
+    """A submitted job's monitor stopped before the job ended.
+
+    The job has an id (``job_id``) and may still be queued or running, so it
+    must not be submitted again: the workflow runner fails the job without a
+    retry and without cancelling it (#291). Raised for a monitor timeout
+    (``SRUNX_SSH_MONITOR_TIMEOUT``) and for a status query that failed with
+    anything other than a :class:`TransportError` (which is only a missed
+    poll). ``cluster`` names the cluster that holds the job when known, so
+    the hint can target it rather than the default cluster. A
+    :class:`RuntimeError` like the failures it used to be.
+    """
+
+    def __init__(
+        self, message: str, *, job_id: str, cluster: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+        self.cluster = cluster
+
+
+class QueryEnvironmentError(RuntimeError):
+    """srunx could not prepare the environment of a SLURM state query.
+
+    Before ``squeue`` / ``sacct`` run, srunx unsets every inherited
+    ``SQUEUE_*`` / ``SACCT_*`` variable (they filter the rows). One that is
+    read-only in the cluster's login environment (``variable``) stops the
+    command before it runs, so its silence is no answer about the job, never
+    "job not found" (#291). Not a :class:`TransportError`: polling again
+    cannot help, so a job monitor ends with :class:`JobOutcomeUnknownError`.
+    """
+
+    def __init__(self, variable: str) -> None:
+        super().__init__(
+            f"cannot query SLURM job states: {variable} is read-only in the "
+            "cluster's login environment, so srunx cannot unset it before "
+            "squeue / sacct run (it would filter their rows); remove the "
+            "readonly setting from the login files"
+        )
+        self.variable = variable
+
+
 class JobAlreadyTerminalError(Exception):
     """A cancel found the job already completing or completed (scancel's
     ``Job/step already completing or completed``)."""

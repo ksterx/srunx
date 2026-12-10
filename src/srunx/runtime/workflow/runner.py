@@ -22,6 +22,7 @@ from srunx.callbacks import Callback
 from srunx.common.exceptions import (
     JobAlreadyTerminalError,
     JobNotFoundError,
+    JobOutcomeUnknownError,
     SbatchIndeterminateError,
     WorkflowValidationError,
 )
@@ -741,8 +742,14 @@ class WorkflowRunner:
                     raise WorkflowCancelled(
                         f"job {job.name} stopped: the run was cancelled"
                     ) from e
-                # Show SLURM logs when job fails
-                if hasattr(job, "job_id") and job.job_id:
+                # Show SLURM logs when job fails. Not when its outcome is
+                # unknown: it may still run, and during an outage reading
+                # the logs would only wait out a connect timeout (#291).
+                if (
+                    hasattr(job, "job_id")
+                    and job.job_id
+                    and not isinstance(e, JobOutcomeUnknownError)
+                ):
                     _show_job_logs_on_failure(job)
                 raise
 
@@ -788,6 +795,22 @@ class WorkflowRunner:
                         f"Job {job.name}: submission outcome unknown, not "
                         f"retried ({e}). A job may exist on the cluster; check "
                         "squeue before running it again."
+                    ) from e
+                except JobOutcomeUnknownError as e:
+                    # The job has an id but its monitor stopped before it
+                    # ended: it may still run, so a retry could run it twice
+                    # (#291). It is not cancelled either: the user decides.
+                    # Name the cluster: without --cluster, squeue / scancel
+                    # would ask the default one.
+                    where = f"--cluster {e.cluster} " if e.cluster else ""
+                    raise JobOutcomeUnknownError(
+                        f"Job {job.name} (job id {e.job_id}): monitoring "
+                        f"stopped before the job ended, not retried ({e}). It "
+                        f"may still be running: check `srunx squeue {where}-j "
+                        f"{e.job_id}` and cancel it (`srunx scancel {where}"
+                        f"{e.job_id}`) before running it again.",
+                        job_id=e.job_id,
+                        cluster=e.cluster,
                     ) from e
                 except Exception as e:
                     # Handle job submission/execution errors

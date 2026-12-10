@@ -84,6 +84,52 @@ class TestGetJobStatus:
         client.slurm.execute_slurm_command = Mock(return_value=("", "Job not found", 1))
         assert client.slurm.get_job_status("99999") == "NOT_FOUND"
 
+    def test_every_query_step_drops_squeue_and_sacct_variables(self, client):
+        """#291 review: a login profile's SQUEUE_STATES / SACCT_* would filter
+        the rows of every step (sacct, the requeue check, the fallbacks)."""
+        from srunx.common.slurm_env import QUERY_ENV_PREFIXES
+
+        calls: list[tuple[str, dict]] = []
+
+        def execute(cmd, *a, **kw):
+            calls.append((cmd, kw))
+            if cmd.startswith("sacct"):
+                return "12345 PREEMPTED", "", 0
+            return "srunx-state=PENDING\n\nsrunx-squeue-exit=0 srunx-clusters=\n", "", 0
+
+        client.slurm.execute_slurm_command = execute
+        assert client.slurm.get_job_status("12345") == "PENDING"
+        assert [c for c, _ in calls][1].startswith("squeue ")
+        assert all(
+            kw.get("unset_env_prefixes") == QUERY_ENV_PREFIXES for _, kw in calls
+        )
+
+    def test_requeue_check_runs_the_discovered_squeue(self, client):
+        """The confirmation goes through the one binary lookup of
+        ``execute_slurm_command``, after the shared unset loop."""
+        client.slurm._slurm_path = "/opt/slurm/bin"
+        sent: list[str] = []
+
+        def capture(cmd: str, **_kw):
+            sent.append(cmd)
+            if "sacct" in cmd:
+                return "12345 PREEMPTED\n", "", 0
+            return "srunx-state=PENDING\n\nsrunx-squeue-exit=0 srunx-clusters=\n", "", 0
+
+        client.slurm._conn.execute_command = capture
+        assert client.slurm.get_job_status("12345") == "PENDING"
+        loop = (
+            "for v in $(compgen -e); do case $v in SQUEUE_*|SACCT_*) "
+            'unset "$v" || { echo "srunx-unset-failed=$v" >&2; exit 1; } ;; '
+            "esac; done"
+        )
+        sacct, squeue = (shlex.split(c)[3] for c in sent)
+        assert f"{loop} && /opt/slurm/bin/sacct -j 12345 " in sacct
+        assert (
+            f"{loop} && /opt/slurm/bin/squeue --local -h -j 12345 -t all "
+            "-o 'srunx-state=%T'"
+        ) in squeue
+
 
 class TestMonitorJob:
     def test_completion(self, client):
@@ -505,7 +551,8 @@ class TestUnsetEnvPrefixes:
         )
         loop = setup.index(
             "for v in $(compgen -e); do case $v in SQUEUE_*|SACCT_*) "
-            'unset "$v" || exit 1;; esac; done'
+            'unset "$v" || { echo "srunx-unset-failed=$v" >&2; exit 1; } ;; '
+            "esac; done"
         )
         assert setup.index("source ~/.profile") < loop
         assert setup.index("export SLURM_BITSTR_LEN='0'") < loop
@@ -568,6 +615,32 @@ class TestUnsetEnvPrefixes:
             text=True,
         )
         assert done.returncode == 1
+        assert "ran" not in done.stdout
+
+    def test_read_only_variable_is_named_on_stderr(self, real_subprocess):
+        """#291 review: a caller must tell "the query environment could not
+        be prepared" from "the command found nothing"."""
+        import shutil
+        import subprocess
+
+        from srunx.ssh.core.slurm import unset_env_command
+
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash not installed")
+        done = subprocess.run(
+            [
+                bash,
+                "-c",
+                "export SACCT_LOCAL=1; readonly SACCT_LOCAL; "
+                + unset_env_command(("SQUEUE_", "SACCT_"))
+                + " && echo ran",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 1
+        assert "srunx-unset-failed=SACCT_LOCAL" in done.stderr.splitlines()
         assert "ran" not in done.stdout
 
 
@@ -656,12 +729,154 @@ class TestUnsetChainInBash:
         )
         inner = shlex.split(sent[0])[3]
         loop = (
-            'for v in $(compgen -e); do case $v in SQUEUE_*) unset "$v" || exit 1;; '
+            "for v in $(compgen -e); do case $v in SQUEUE_*) "
+            'unset "$v" || { echo "srunx-unset-failed=$v" >&2; exit 1; } ;; '
             "esac; done"
         )
         assert (
             f"export SLURM_BITSTR_LEN='0' && {loop} && /opt/slurm/bin/squeue --jobs 1"
         ) in inner
+
+
+class TestJobStatusInBash:
+    """``get_job_status`` end to end: the real command lines run in bash
+    against fake ``sacct`` / ``squeue`` binaries and a login profile (#291)."""
+
+    @pytest.fixture
+    def cluster(self, client, tmp_path, real_subprocess):
+        import shutil
+        import subprocess
+
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash not installed")
+        home = tmp_path / "home"
+        home.mkdir()
+        slurm_bin = tmp_path / "slurm-bin"
+        slurm_bin.mkdir()
+        client.slurm._slurm_path = str(slurm_bin)
+
+        def run_in_bash(cmd: str, **_kw):
+            wrapper = shlex.split(cmd)
+            assert wrapper[:3] == ["bash", "-l", "-c"]
+            done = subprocess.run(
+                [bash, "-c", wrapper[3]],
+                env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                capture_output=True,
+                text=True,
+            )
+            return done.stdout, done.stderr, done.returncode
+
+        client.slurm._conn.execute_command = run_in_bash
+
+        def setup(*, profile="", sacct="123          PREEMPTED", rows=(), err="", rc=0):
+            (home / ".bashrc").write_text(profile)
+            self._script(slurm_bin / "sacct", f"echo '{sacct}'")
+            squeue_err = f"echo '{err}' >&2" if err else ""
+            self._script(
+                slurm_bin / "squeue",
+                "fmt=\n"
+                'while [ $# -gt 0 ]; do [ "$1" = "-o" ] && fmt=$2; shift; done\n'
+                f"for s in {' '.join(rows)}; do "
+                'printf \'%s\\n\' "$fmt" | sed "s/%T/$s/"; done\n'
+                f"{squeue_err}\nexit {rc}",
+            )
+            return client.slurm
+
+        return setup
+
+    @staticmethod
+    def _script(path, body: str) -> None:
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def test_requeued_job_keeps_polling(self, cluster):
+        slurm = cluster(rows=("RUNNING",))
+
+        assert slurm.get_job_status("123") == "RUNNING"
+
+    def test_job_gone_from_the_controller_has_ended(self, cluster):
+        slurm = cluster(err="slurm_load_jobs error: Invalid job id specified", rc=1)
+
+        assert slurm.get_job_status("123") == "PREEMPTED"
+
+    def test_array_task_gone_from_the_controller_has_ended(self, cluster):
+        """squeue prints no row and exits 0 for a purged task of an array
+        whose siblings remain (it loads the array by its parent id)."""
+        slurm = cluster(sacct="123_4        PREEMPTED")
+
+        assert slurm.get_job_status("123_4") == "PREEMPTED"
+
+    def test_plain_id_with_no_row_keeps_polling(self, cluster):
+        """A partial (federation) answer: no row, exit 0, for a plain id."""
+        slurm = cluster()
+
+        assert slurm.get_job_status("123") == "ERROR"
+
+    def test_squeue_without_local_keeps_polling(self, cluster):
+        """Slurm before 17.11 rejects ``--local`` (getopt, exit 1). A login
+        file printing ``Invalid job id`` on stderr does not make it an end."""
+        from pathlib import Path
+
+        slurm = cluster(
+            profile="echo 'slurm_load_jobs error: Invalid job id specified' >&2\n"
+        )
+        self._script(
+            Path(slurm._slurm_path) / "squeue",
+            'for a in "$@"; do [ "$a" = --local ] && {\n'
+            "  echo \"squeue: unrecognized option '--local'\" >&2\n"
+            "  echo 'Try \"squeue --help\" for more information' >&2\n"
+            "  exit 1\n"
+            "}; done\n"
+            "printf 'srunx-state=PREEMPTED\\n'",
+        )
+
+        assert slurm.get_job_status("123") == "ERROR"
+
+    def test_squeue_variables_of_the_profile_are_removed(self, cluster):
+        """A profile's SQUEUE_STATES would hide the job's rows (this fake
+        squeue prints none while it is set)."""
+        from pathlib import Path
+
+        slurm = cluster(profile="export SQUEUE_STATES=PENDING\n")
+        self._script(
+            Path(slurm._slurm_path) / "squeue",
+            "[ -n \"$SQUEUE_STATES\" ] && exit 0\nprintf 'srunx-state=RUNNING\\n'",
+        )
+
+        assert slurm.get_job_status("123") == "RUNNING"
+
+    @pytest.mark.parametrize("clusters", ["a,b", "all"])
+    def test_several_clusters_cannot_confirm(self, cluster, clusters):
+        """Requeued and running on one cluster, unknown on the other: squeue
+        prints the row and exits 1 with ``Invalid job id``."""
+        slurm = cluster(
+            profile=f"export SLURM_CLUSTERS={clusters}\n",
+            rows=("RUNNING",),
+            err="slurm_load_jobs error: Invalid job id specified",
+            rc=1,
+        )
+
+        assert slurm.get_job_status("123") == "ERROR"
+
+    def test_one_cluster_in_slurm_clusters_is_fine(self, cluster):
+        slurm = cluster(profile="export SLURM_CLUSTERS=gpu\n", rows=("PENDING",))
+
+        assert slurm.get_job_status("123") == "PENDING"
+
+    def test_read_only_query_variable_is_not_job_not_found(self, cluster):
+        """Reviewer: before, every step failed and the job was NOT_FOUND."""
+        from srunx.common.exceptions import QueryEnvironmentError
+
+        slurm = cluster(
+            profile="export SQUEUE_STATES=PENDING\nreadonly SQUEUE_STATES\n",
+            rows=("RUNNING",),
+        )
+
+        with pytest.raises(QueryEnvironmentError) as info:
+            slurm.get_job_status("123")
+        assert info.value.variable == "SQUEUE_STATES"
+        assert "SQUEUE_STATES" in str(info.value)
 
 
 class TestEnvVarSecurity:

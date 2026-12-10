@@ -163,7 +163,7 @@ class TestSlurmRemoteClient:
             ]
         )
         # Bypass the real execute path — the helper only needs the callable.
-        slurm.execute_slurm_command = lambda cmd: next(responses)  # type: ignore[method-assign]
+        slurm.execute_slurm_command = lambda cmd, **kw: next(responses)  # type: ignore[method-assign]
         assert slurm.get_job_status("42") == "COMPLETED"
 
     def test_get_job_status_rejects_invalid_job_id(self):
