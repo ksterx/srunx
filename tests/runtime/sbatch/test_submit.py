@@ -440,6 +440,52 @@ class TestSubmitErrors:
         assert exc_info.value.exit_code == 2
         assert str(exc_info.value) == "sbatch failed: it exploded"
 
+    def test_temp_upload_with_unknown_outcome_exits_1_and_says_why(
+        self, tmp_path: Path
+    ) -> None:
+        """sbatch was sent and a job may exist: no traceback, a usable hint,
+        and the original error kept as the cause (MCP reads it from there)."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        cause = SbatchIndeterminateError("sbatch outcome unknown: timed out")
+        rt = _rt()
+        rt.job_ops.submit.side_effect = cause
+        with pytest.raises(SbatchSubmissionError) as exc_info:
+            submit_sbatch(_plan(tmp_path, wrap="x"), rt)
+        assert exc_info.value.exit_code == 1
+        assert exc_info.value.__cause__ is cause
+        assert "timed out" in str(exc_info.value)
+        assert "a job may exist; check `srunx squeue` before submitting again" in str(
+            exc_info.value
+        )
+
+    def test_temp_upload_rejection_exits_1(self, tmp_path: Path) -> None:
+        from srunx.common.exceptions import SubmissionError
+
+        cause = SubmissionError("sbatch rejected submission for job 'w'")
+        rt = _rt()
+        rt.job_ops.submit.side_effect = cause
+        with pytest.raises(SbatchSubmissionError) as exc_info:
+            submit_sbatch(_plan(tmp_path, wrap="x"), rt)
+        assert exc_info.value.exit_code == 1
+        assert exc_info.value.__cause__ is cause
+        assert str(exc_info.value) == (
+            "sbatch failed: sbatch rejected submission for job 'w'"
+        )
+
+    def test_in_place_with_unknown_outcome_says_a_job_may_exist(
+        self, tmp_path: Path, rsync: list[tuple[Any, ...]]
+    ) -> None:
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        cause = SbatchIndeterminateError("sbatch exited 137")
+        rt = _rt()
+        rt.job_ops.submit_remote_sbatch.side_effect = cause
+        with pytest.raises(SbatchSubmissionError) as exc_info:
+            submit_sbatch(_plan(tmp_path, script=_script(tmp_path / "proj")), rt)
+        assert exc_info.value.__cause__ is cause
+        assert "a job may exist" in str(exc_info.value)
+
     def test_sync_aborted_keeps_its_message_and_exits_2(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

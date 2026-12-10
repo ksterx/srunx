@@ -513,6 +513,38 @@ class TestSubmitJobSync:
         assert result["error_code"] == "submit_failed"
         assert "no such part" in result["error"]
 
+    def test_unknown_outcome_is_flagged_on_both_routes(self, ssh, tmp_path):
+        """``outcome_unknown`` survives the service wrapping the error."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+        from srunx.sync import approval
+
+        approval.approve("gold", "/r/proj")
+        lost = SbatchIndeterminateError("sbatch outcome unknown: timed out")
+        ssh.rt.job_ops.submit.side_effect = lost
+        ssh.rt.job_ops.submit_remote_sbatch.side_effect = lost
+        outside = _script(tmp_path / "elsewhere", name="o.sh")
+
+        for result in (
+            _call(ssh.rt, cluster="gold", script_path=str(outside)),  # temp upload
+            ssh.call(),  # in place
+        ):
+            assert result["success"] is False
+            assert result["error_code"] == "submit_failed"
+            assert result["outcome_unknown"] is True
+            assert "a job may exist" in result["error"]
+
+    def test_temp_upload_rejection_is_submit_failed_only(self, ssh, tmp_path):
+        from srunx.common.exceptions import SubmissionError
+
+        ssh.rt.job_ops.submit.side_effect = SubmissionError("sbatch rejected it")
+        outside = _script(tmp_path / "elsewhere", name="o.sh")
+
+        result = _call(ssh.rt, cluster="gold", script_path=str(outside))
+
+        assert result["error_code"] == "submit_failed"
+        assert "outcome_unknown" not in result
+        assert "sbatch rejected it" in result["error"]
+
     def test_script_outside_a_mount_needs_no_approval(self, ssh, tmp_path):
         outside = _script(tmp_path / "elsewhere", name="o.sh")
         ssh.rt.job_ops.submit.side_effect = lambda job, **kw: (
