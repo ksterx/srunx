@@ -571,6 +571,99 @@ class TestUnsetEnvPrefixes:
         assert "ran" not in done.stdout
 
 
+class TestUnsetChainInBash:
+    """The whole remote command in bash: setup, unset loop and command are
+    joined with ``&&``, so the command never runs with an inherited
+    ``SQUEUE_*`` / ``SACCT_*`` variable still set (#285, #291 review)."""
+
+    def _run(self, client, tmp_path, profile: str):
+        import shutil
+        import subprocess
+
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash not installed")
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        (home / ".bashrc").write_text(profile)
+        slurm_bin = tmp_path / "slurm-bin"
+        slurm_bin.mkdir(exist_ok=True)
+        squeue = slurm_bin / "squeue"
+        squeue.write_text("#!/bin/sh\necho ran\nenv\n")
+        squeue.chmod(0o755)
+        client.slurm._slurm_path = str(slurm_bin)
+        sent: list[str] = []
+
+        def capture(cmd: str, **_kw):
+            sent.append(cmd)
+            return ("", "", 0)
+
+        client.slurm._conn.execute_command = capture
+        client.slurm.execute_slurm_command(
+            "squeue --jobs 1", unset_env_prefixes=("SQUEUE_", "SACCT_")
+        )
+        (cmd,) = sent
+        wrapper = shlex.split(cmd)
+        assert wrapper[:3] == ["bash", "-l", "-c"]
+        # Run the inner command without ``-l``: the chain sources the login
+        # files itself, and HOME points at the test's own ``.bashrc``.
+        return subprocess.run(
+            [bash, "-c", wrapper[3]],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_profile_variables_do_not_reach_the_command(
+        self, client, tmp_path, real_subprocess
+    ):
+        done = self._run(
+            client,
+            tmp_path,
+            "export SQUEUE_STATES=PENDING\nexport SACCT_LOCAL=1\nexport KEEP_ME=1\n",
+        )
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.splitlines()
+        assert "ran" in lines
+        names = {line.split("=", 1)[0] for line in lines if "=" in line}
+        assert not {"SQUEUE_STATES", "SACCT_LOCAL"} & names
+        assert "KEEP_ME" in names
+
+    def test_read_only_profile_variable_stops_the_command(
+        self, client, tmp_path, real_subprocess
+    ):
+        done = self._run(
+            client,
+            tmp_path,
+            "export SQUEUE_STATES=PENDING\nreadonly SQUEUE_STATES\n",
+        )
+        assert done.returncode == 1
+        assert "ran" not in done.stdout.splitlines()
+
+    def test_loop_and_command_are_joined_with_and(self, client):
+        sent: list[str] = []
+
+        def capture(cmd: str, **_kw):
+            sent.append(cmd)
+            return ("", "", 0)
+
+        client.slurm._slurm_path = "/opt/slurm/bin"
+        client.slurm._conn.execute_command = capture
+        client.slurm.execute_slurm_command(
+            "squeue --jobs 1",
+            job_env_vars={"SLURM_BITSTR_LEN": "0"},
+            unset_env_prefixes=("SQUEUE_",),
+        )
+        inner = shlex.split(sent[0])[3]
+        loop = (
+            'for v in $(compgen -e); do case $v in SQUEUE_*) unset "$v" || exit 1;; '
+            "esac; done"
+        )
+        assert (
+            f"export SLURM_BITSTR_LEN='0' && {loop} && /opt/slurm/bin/squeue --jobs 1"
+        ) in inner
+
+
 class TestEnvVarSecurity:
     """Env-var key validation (#222) and debug-log redaction (#221)."""
 
