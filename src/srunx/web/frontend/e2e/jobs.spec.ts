@@ -159,6 +159,55 @@ test.describe("Jobs", () => {
     await expect(table.getByText("Unknown", { exact: true })).toBeVisible();
   });
 
+  test("every SLURM end state goes to the finished bucket", async ({
+    page,
+  }) => {
+    /* The backend's SLURM_TERMINAL_JOB_STATES (#298): these used to sort
+       with the active jobs and offer a notification toggle. */
+    const ended = [
+      "NODE_FAIL",
+      "OUT_OF_MEMORY",
+      "PREEMPTED",
+      "BOOT_FAIL",
+      "DEADLINE",
+    ];
+    await page.route("**/api/jobs", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      return route.fulfill({
+        json: [
+          {
+            ...MOCK_JOBS[0],
+            job_id: "30001",
+            name: "running-job",
+            status: "RUNNING",
+          },
+          ...ended.map((status, i) => ({
+            ...MOCK_JOBS[0],
+            job_id: String(30002 + i),
+            name: `ended-${status.toLowerCase()}`,
+            status,
+          })),
+        ],
+      });
+    });
+
+    await page.goto("/jobs");
+
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(ended.length + 1);
+    /* Active first, although its job id is the lowest. */
+    await expect(rows.first()).toContainText("running-job");
+    await expect(
+      rows.first().locator("button[title='Enable notifications']"),
+    ).toHaveCount(1);
+    for (const status of ended) {
+      const row = rows.filter({ hasText: `ended-${status.toLowerCase()}` });
+      await expect(
+        row.locator("button[title='Enable notifications']"),
+      ).toHaveCount(0);
+    }
+  });
+
   test("handles job status changing during polling without crashing", async ({
     page,
   }) => {

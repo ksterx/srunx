@@ -75,6 +75,21 @@ class TestWaitForTerminal:
         _, fake = _run(_seq("RUNNING"), timeout=25, interval=10)
         assert fake.sleeps == [10.0, 10.0, 5.0]
 
+    @pytest.mark.parametrize("end_state", ["BOOT_FAIL", "DEADLINE"])
+    def test_returns_at_every_end_state(self, end_state):
+        """MCP ``wait_for_job`` used to wait out its timeout on these (#298)."""
+        outcome, _fake = _run(_seq("RUNNING", end_state))
+        assert (outcome.status, outcome.terminal) == (end_state, True)
+
+    @pytest.mark.parametrize("held", ["SPECIAL_EXIT", "REQUEUED", "REVOKED"])
+    def test_a_job_that_may_run_again_is_not_terminal(self, held):
+        outcome, _fake = _run(_seq(held), timeout=20.0)
+        assert (outcome.status, outcome.terminal, outcome.timed_out) == (
+            held,
+            False,
+            True,
+        )
+
     def test_unknown_is_not_terminal(self):
         outcome, _ = _run(_seq("UNKNOWN"), timeout=20, interval=10)
         assert outcome.timed_out is True

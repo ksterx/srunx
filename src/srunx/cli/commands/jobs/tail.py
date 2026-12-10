@@ -27,7 +27,15 @@ def _write(chunk: Any) -> bool:
 def _job_end(job_ops: Any, job_id: str) -> str | None:
     """A notice saying the job has ended, or ``None`` while it may still write."""
     try:
-        state = str(job_ops.status(job_id).status.value)
+        # The queue snapshot keeps SLURM's own state (``status()`` has no
+        # JobStatus for NODE_FAIL, BOOT_FAIL, DEADLINE, ...). ``status()``
+        # is asked only when the queue has no answer, to tell a job SLURM
+        # no longer knows from one that could not be looked up.
+        snap = job_ops.queue_by_ids([job_id]).get(job_id)
+        if snap is not None:
+            state = str(snap.status)
+        else:
+            state = str(job_ops.status(job_id).status.value)
     except JobNotFoundError:
         return f"(job {job_id} is no longer known to SLURM)"
     except Exception:  # noqa: BLE001 — a failed status check just means "keep following"

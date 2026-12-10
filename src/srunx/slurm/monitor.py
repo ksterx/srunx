@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 from srunx.common.exceptions import QueryEnvironmentError
 from srunx.common.logging import get_logger
 from srunx.domain import JobStatus
-from srunx.slurm.array_state import TERMINAL_STATES
+from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
 if TYPE_CHECKING:
     from srunx.runtime.workflow.control import RunControl
@@ -49,10 +49,10 @@ logger = get_logger(__name__)
 MONITOR_POLL_INTERVAL: float = 10
 
 #: States that end the monitor: every SLURM end state srunx knows
-#: (:data:`~srunx.slurm.array_state.TERMINAL_STATES`) and ``NOT_FOUND``.
-#: ``SPECIAL_EXIT``, ``REVOKED`` and the requeue states are not in it: the
-#: job can run again.
-END_STATES: frozenset[str] = TERMINAL_STATES | frozenset({"NOT_FOUND"})
+#: (:data:`~srunx.slurm.states.SLURM_TERMINAL_JOB_STATES`) and ``NOT_FOUND``.
+#: ``SPECIAL_EXIT``, ``RESV_DEL_HOLD``, ``REVOKED`` and the requeue states
+#: are not in it: the job can run again.
+END_STATES: frozenset[str] = SLURM_TERMINAL_JOB_STATES | frozenset({"NOT_FOUND"})
 
 #: End states srunx has no :class:`~srunx.domain.JobStatus` for. Each means
 #: the job failed, so it is recorded ``FAILED`` and the runner retries it

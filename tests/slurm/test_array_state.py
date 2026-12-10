@@ -79,6 +79,18 @@ class TestAggregateParentState:
         assert got is not None
         assert got.status == "PENDING"
 
+    @pytest.mark.parametrize("held", ["SPECIAL_EXIT", "RESV_DEL_HOLD"])
+    def test_held_task_waits_like_a_pending_one(self, held: str) -> None:
+        """A held task waits to be released (#298): the array is PENDING and
+        squeue's ``%S`` of such a row is no start time."""
+        got = aggregate_parent_state(
+            active=[_snap(held, started_at=datetime(2026, 1, 1, 10)), _snap("PENDING")],
+            accounting=None,
+        )
+        assert got is not None
+        assert got.status == "PENDING"
+        assert got.started_at is None
+
     def test_timestamps_span_the_tasks(self) -> None:
         t1, t2, t3 = (datetime(2026, 1, 1, h) for h in (1, 2, 3))
         got = aggregate_parent_state(

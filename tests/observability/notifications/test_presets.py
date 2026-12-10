@@ -14,8 +14,18 @@ TERMINAL_JOB_STATUSES = [
     "NODE_FAIL",
     "PREEMPTED",
     "OUT_OF_MEMORY",
+    "BOOT_FAIL",
+    "DEADLINE",
 ]
-NON_TERMINAL_JOB_STATUSES = ["PENDING", "RUNNING", "CONFIGURING"]
+NON_TERMINAL_JOB_STATUSES = [
+    "PENDING",
+    "RUNNING",
+    "CONFIGURING",
+    "UNKNOWN",
+    "SPECIAL_EXIT",
+    "REQUEUED",
+    "REVOKED",
+]
 
 TERMINAL_WR_STATUSES = ["completed", "failed", "cancelled"]
 NON_TERMINAL_WR_STATUSES = ["pending", "running"]

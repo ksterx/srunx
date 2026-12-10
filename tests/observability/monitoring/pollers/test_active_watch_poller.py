@@ -15,6 +15,7 @@ from pathlib import Path
 import anyio
 import pytest
 
+from srunx.domain import JobStatus
 from srunx.observability.monitoring.pollers.active_watch_poller import ActiveWatchPoller
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
 from srunx.observability.storage.repositories.endpoints import EndpointRepository
@@ -31,6 +32,7 @@ from srunx.observability.storage.repositories.workflow_run_jobs import (
     WorkflowRunJobRepository,
 )
 from srunx.observability.storage.repositories.workflow_runs import WorkflowRunRepository
+from srunx.slurm.array_state import TERMINAL_STATES
 from srunx.slurm.protocols import JobSnapshot
 
 # ---------------------------------------------------------------------------
@@ -227,7 +229,7 @@ class TestJobTransitions:
 
         job_id = "9000"
         _seed_job(conn, job_id, status="RUNNING")
-        _seed_open_job_watch(conn, job_id)
+        watch_id = _seed_open_job_watch(conn, job_id)
         _seed_pending_transition(conn, job_id, "RUNNING")
 
         stub = StubSlurmClient({job_id: JobSnapshot(status="RUNNING")})
@@ -242,6 +244,47 @@ class TestJobTransitions:
 
         events = EventRepository(conn).list_recent()
         assert [e for e in events if e.kind == "job.status_changed"] == []
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is None
+
+    @pytest.mark.parametrize("end_state", ["BOOT_FAIL", "DEADLINE", "COMPLETED"])
+    def test_recorded_end_state_closes_the_watch_without_a_new_event(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """#298: a poller that did not count BOOT_FAIL / DEADLINE as end
+        states recorded the transition but left the watch open. Seeing the
+        same end state again closes it, with no second notification."""
+        conn, db_path = tmp_srunx_db
+
+        job_id = "9010"
+        _seed_job(conn, job_id, status=end_state)
+        watch_id = _seed_open_job_watch(conn, job_id)
+        _seed_pending_transition(conn, job_id, end_state)
+        endpoint_id = EndpointRepository(conn).create(
+            "slack_webhook", "primary", {"webhook_url": "https://example/hook"}
+        )
+        subscription_id = SubscriptionRepository(conn).create(
+            watch_id=watch_id, endpoint_id=endpoint_id, preset="terminal"
+        )
+
+        stub = StubSlurmClient({job_id: JobSnapshot(status=end_state)})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+        history = JobStateTransitionRepository(conn).history_for_job(
+            job_id, scheduler_key="local"
+        )
+        assert [t.to_status for t in history] == [end_state]
+        assert EventRepository(conn).list_recent() == []
+        assert (
+            DeliveryRepository(conn).list_by_subscription(
+                subscription_id=subscription_id
+            )
+            == []
+        )
 
     def test_missing_from_queue_result_is_skipped(
         self,
@@ -542,7 +585,18 @@ class TestWorkflowAggregation:
             if e.kind == "workflow_run.status_changed"
         ] == []
 
-    @pytest.mark.parametrize("waiting", ["PENDING", "REQUEUED", "REQUEUE_HOLD"])
+    @pytest.mark.parametrize(
+        "waiting",
+        [
+            "PENDING",
+            "REQUEUED",
+            "REQUEUE_HOLD",
+            "REQUEUE_FED",
+            # Held jobs that wait to be released (#298).
+            "SPECIAL_EXIT",
+            "RESV_DEL_HOLD",
+        ],
+    )
     def test_waiting_children_keep_run_pending(
         self,
         tmp_srunx_db: tuple[sqlite3.Connection, Path],
@@ -571,6 +625,210 @@ class TestWorkflowAggregation:
         run = WorkflowRunRepository(conn).get(run_id)
         assert run is not None
         assert run.status == "pending"
+
+    @pytest.mark.parametrize(
+        "end_state",
+        [
+            "FAILED",
+            "TIMEOUT",
+            "NODE_FAIL",
+            "OUT_OF_MEMORY",
+            "PREEMPTED",
+            "BOOT_FAIL",
+            "DEADLINE",
+        ],
+    )
+    def test_failed_end_state_fails_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """Every end state but COMPLETED / CANCELLED is a failure (#298), also
+        while a sibling still waits."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"801": end_state, "802": "PENDING"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status == "failed"
+        assert run.completed_at is not None
+
+    @pytest.mark.parametrize("end_state", sorted(TERMINAL_STATES))
+    def test_every_end_state_srunx_knows_ends_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """An end state added to ``SEVERITY`` / ``SLURM_TERMINAL_JOB_STATES``
+        later is classified too: a run never stays pending on one."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"811": end_state, "812": "COMPLETED"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        expected = {"COMPLETED": "completed", "CANCELLED": "cancelled"}
+        assert run.status == expected.get(end_state, "failed")
+
+    @pytest.mark.parametrize("status", list(JobStatus))
+    def test_every_job_status_is_classified(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        status: JobStatus,
+    ) -> None:
+        """The values the workflow runner and the CLI monitor store. A
+        JobStatus added later fails here until it is given a run status."""
+        expected = {
+            JobStatus.UNKNOWN: "pending",
+            JobStatus.PENDING: "pending",
+            JobStatus.RUNNING: "running",
+            JobStatus.COMPLETED: "completed",
+            JobStatus.FAILED: "failed",
+            JobStatus.CANCELLED: "cancelled",
+            JobStatus.TIMEOUT: "failed",
+        }[status]
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"821": status.value, "822": "COMPLETED"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status == expected
+
+    @pytest.mark.parametrize(
+        "unfinished",
+        [
+            "UNKNOWN",
+            "PENDING",
+            "RUNNING",
+            "COMPLETING",
+            "CONFIGURING",
+            "SUSPENDED",
+            "STAGE_OUT",
+            "REQUEUED",
+            "REQUEUE_HOLD",
+            "REQUEUE_FED",
+            "SPECIAL_EXIT",
+            "RESV_DEL_HOLD",
+            # A federation sibling runs the job on another cluster.
+            "REVOKED",
+        ],
+    )
+    def test_unfinished_child_never_ends_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        unfinished: str,
+    ) -> None:
+        """States in which the job may still run (again) are no failure."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"831": unfinished, "832": "COMPLETED"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status in {"pending", "running"}
+        assert run.completed_at is None
+
+    @pytest.mark.parametrize("end_state", ["BOOT_FAIL", "DEADLINE"])
+    def test_child_end_closes_its_watch_notifies_and_fails_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """#298: one cycle stores the child's end, closes its job watch,
+        delivers its ``terminal`` notification and fails the run."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"841": "RUNNING"})
+        job_watch = _seed_open_job_watch(conn, "841")
+        _seed_pending_transition(conn, "841", "RUNNING")
+        endpoint_id = EndpointRepository(conn).create(
+            "slack_webhook", "primary", {"webhook_url": "https://example/hook"}
+        )
+        subscription_id = SubscriptionRepository(conn).create(
+            watch_id=job_watch, endpoint_id=endpoint_id, preset="terminal"
+        )
+
+        stub = StubSlurmClient({"841": JobSnapshot(status=end_state)})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        job_row = JobRepository(conn).get("841", scheduler_key="local")
+        assert job_row is not None and job_row.status == end_state
+        watch = WatchRepository(conn).get(job_watch)
+        assert watch is not None and watch.closed_at is not None
+        assert (
+            len(
+                DeliveryRepository(conn).list_by_subscription(
+                    subscription_id=subscription_id, status="pending"
+                )
+            )
+            == 1
+        )
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None and run.status == "failed"
+
+    @pytest.mark.parametrize(
+        ("run_status", "child", "closed"),
+        [
+            # Finalized by its owner (which sent the event): same status.
+            ("failed", "BOOT_FAIL", True),
+            ("completed", "COMPLETED", True),
+            # The state service refuses terminal -> non-terminal, so the
+            # watch used to be read again every cycle.
+            ("completed", "RUNNING", True),
+            ("failed", "PENDING", True),
+            # An unfinished run keeps its watch.
+            ("running", "RUNNING", False),
+        ],
+    )
+    def test_finished_run_closes_its_watch_without_a_new_event(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        run_status: str,
+        child: str,
+        closed: bool,
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"851": child})
+        WorkflowRunRepository(conn).update_status(run_id, run_status)
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None and run.status == run_status
+        open_watches = WatchRepository(conn).list_by_target(
+            kind="workflow_run", target_ref=f"workflow_run:{run_id}", only_open=True
+        )
+        assert (open_watches == []) is closed
+        assert [
+            e
+            for e in EventRepository(conn).list_recent()
+            if e.kind == "workflow_run.status_changed"
+        ] == []
+
+
+def _seed_run(conn: sqlite3.Connection, children: dict[str, str]) -> int:
+    """A pending web run with a watch, its children stored with the given
+    statuses (job id -> status)."""
+    run_id = WorkflowRunRepository(conn).create(
+        workflow_name="pipeline",
+        yaml_path=None,
+        args=None,
+        triggered_by="web",
+    )
+    for job_id, status in children.items():
+        _seed_job(conn, job_id, status=status)
+        WorkflowRunJobRepository(conn).create(
+            workflow_run_id=run_id, job_name=f"job_{job_id}", job_id=job_id
+        )
+    WatchRepository(conn).create(
+        kind="workflow_run", target_ref=f"workflow_run:{run_id}"
+    )
+    return run_id
 
 
 # ---------------------------------------------------------------------------

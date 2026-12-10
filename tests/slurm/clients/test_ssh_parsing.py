@@ -766,6 +766,28 @@ class TestArrayJobIds:
         jobs = adapter.list_jobs()
         assert [j["job_id"] for j in jobs] == ["123_4"]
 
+    def test_every_finished_state_is_listed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#298: BOOT_FAIL / DEADLINE jobs were dropped from the recent list;
+        a job that may run again is left to squeue."""
+        sacct = (
+            "130|a|BOOT_FAIL|defq|1|0:00|60|\n"
+            "131|b|DEADLINE|defq|1|0:10|60|\n"
+            "132|c|REVOKED|defq|1|0:00|60|\n"
+        )
+
+        def fake(_a: object, cmd: str) -> str:
+            return "" if cmd.startswith("squeue") else sacct
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        adapter = object.__new__(SlurmSSHClient)
+        jobs = adapter.list_jobs()
+        assert [(j["job_id"], j["status"]) for j in jobs] == [
+            ("130", "BOOT_FAIL"),
+            ("131", "DEADLINE"),
+        ]
+
     def test_queue_by_ids_keyed_by_task_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -499,7 +499,8 @@ async def wait_for_job(
     """Wait (bounded) until a job reaches a terminal state.
 
     Returns as soon as the job is COMPLETED / FAILED / CANCELLED / TIMEOUT /
-    NODE_FAIL / PREEMPTED / OUT_OF_MEMORY. At ``timeout_seconds`` it returns
+    NODE_FAIL / PREEMPTED / OUT_OF_MEMORY / BOOT_FAIL / DEADLINE. At
+    ``timeout_seconds`` it returns
     the last observed status with ``timed_out: true`` (call again to keep
     waiting). ``UNKNOWN`` and a job SLURM cannot see yet are not terminal.
     The server keeps answering other tool calls while this waits.

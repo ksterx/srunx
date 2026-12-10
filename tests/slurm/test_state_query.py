@@ -154,13 +154,25 @@ class TestSqueueFirst:
         assert snap.duration_secs == 3900
         assert snap.completed_at is None
 
-    def test_pending_row_drops_the_expected_start_time(self) -> None:
-        """squeue's ``%S`` of a pending job is when it is expected to start."""
-        cluster = FakeCluster(squeue=f"11|PENDING|{START}|0:00||Resources|eval\n")
+    @pytest.mark.parametrize(
+        "waiting",
+        [
+            "PENDING",
+            "REQUEUED",
+            "REQUEUE_HOLD",
+            "REQUEUE_FED",
+            # Held until released (#298).
+            "SPECIAL_EXIT",
+            "RESV_DEL_HOLD",
+        ],
+    )
+    def test_waiting_row_drops_the_expected_start_time(self, waiting: str) -> None:
+        """squeue's ``%S`` of a waiting job is when it is expected to start."""
+        cluster = FakeCluster(squeue=f"11|{waiting}|{START}|0:00||Resources|eval\n")
 
         snap = _query(cluster, ["11"]).states["11"]
 
-        assert snap.status == "PENDING"
+        assert snap.status == waiting
         assert snap.started_at is None
 
     def test_completing_job_is_answered_by_squeue(self) -> None:

@@ -16,9 +16,10 @@ translates observed transitions into:
    have already finished).
 
 Workflow-run watches are aggregated from their child jobs per R2
-(any CANCELLED → ``cancelled``; any FAILED/TIMEOUT/NODE_FAIL →
-``failed``; all COMPLETED → ``completed``; any RUNNING → ``running``;
-otherwise ``pending``).
+(any CANCELLED → ``cancelled``; any other end state but COMPLETED →
+``failed``; all COMPLETED → ``completed``; any started and unfinished →
+``running``; otherwise ``pending``). See
+:meth:`ActiveWatchPoller._aggregate_workflow_status`.
 
 Connection ownership
 --------------------
@@ -90,6 +91,11 @@ _TERMINAL_WORKFLOW_RUN_STATUSES: frozenset[str] = frozenset(
     {"completed", "failed", "cancelled"}
 )
 
+# Child end states that fail a run: every end state srunx knows except
+# success and cancel (#298). ``SPECIAL_EXIT``, ``REVOKED`` and the requeue
+# states are not end states, the job may run again.
+_FAILED_CHILD_STATES: frozenset[str] = TERMINAL_STATES - {"COMPLETED", "CANCELLED"}
+
 
 NotificationServiceFactory = Callable[
     [
@@ -117,6 +123,17 @@ def _default_notification_service_factory(
         delivery_repo=delivery_repo,
         endpoint_repo=endpoint_repo,
     )
+
+
+def _close_open_watches(
+    watch_repo: WatchRepository, kind: str, target_ref: str
+) -> None:
+    """Close every open watch on *target_ref* (no event, no delivery)."""
+    for watch in watch_repo.list_by_target(
+        kind=kind, target_ref=target_ref, only_open=True
+    ):
+        if watch.id is not None:
+            watch_repo.close(watch.id)
 
 
 def _dt_to_iso(value: object) -> str | None:
@@ -524,6 +541,15 @@ class ActiveWatchPoller:
 
             from_status = latest.to_status
             if from_status == current_status:
+                if current_status in SLURM_TERMINAL_JOB_STATES:
+                    # The end was recorded (and notified) before, but the
+                    # watch stayed open: a poller that did not count
+                    # BOOT_FAIL / DEADLINE as end states (#298). Close it
+                    # without a second event.
+                    with transaction(conn, "IMMEDIATE"):
+                        _close_open_watches(
+                            watch_repo, "job", f"job:{scheduler_key}:{job_id}"
+                        )
                 continue
             if current_status == "UNKNOWN":
                 # State could not be read (e.g. array parent without
@@ -632,6 +658,19 @@ class ActiveWatchPoller:
                 job_repo=job_repo,
             )
 
+            if run.status in _TERMINAL_WORKFLOW_RUN_STATUSES and (
+                new_status == run.status
+                or new_status not in _TERMINAL_WORKFLOW_RUN_STATUSES
+            ):
+                # Already finalized, by its owner, which sent the event. The
+                # children agree, or are not finished (the state service
+                # refuses terminal -> non-terminal), so there is nothing to
+                # record: close the watch so it is not read every cycle.
+                with transaction(conn, "IMMEDIATE"):
+                    _close_open_watches(
+                        watch_repo, "workflow_run", f"workflow_run:{run_id}"
+                    )
+                continue
             if new_status == run.status:
                 continue
 
@@ -681,13 +720,17 @@ class ActiveWatchPoller:
         R2 rules, evaluated in order:
 
         1. Any child CANCELLED → ``cancelled``.
-        2. Any child in ``{FAILED, TIMEOUT, NODE_FAIL}`` → ``failed``.
+        2. Any child in an end state (``TERMINAL_STATES``) other than
+           COMPLETED: ``FAILED`` / ``TIMEOUT`` / ``NODE_FAIL`` /
+           ``OUT_OF_MEMORY`` / ``PREEMPTED`` / ``BOOT_FAIL`` /
+           ``DEADLINE`` → ``failed``.
         3. All children observed and COMPLETED → ``completed``.
         4. Any child started and not finished → ``running``: any state but
-           ``UNKNOWN``, the waiting ones (``PENDING`` / ``REQUEUED`` / ...)
-           and the terminal ones, so ``COMPLETING`` / ``CONFIGURING`` /
-           ``SUSPENDED`` / ``STAGE_OUT`` (stored from ``squeue`` by a
-           ``srunx history`` refresh, #285) keep a run running.
+           ``UNKNOWN``, the waiting ones (``PENDING_STATES``: ``PENDING`` /
+           ``REQUEUED`` / ``SPECIAL_EXIT`` / ...) and the terminal ones, so
+           ``COMPLETING`` / ``CONFIGURING`` / ``SUSPENDED`` / ``STAGE_OUT``
+           (stored from ``squeue`` by a ``srunx history`` refresh, #285)
+           keep a run running.
         5. Otherwise → ``pending``.
 
         Memberships whose SLURM ``job_id`` is still ``NULL`` (jobs
@@ -716,15 +759,8 @@ class ActiveWatchPoller:
         if any(s == "CANCELLED" for s in child_statuses):
             return "cancelled"
 
-        # Rule 2 — any hard failure (FAILED / TIMEOUT / NODE_FAIL /
-        # PREEMPTED / OUT_OF_MEMORY). The design.md wording is
-        # "FAILED/TIMEOUT" but the other SLURM terminal failures are
-        # semantically identical and already in
-        # ``SLURM_TERMINAL_JOB_STATES`` minus COMPLETED/CANCELLED.
-        if any(
-            s in {"FAILED", "TIMEOUT", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"}
-            for s in child_statuses
-        ):
+        # Rule 2 — any other end state.
+        if any(s in _FAILED_CHILD_STATES for s in child_statuses):
             return "failed"
 
         # Rule 3 — all COMPLETED (every membership resolved and every
