@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.snapshot.errors import (
     SnapshotError,
     SnapshotRemoteError,
@@ -84,23 +85,34 @@ def job_report(rt: Any, inventory: Inventory) -> JobStateReport:
     return query_job_states(job_ids_to_query(inventory), slurm_runner(rt))
 
 
-def slurm_runner(rt: Any) -> SlurmExecute | None:
+def slurm_runner(rt: Any, *, long_running: bool = True) -> SlurmExecute | None:
     """The SSH client's SLURM command runner, or None when the transport has none.
+
+    Every snapshot scheduler query goes through it: prune / list job states,
+    the ``snapshot lease`` lookup and the bind-time cluster lookup. Inherited
+    ``SQUEUE_*`` / ``SACCT_*`` variables (:data:`QUERY_ENV_PREFIXES`) are
+    unset after the login files, because a profile's ``SQUEUE_PARTITION``
+    would hide the queue row of a job that uses a snapshot and prune would
+    delete it (#296). A variable that cannot be unset (read-only) fails the
+    command with exit 1 before any query runs, which the callers treat as a
+    scheduler that could not answer.
 
     It runs over the SSH connection (paramiko), so the cluster's
     ``command_timeout`` applies; the job-state query (one ``sacct`` per 500
-    jobs) can stay silent for minutes, so it gets the client's
-    ``long_command_timeout`` (#282).
+    jobs) can stay silent for minutes, so with ``long_running`` it gets the
+    client's ``long_command_timeout`` (#282).
     """
     run = getattr(rt.job_ops, "run_slurm_command", None)
     if run is None:
         return None
-    timeout = rt.job_ops.long_command_timeout
+    options: dict[str, Any] = {"unset_env_prefixes": QUERY_ENV_PREFIXES}
+    if long_running:
+        options["timeout"] = rt.job_ops.long_command_timeout
 
-    def run_long(cmd: str) -> tuple[str, str, int]:
-        return run(cmd, timeout=timeout)  # type: ignore[no-any-return]
+    def run_query(cmd: str) -> tuple[str, str, int]:
+        return run(cmd, **options)  # type: ignore[no-any-return]
 
-    return run_long
+    return run_query
 
 
 def snapshot_state(snap: SnapshotRecord) -> str:

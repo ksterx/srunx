@@ -41,6 +41,7 @@ from srunx.common.exceptions import (
     SSHConnectError,
 )
 from srunx.common.logging import get_logger
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.domain.job_ids import normalize_job_id
 
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
@@ -645,21 +646,26 @@ class SlurmSSHClient:
         Both go through :meth:`run_slurm_command`. Each command holds
         ``_io_lock`` for as long as it runs (a slow ``find`` included), so
         other calls on this adapter, such as a Web status poll, wait for that
-        command; the lock is released between commands. ``slow_run`` has
-        :attr:`long_command_timeout` for the ``find`` searches and unbounded
-        reads, which can stay silent for minutes. An SSH failure is raised as
-        a :class:`TransportError`, which ends the lookup: a dropped
-        connection is not a missing log.
+        command; the lock is released between commands. ``run`` makes the
+        scontrol / squeue / sacct lookups, so it drops the login profile's
+        ``SQUEUE_*`` / ``SACCT_*`` variables, which could hide the job's
+        record (#296); it also runs the ``$HOME`` lookup and tail reads, which
+        a read-only such variable fails too. ``slow_run`` has :attr:`long_command_timeout` for the
+        ``find`` searches and unbounded reads, which can stay silent for
+        minutes. An SSH failure is raised as a :class:`TransportError`, which
+        ends the lookup: a dropped connection is not a missing log.
         """
 
-        def runner(timeout: float | None) -> RunCmd:
+        def runner(timeout: float | None, unset: Sequence[str]) -> RunCmd:
             def run(argv: Sequence[str]) -> tuple[str, str, int]:
                 with ssh_transport_errors():
-                    return self.run_slurm_command(shlex.join(argv), timeout=timeout)
+                    return self.run_slurm_command(
+                        shlex.join(argv), timeout=timeout, unset_env_prefixes=unset
+                    )
 
             return run
 
-        return runner(None), runner(self.long_command_timeout)
+        return runner(None, QUERY_ENV_PREFIXES), runner(self.long_command_timeout, ())
 
     def get_job_output(
         self,
@@ -732,7 +738,11 @@ class SlurmSSHClient:
             return self._client.slurm.get_job_status(str(job_id))
 
     def run_slurm_command(
-        self, cmd: str, *, timeout: float | None = None
+        self,
+        cmd: str,
+        *,
+        timeout: float | None = None,
+        unset_env_prefixes: Sequence[str] = (),
     ) -> tuple[str, str, int]:
         """Run *cmd* in the remote SLURM environment; returns (stdout, stderr, exit code).
 
@@ -740,6 +750,9 @@ class SlurmSSHClient:
         caller that must tell "the command failed" from "no rows" (snapshot
         prune) can judge the exit code itself. ``timeout`` overrides the
         cluster's command timeout (see :attr:`long_command_timeout`).
+        Variables named with one of ``unset_env_prefixes`` are unset after the
+        login files, before *cmd*; one that cannot be unset (read-only) ends
+        the command with exit 1 before *cmd* runs.
 
         Raises:
             TransportError: The command could not be run (connection lost,
@@ -754,7 +767,10 @@ class SlurmSSHClient:
             # PATH instead.
             if slurm.slurm_path:
                 cmd = f'export PATH={shlex.quote(slurm.slurm_path)}:"$PATH"; {cmd}'
-            return slurm.execute_slurm_command(cmd, timeout=timeout)
+            options: dict[str, Any] = {}
+            if unset_env_prefixes:
+                options["unset_env_prefixes"] = tuple(unset_env_prefixes)
+            return slurm.execute_slurm_command(cmd, **options, timeout=timeout)
 
     def get_job_output_detailed(
         self,

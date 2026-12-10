@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from srunx.common.exceptions import SbatchIndeterminateError
 from srunx.common.logging import get_logger
 from srunx.common.sbatch_answer import judge_sbatch_answer
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES, without_env_prefixes
 from srunx.domain import (
     BaseJob,
     Job,
@@ -64,15 +65,24 @@ _LOCAL_COMMAND_TIMEOUT = 60.0
 _PARSABLE_LINE_RE = re.compile(r"(\d+)(?:;\S+)?")
 
 
-def run_local_argv(argv: Sequence[str]) -> tuple[str, str, int]:
+def run_local_argv(
+    argv: Sequence[str], *, unset_env_prefixes: Sequence[str] = ()
+) -> tuple[str, str, int]:
     """Run *argv* on this machine without a shell; ``(stdout, stderr, exit code)``.
 
     The argv runner of the local transport (see
     :func:`srunx.transport.registry.slurm_runner_for` and
     :mod:`srunx.slurm.logs`): a path inside it is never interpreted. A
     command that cannot be started is exit code 127, one still running after
-    60 s is killed and exit code 124; neither raises.
+    60 s is killed and exit code 124; neither raises. Variables named
+    ``<prefix>...`` for one of ``unset_env_prefixes`` are left out of the
+    command's environment (this process keeps them).
     """
+    env = (
+        without_env_prefixes(os.environ, unset_env_prefixes)
+        if unset_env_prefixes
+        else None
+    )
     # Popen rather than subprocess.run so the child is killed on timeout.
     try:
         proc = subprocess.Popen(
@@ -81,6 +91,7 @@ def run_local_argv(argv: Sequence[str]) -> tuple[str, str, int]:
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
+            env=env,
         )
     except OSError as exc:
         return "", str(exc), 127
@@ -91,6 +102,12 @@ def run_local_argv(argv: Sequence[str]) -> tuple[str, str, int]:
         proc.communicate()
         return "", f"{argv[0]} timed out", 124
     return out, err, proc.returncode
+
+
+def _run_log_argv(argv: Sequence[str]) -> tuple[str, str, int]:
+    """:func:`run_local_argv` for the log lookup: its scontrol / squeue /
+    sacct calls ignore inherited ``SQUEUE_*`` / ``SACCT_*`` filters (#296)."""
+    return run_local_argv(argv, unset_env_prefixes=QUERY_ENV_PREFIXES)
 
 
 def _sbatch_invocation(
@@ -459,7 +476,7 @@ class LocalClient:
 
         chunk = read_job_logs(
             job_id,
-            run_local_argv,
+            _run_log_argv,
             local=True,
             job_name=job_name,
             search_dirs=default_search_dirs("local"),
@@ -940,7 +957,7 @@ class LocalClient:
         """
         return job_log_details(
             str(job_id),
-            run_local_argv,
+            _run_log_argv,
             local=True,
             job_name=job_name,
             search_dirs=default_search_dirs("local"),

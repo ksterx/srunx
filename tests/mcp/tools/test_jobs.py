@@ -1220,6 +1220,34 @@ class TestGetJobLogsBounded:
         assert result["success"] is False
         assert "Invalid job ID" in result["error"]
 
+    def test_lookup_runner_drops_inherited_query_variables(self, tmp_path):
+        """A login profile's ``SQUEUE_*`` / ``SACCT_*`` could hide the job's
+        record from the scheduler lookups (#296); ``find`` is left alone."""
+        from srunx.common.slurm_env import QUERY_ENV_PREFIXES
+
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("hi\n")
+        err.write_text("")
+        runner = _real_runner_with(_scontrol(out, err))
+        requested: list[dict] = []
+
+        def runner_for(_rt, **kw):
+            requested.append(kw)
+            return runner
+
+        with (
+            patch(
+                "srunx.mcp.tools.jobs.mcp_transport", _fake_transport(_make_rt("ssh"))
+            ),
+            patch("srunx.mcp.tools.jobs.slurm_runner_for", runner_for),
+        ):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is True
+        assert requested == [
+            {"unset_env_prefixes": QUERY_ENV_PREFIXES},
+            {"long_running": True},
+        ]
+
     def test_both_streams_with_paths_and_source(self, tmp_path):
         out, err = tmp_path / "o.out", tmp_path / "o.err"
         out.write_text("hello\nworld\n")
@@ -1454,7 +1482,7 @@ class TestGetJobLogsNotFound:
         rt.job_ops.long_command_timeout = 600.0
         calls: list[tuple[str, float | None]] = []
 
-        def run_slurm_command(cmd, *, timeout=None):
+        def run_slurm_command(cmd, *, timeout=None, unset_env_prefixes=()):
             argv = shlex.split(cmd)
             if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
                 calls.append(("home", timeout))

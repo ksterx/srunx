@@ -39,6 +39,18 @@ def test_timeout_reaches_the_command() -> None:
     assert execute_mock.call_args.kwargs["timeout"] == 300
 
 
+def test_unset_env_prefixes_reach_the_command() -> None:
+    """srunx's own queries drop the login profile's filters (#296)."""
+    client, execute_mock = _client()
+    execute_mock.return_value = ("", "", 0)
+    client._ensure_connected = MagicMock()  # type: ignore[method-assign]
+    client.run_slurm_command("squeue -h", unset_env_prefixes=["SQUEUE_", "SACCT_"])
+    assert execute_mock.call_args.kwargs["unset_env_prefixes"] == (
+        "SQUEUE_",
+        "SACCT_",
+    )
+
+
 def test_non_zero_exit_does_not_raise() -> None:
     client, execute_mock = _client()
     execute_mock.return_value = ("", "boom", 3)

@@ -27,6 +27,7 @@ from srunx.snapshot import (
     SnapshotValidationError,
     plan_snapshot,
 )
+from srunx.snapshot.gc import slurm_runner
 from srunx.snapshot.remote import DEFAULT_SNAPSHOT_ROOT
 
 logger = get_logger(__name__)
@@ -231,7 +232,8 @@ def submit_via_snapshot(
     service = SnapshotService(
         profile_name=profile_name,
         profile=profile,
-        slurm_execute=getattr(rt.job_ops, "run_slurm_command", None),
+        # The bind-time cluster lookup: bounded by ``timeout 10`` per command.
+        slurm_execute=slurm_runner(rt, long_running=False),
     )
     try:
         with service.leased_snapshot(plan) as handle:

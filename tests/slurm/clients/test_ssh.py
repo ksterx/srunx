@@ -443,14 +443,22 @@ class _Cluster:
         self.home = home
         self.banner = banner
         self.calls: list[tuple[list[str], float | None]] = []
+        self.unset: list[tuple[list[str], tuple[str, ...]]] = []
 
-    def __call__(self, cmd: str, *, timeout: float | None = None):
+    def __call__(
+        self,
+        cmd: str,
+        *,
+        timeout: float | None = None,
+        unset_env_prefixes: tuple[str, ...] = (),
+    ):
         import os
         import shlex
         import subprocess
 
         argv = shlex.split(cmd)
         self.calls.append((argv, timeout))
+        self.unset.append((argv, tuple(unset_env_prefixes)))
         if argv[0] in _SLURM:
             out, err, rc = self.slurm(argv) or ("", "", 1)
         else:
@@ -559,6 +567,31 @@ class TestJobLogs:
         assert timeouts["scontrol"] is None
         assert timeouts["sacct"] is None
 
+    def test_scheduler_lookups_drop_inherited_query_variables(
+        self, monkeypatch, tmp_path
+    ):
+        """A login profile's ``SQUEUE_*`` / ``SACCT_*`` filters could hide the
+        job's record (#296); the file search and reads are left as they were."""
+        from srunx.common.slurm_env import QUERY_ENV_PREFIXES
+
+        (tmp_path / "logs").mkdir()
+        (tmp_path / "logs" / "trial_51053.log").write_text("hello\n")
+
+        def slurm(argv):
+            if argv[0] == "sacct" and "StdOut" not in argv[-1]:
+                return f"51053|51053|{tmp_path}|trial|alice\n", "", 0
+            return None
+
+        cluster = _Cluster(slurm)
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("51053")[0] == "hello\n"
+        unset = {cluster.kind(argv): p for argv, p in cluster.unset}
+        assert unset["scontrol"] == QUERY_ENV_PREFIXES
+        assert unset["squeue"] == QUERY_ENV_PREFIXES
+        assert unset["sacct"] == QUERY_ENV_PREFIXES
+        assert unset["find"] == ()
+        assert unset["read"] == ()
+
     def test_empty_file_is_empty_without_a_search(self, monkeypatch, tmp_path):
         log = tmp_path / "job.log"
         log.write_text("")
@@ -655,7 +688,7 @@ class TestJobLogs:
         }
         calls: list[str] = []
 
-        def down(cmd: str, *, timeout: float | None = None):
+        def down(cmd: str, *, timeout: float | None = None, unset_env_prefixes=()):
             calls.append(cmd)
             raise errors[raised]
 

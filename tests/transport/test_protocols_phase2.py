@@ -49,7 +49,7 @@ class TestSlurmProtocolCompliance:
 def _scontrol_runner(path: str):
     """``run_local_argv`` stand-in: scontrol names *path*, the rest fails."""
 
-    def run(argv):
+    def run(argv, *, unset_env_prefixes=()):
         if argv[0] == "scontrol":
             return f"JobId=1 JobName=j\n   StdOut={path}\n   StdErr={path}\n", "", 0
         return "", "", 1
@@ -64,7 +64,8 @@ class TestSlurmTailLogIncremental:
 
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(
-            "srunx.slurm.clients.local.run_local_argv", lambda argv: ("", "", 1)
+            "srunx.slurm.clients.local.run_local_argv",
+            lambda argv, **_kw: ("", "", 1),
         )
         with pytest.raises(LogNotFoundError):
             Slurm().tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)

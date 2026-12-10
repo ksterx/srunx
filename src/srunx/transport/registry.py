@@ -769,6 +769,7 @@ def slurm_runner_for(
     rt: ResolvedTransport,
     *,
     long_running: bool = False,
+    unset_env_prefixes: Sequence[str] = (),
 ) -> Callable[[Sequence[str]], tuple[str, str, int]]:
     """An argv runner for SLURM and file commands on *rt*'s machine.
 
@@ -782,6 +783,12 @@ def slurm_runner_for(
     ``long_running=True`` gives the SSH runner the adapter's
     ``long_command_timeout``, for commands that can stay silent for minutes
     (the log searches' ``find``); the local runner is unchanged.
+
+    ``unset_env_prefixes`` (srunx's own scheduler lookups pass
+    :data:`~srunx.common.slurm_env.QUERY_ENV_PREFIXES`) removes the variables
+    so named: locally from the command's environment, over SSH by the
+    adapter's unset loop after the login files (a read-only one fails the
+    command, exit 1).
     """
     if rt.transport_type == "ssh":
         found = getattr(rt.job_ops, "run_slurm_command", None)
@@ -793,7 +800,9 @@ def slurm_runner_for(
         timeout = (
             getattr(rt.job_ops, "long_command_timeout", None) if long_running else None
         )
-        options = {} if timeout is None else {"timeout": timeout}
+        options: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+        if unset_env_prefixes:
+            options["unset_env_prefixes"] = tuple(unset_env_prefixes)
 
         from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
 
@@ -804,6 +813,13 @@ def slurm_runner_for(
 
         return ssh_run
 
+    if unset_env_prefixes:
+        prefixes = tuple(unset_env_prefixes)
+
+        def local_run(argv: Sequence[str]) -> tuple[str, str, int]:
+            return run_local_argv(argv, unset_env_prefixes=prefixes)
+
+        return local_run
     return run_local_argv
 
 

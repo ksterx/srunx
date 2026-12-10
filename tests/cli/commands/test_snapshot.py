@@ -11,6 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from srunx.cli.main import app
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.snapshot import PreparedSnapshot, SnapshotPlan, SnapshotRemoteError
 from srunx.snapshot.errors import SnapshotValidationError
 
@@ -265,7 +266,9 @@ def test_snapshot_list_json_output(gc: dict[str, Any]) -> None:
     assert gc["query_calls"][0][0] == [100]
     execute = gc["query_calls"][0][1]
     execute("squeue -h")
-    gc["runner"].assert_called_once_with("squeue -h", timeout=300.0)
+    gc["runner"].assert_called_once_with(
+        "squeue -h", timeout=300.0, unset_env_prefixes=QUERY_ENV_PREFIXES
+    )
 
 
 def test_snapshot_list_short_format_flag_and_table_default(gc: dict[str, Any]) -> None:
