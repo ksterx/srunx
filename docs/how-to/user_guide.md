@@ -603,8 +603,10 @@ job, srunx asks `squeue` about it first, and only the cluster it submitted to
 (`squeue --local`). Slurm can requeue a job under the same id, for example
 after `PREEMPTED` or `NODE_FAIL`, while `sacct` still shows the run that
 ended. So srunx takes the end state from `sacct` (or `scontrol`) only for a job
-that `squeue` no longer lists. While `squeue` lists the job, or for an array
-any of its tasks, srunx keeps waiting. When `squeue` does not answer, srunx
+that `squeue` no longer lists. While `squeue` lists the job, or any task of an
+array or any component of a heterogeneous job, srunx keeps waiting. An array or
+a heterogeneous job ends with the most severe end state of its tasks or
+components. When `squeue` does not answer, srunx
 keeps waiting too, whatever `sacct` says, and warns at most every 5 minutes; on
 an SSH cluster `SRUNX_SSH_MONITOR_TIMEOUT` limits that wait. If `squeue` does
 not accept `--local` (Slurm before 17.11), srunx asks it again without the

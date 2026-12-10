@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from srunx.common.exceptions import SchedulerUnavailableError
 from srunx.domain.job_ids import (
+    het_job_id,
     is_array_range,
     normalize_job_id,
     try_parse_job_id,
@@ -428,11 +429,12 @@ def parse_state_rows(
 ) -> list[tuple[str, JobSnapshot]]:
     """Parse :func:`build_state_query_argv` output into ``(job id, snapshot)``.
 
-    Step rows are skipped. A row that cannot be read (wrong field count, no
-    state, an id the job id parser does not model such as a cut-off range
-    ``123_[5-9,1`` or ``123+0``) is skipped too, and the leading numeric id
-    it starts with is added to *unreadable* so the caller can fail closed for
-    that job.
+    Step rows are skipped. A heterogeneous job's component rows keep their
+    ids (``123+0``; the resolver folds them into ``123``). A row that cannot
+    be read (wrong field count, no state, an id the job id parser does not
+    model such as a cut-off range ``123_[5-9,1``) is skipped too, and the
+    leading numeric id it starts with is added to *unreadable* so the caller
+    can fail closed for that job.
     """
     rows: list[tuple[str, JobSnapshot]] = []
     for line in stdout.splitlines():
@@ -442,6 +444,8 @@ def parse_state_rows(
         if STEP_ID_RE.match(parts[0]):
             continue
         job_id = try_parse_job_id(parts[0])
+        if job_id is None and het_job_id(parts[0]) is not None:
+            job_id = parts[0]
         if (
             len(parts) != len(_STATE_QUERY_FORMAT.split(","))
             or job_id is None

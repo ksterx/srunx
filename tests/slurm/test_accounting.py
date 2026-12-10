@@ -88,6 +88,23 @@ class TestFetchStateRows:
         assert fetch_state_rows(run, ["123"], unreadable=unreadable) == []
         assert unreadable == {"123"}
 
+    def test_hetjob_component_rows_are_kept(self) -> None:
+        """Review of #299: the resolver folds ``123+0`` / ``123+1`` into the
+        job id sbatch printed; before they made it unreadable."""
+        from srunx.slurm.accounting import fetch_state_rows
+
+        run, _ = self._runner(
+            "123+0|COMPLETED|1765000000|1765000090|00:01:30\n"
+            "123+1|FAILED|1765000000|1765000050|00:00:50\n"
+        )
+        unreadable: set[str] = set()
+        rows = fetch_state_rows(run, ["123"], unreadable=unreadable)
+        assert [(jid, snap.status) for jid, snap in rows] == [
+            ("123+0", "COMPLETED"),
+            ("123+1", "FAILED"),
+        ]
+        assert unreadable == set()
+
     def test_command_is_bounded_by_timeout_when_available(self) -> None:
         from srunx.slurm.accounting import STATE_QUERY_TIMEOUT, fetch_state_rows
 

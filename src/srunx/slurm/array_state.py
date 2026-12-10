@@ -14,6 +14,10 @@ those rows:
 * a row of the array could not be read (e.g. a range row cut short) ->
   ``UNKNOWN``, whatever the readable rows say.
 
+A heterogeneous job is answered the same way: ``squeue`` / ``sacct`` print
+one row per component (``123+0``, ``123+1``) and none for the id ``sbatch``
+printed (``123``), so the component rows are folded into it like task rows.
+
 :func:`aggregate_parent_state` is pure. :func:`resolve_queue_by_ids` is the
 shared ``queue_by_ids`` driver for the local and SSH clients and the
 ``srunx history`` refresh: it takes the already-parsed ``squeue`` rows and
@@ -27,7 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
 
-from srunx.domain.job_ids import array_task, base_job_id
+from srunx.domain.job_ids import array_task, base_job_id, het_job_id
 from srunx.slurm.protocols import JobSnapshot
 from srunx.slurm.states import SEVERITY, SLURM_TERMINAL_JOB_STATES
 
@@ -108,11 +112,15 @@ def aggregate_parent_state(
 
 
 def _children(rows: Sequence[Row], parent: str) -> list[JobSnapshot]:
-    return [
-        snap
-        for rid, snap in rows
-        if array_task(rid) is not None and base_job_id(rid) == parent
-    ]
+    """The rows that make up job *parent*: its array's task and range rows
+    (``123_4``, ``123_[5-9]``) or its heterogeneous components (``123+1``)."""
+    return [snap for rid, snap in rows if _group_of(rid) == parent]
+
+
+def _group_of(row_id: str) -> str | None:
+    if array_task(row_id) is not None:
+        return base_job_id(row_id)
+    return het_job_id(row_id)
 
 
 def _exact(rows: Sequence[Row], job_id: str) -> JobSnapshot | None:
@@ -134,9 +142,10 @@ def resolve_queue_by_ids(
     Keys of the result are exactly the requested ids. A task id (``123_4``)
     is answered only by its own row, so a range row never decides it. A bare
     id is an *array parent* when ``squeue`` / ``sacct`` show ``<id>_*`` rows
-    or it is in ``recorded_arrays`` (srunx recorded an ``--array``
-    submission); it is then answered by :func:`aggregate_parent_state`. Any
-    other id keeps the plain ``squeue`` -> ``sacct`` -> ``probe`` fallback.
+    (or a heterogeneous job's ``<id>+<n>`` component rows) or it is in
+    ``recorded_arrays`` (srunx recorded an ``--array`` submission); it is
+    then answered by :func:`aggregate_parent_state`. Any other id keeps the
+    plain ``squeue`` -> ``sacct`` -> ``probe`` fallback.
 
     ``fetch_accounting(ids)`` returns parsed accounting rows (sub-steps
     already removed) or ``None`` when accounting is unavailable; ``probe(id)``

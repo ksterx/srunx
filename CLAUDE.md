@@ -122,7 +122,14 @@ spelling, same meaning, everywhere:
   (`123_[5-9]`) under it (`src/srunx/slurm/array_state.py`): non-terminal
   while any is active, otherwise the most severe accounting state, `UNKNOWN`
   (non-terminal) when accounting is unavailable. Range rows never decide a
-  single task's state; ids the parsers do not model (`123+0`) are skipped.
+  single task's state. A heterogeneous job is folded the same way: `squeue`
+  and `sacct` print one row per component (`123+0`, `123+1`; `het_job_id`
+  in `src/srunx/domain/job_ids.py`) and none for the id `sbatch` printed, so
+  those rows answer for `123` (active while a component is listed active,
+  otherwise the most severe component state, the #297 rule for a lagging
+  `sacct` included), and `scontrol show job 123`'s component records
+  (`HetJobId=123`) are folded likewise. A component id is never a job id
+  srunx takes; `srunx squeue` / `list_jobs` still skip such rows.
   When `squeue` answered, a job, array parent or task it did not list while
   `sacct` still calls it unfinished is `UNKNOWN` (#297, see the
   ActiveWatchPoller bullet below). Over SSH, `queue_by_ids` reads the

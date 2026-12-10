@@ -1994,6 +1994,54 @@ class TestOwnClusterStatesInBash:
 
         assert answer.unseen == {"10"}
 
+    def test_running_hetjob_keeps_polling(self, cluster) -> None:
+        """Review of #299: squeue lists a heterogeneous job only as its
+        components (``7+0``, ``7+1``); skipping them made a running job look
+        gone."""
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(
+            squeue="7+0|RUNNING|1767225600|0:10|n1|None|het\n"
+            "7+1|RUNNING|1767225600|0:10|n2|None|het\n",
+            sacct="7+0|FAILED|N/A|N/A|0:10|n1|1:0|het\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.states["7"].status == "RUNNING"
+        assert answer.unseen == frozenset()
+        assert EndWatch("7").judge(answer) not in END_STATES
+
+    def test_ended_hetjob_takes_its_most_severe_component(self, cluster) -> None:
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(
+            sacct="7+0|COMPLETED|N/A|N/A|0:10|n1|0:0|het\n"
+            "7+0.batch|COMPLETED|N/A|N/A|0:10|n1|0:0|batch\n"
+            "7+1|OUT_OF_MEMORY|N/A|N/A|0:10|n2|0:125|het\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert EndWatch("7").judge(answer) == "OUT_OF_MEMORY"
+
+    def test_hetjob_scontrol_records_are_folded(self, cluster) -> None:
+        """With accounting down, scontrol prints one record per component."""
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(
+            scontrol="JobId=7 HetJobId=7 HetJobOffset=0 JobState=COMPLETED "
+            "ExitCode=0:0\n\nJobId=8 HetJobId=7 HetJobOffset=1 "
+            "JobState=TIMEOUT ExitCode=0:0\n",
+        )
+        cluster.script("sacct", "echo 'slurmdbd: Connection refused' >&2\nexit 1")
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.accounting_error is not None
+        assert EndWatch("7").judge(answer) == "TIMEOUT"
+
     def test_array_scontrol_record_keeps_polling(self, cluster) -> None:
         from srunx.slurm.monitor import END_STATES, EndWatch
 

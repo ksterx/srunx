@@ -406,3 +406,52 @@ class TestAccountingBehind:
         )
         assert got == {"123": JobSnapshot(status="UNKNOWN")}
         assert behind == set()
+
+
+class TestHeterogeneousJob:
+    """Review of #299: ``squeue`` / ``sacct`` print one row per component
+    (``123+0``, ``123+1``) and none for the id sbatch printed (``123``);
+    they are folded into it as an array's task rows are."""
+
+    def test_running_components_are_running(self) -> None:
+        got = resolve_queue_by_ids(
+            ["123"],
+            [("123+0", _snap("RUNNING")), ("123+1", _snap("RUNNING"))],
+            fetch_accounting=lambda _i: pytest.fail("squeue answered"),
+        )
+        assert got["123"].status == "RUNNING"
+
+    def test_pending_components_are_pending(self) -> None:
+        got = resolve_queue_by_ids(
+            ["123"],
+            [("123+0", _snap("PENDING")), ("123+1", _snap("PENDING"))],
+            fetch_accounting=_no_accounting,
+        )
+        assert got["123"].status == "PENDING"
+
+    def test_ended_job_takes_the_most_severe_component_state(self) -> None:
+        got = resolve_queue_by_ids(
+            ["123"],
+            [],
+            fetch_accounting=_rows(("123+0", "COMPLETED"), ("123+1", "NODE_FAIL")),
+        )
+        assert got["123"].status == "NODE_FAIL"
+
+    def test_lagging_accounting_is_behind(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123"],
+            [],
+            fetch_accounting=_rows(("123+0", "COMPLETED"), ("123+1", "RUNNING")),
+            behind=behind,
+        )
+        assert got["123"].status == "UNKNOWN"
+        assert behind == {"123"}
+
+    def test_another_jobs_components_do_not_count(self) -> None:
+        got = resolve_queue_by_ids(
+            ["12"],
+            [("123+0", _snap("RUNNING"))],
+            fetch_accounting=lambda _i: [("1234+0", _snap("FAILED"))],
+        )
+        assert got == {}

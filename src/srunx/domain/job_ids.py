@@ -50,6 +50,18 @@ def array_task(job_id: str) -> str | None:
     return task if sep else None
 
 
+_HET_COMPONENT_RE = re.compile(r"(\d+)\+\d+")
+
+
+def het_job_id(row_id: str) -> str | None:
+    """``"123+1"`` -> ``"123"``: the job a heterogeneous job's component row
+    belongs to. ``squeue`` / ``sacct`` print one such row per component and
+    none for the job id ``sbatch`` printed. ``None`` for any other id; a
+    component id is not a job id srunx takes (see :func:`normalize_job_id`)."""
+    match = _HET_COMPONENT_RE.fullmatch(row_id)
+    return match.group(1) if match else None
+
+
 def is_array_range(job_id: str) -> bool:
     """True for a range row such as ``123_[1-5]``."""
     task = array_task(job_id)

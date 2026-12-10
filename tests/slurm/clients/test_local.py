@@ -375,7 +375,10 @@ class TestArrayJobIds:
             result = LocalClient().queue_by_ids(["123_[4-6]"])
         assert result["123_[4-6]"].is_array_range is True
 
-    def test_sacct_task_row_kept_and_hetjob_row_skipped(self) -> None:
+    def test_sacct_task_row_kept_and_hetjob_rows_folded(self) -> None:
+        """Review of #299: a heterogeneous job's component rows answer for
+        the id sbatch printed."""
+
         def fake(cmd: list[str], **_kw: object) -> MagicMock:
             if cmd[0] == "squeue":
                 return _completed("")
@@ -383,12 +386,16 @@ class TestArrayJobIds:
                 "123_4|COMPLETED|N/A|N/A|0:10|n1\n"
                 "123_4.batch|COMPLETED|N/A|N/A|0:10|n1\n"
                 "124+0|COMPLETED|N/A|N/A|0:10|n1\n"
+                "124+0.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+                "124+1|FAILED|N/A|N/A|0:10|n2\n"
             )
 
         with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
             result = LocalClient().queue_by_ids(["123_4", "124"])
-        assert list(result) == ["123_4"]
-        assert result["123_4"].status == "COMPLETED"
+        assert {jid: snap.status for jid, snap in result.items()} == {
+            "123_4": "COMPLETED",
+            "124": "FAILED",
+        }
 
     def test_queue_by_ids_rejects_malformed_id(self) -> None:
         with pytest.raises(ValueError):
@@ -1243,6 +1250,24 @@ class TestLocalMonitor:
         assert "'squeue' is denied" in str(error)
         assert isinstance(error.__cause__, SchedulerCommandDeniedError)
         sink.on_terminal.assert_not_called()
+
+    def test_hetjob_runs_until_its_components_end(self) -> None:
+        """Review of #299: squeue lists a running heterogeneous job only as
+        its components; before, the monitor called it NOT_FOUND after 5
+        minutes and the workflow failed while it ran."""
+        cluster = _LocalCluster(
+            {
+                "squeue": "7+0|RUNNING|N/A|0:10|n1|None|het\n7+1|RUNNING|N/A|0:10|n2|None|het\n"
+            },
+            {
+                "sacct": "7+0|COMPLETED|N/A|N/A|0:10|n1|0:0|het\n"
+                "7+1|COMPLETED|N/A|N/A|0:10|n2|0:0|het\n"
+            },
+        )
+        job, sink, error = self._monitor(cluster)
+        assert error is None
+        assert job.status.value == "COMPLETED"
+        assert len(cluster.squeue_calls) == 2
 
     def test_monitor_by_id_asks_squeue_first(self) -> None:
         cluster = _LocalCluster(_queued("RUNNING"), _ended("COMPLETED"))

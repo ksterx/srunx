@@ -51,11 +51,9 @@ class TestParseSqueueStatusRows:
         assert parse_squeue_status_rows("123_4|RUNNING\n", unreadable=unreadable) == []
         assert unreadable == {"123"}
 
-    def test_hetjob_and_short_plain_rows_are_skipped_unmarked(self) -> None:
+    def test_short_plain_rows_are_skipped_unmarked(self) -> None:
         unreadable: set[str] = set()
-        rows = parse_squeue_status_rows(
-            "124+0|RUNNING|N/A|0:10|n2\n125|RUNNING\n", unreadable=unreadable
-        )
+        rows = parse_squeue_status_rows("125|RUNNING\n", unreadable=unreadable)
         assert rows == []
         assert unreadable == set()
 
@@ -89,6 +87,17 @@ class TestParseSqueueStatusRows:
         assert snap.started_at.tzinfo is None
 
 
+class TestHetjobSqueueRows:
+    def test_component_rows_are_kept(self) -> None:
+        unreadable: set[str] = set()
+        rows = parse_squeue_status_rows(
+            "123+0|RUNNING|N/A|0:10|n1|None|het\n123+1|RUNNING|N/A|0:10|n2|None|het\n",
+            unreadable=unreadable,
+        )
+        assert [jid for jid, _ in rows] == ["123+0", "123+1"]
+        assert unreadable == set()
+
+
 class TestParseSacctStatusRows:
     def test_steps_are_skipped(self) -> None:
         unreadable: set[str] = set()
@@ -110,14 +119,24 @@ class TestParseSacctStatusRows:
         assert [jid for jid, _ in rows] == ["123_1"]
         assert unreadable == {"123"}
 
-    def test_hetjob_rows_are_skipped_unmarked(self) -> None:
+    def test_hetjob_component_rows_are_kept_and_their_steps_skipped(self) -> None:
+        """Review of #299: the resolver folds them into the job id."""
         unreadable: set[str] = set()
         rows = parse_sacct_status_rows(
-            "124+0|COMPLETED|N/A|N/A|0:10|n1\n124+0.batch|COMPLETED|N/A|N/A|0:10|n1\n",
+            "124+0|COMPLETED|N/A|N/A|0:10|n1\n124+0.batch|COMPLETED|N/A|N/A|0:10|n1\n"
+            "124+1|FAILED|N/A|N/A|0:10|n2\n124+1.0|FAILED|N/A|N/A|0:10|n2\n",
             unreadable=unreadable,
         )
-        assert rows == []
+        assert [(jid, snap.status) for jid, snap in rows] == [
+            ("124+0", "COMPLETED"),
+            ("124+1", "FAILED"),
+        ]
         assert unreadable == set()
+
+    def test_unreadable_hetjob_row_marks_the_job(self) -> None:
+        unreadable: set[str] = set()
+        assert parse_sacct_status_rows("124+0|COMPLETED\n", unreadable=unreadable) == []
+        assert unreadable == {"124"}
 
 
 # ── The workflow monitors' squeue (#299) ────────
@@ -226,6 +245,9 @@ class TestIdsWithoutRows:
     def test_no_rows(self) -> None:
         assert parsing.ids_without_rows(["123", "7"], []) == {"123", "7"}
 
+    def test_hetjob_component_rows_speak_for_the_job(self) -> None:
+        assert parsing.ids_without_rows(["123", "12"], ["123+1"]) == {"12"}
+
 
 class TestScontrolJobSnapshot:
     """``scontrol show job <id>`` counts only as the job's own record."""
@@ -263,3 +285,28 @@ class TestScontrolJobSnapshot:
             "123_4", "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobState=FAILED\n"
         )
         assert snap is not None and snap.status == "FAILED"
+
+    HET = (
+        "JobId=123 HetJobId=123 HetJobOffset=0 JobState={0} ExitCode=0:0\n\n"
+        "JobId=124 HetJobId=123 HetJobOffset=1 JobState={1} ExitCode={2}\n"
+    )
+
+    def test_hetjob_records_are_folded_while_one_runs(self) -> None:
+        """Review of #299: ``scontrol show job`` prints one record per
+        component; they are one job's, folded as squeue's rows are."""
+        snap = parsing.scontrol_job_snapshot(
+            "123", self.HET.format("COMPLETED", "RUNNING", "0:0")
+        )
+        assert snap is not None and snap.status == "RUNNING"
+
+    def test_ended_hetjob_records_take_the_most_severe_state(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "123", self.HET.format("COMPLETED", "COMPLETED", "1:0")
+        )
+        assert snap is not None and snap.status == "FAILED"
+
+    def test_records_of_another_hetjob_are_unknown(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "124", self.HET.format("COMPLETED", "RUNNING", "0:0")
+        )
+        assert snap is not None and snap.status == "UNKNOWN"

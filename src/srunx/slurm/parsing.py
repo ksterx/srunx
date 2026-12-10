@@ -14,6 +14,7 @@ from srunx.common.slurm_env import (  # re-exported
 from srunx.domain.job_ids import (
     array_task,
     base_job_id,
+    het_job_id,
     is_array_range,
     try_parse_job_id,
 )
@@ -82,8 +83,10 @@ def sacct_status_snapshot(job_id: str, parts: list[str]) -> JobSnapshot:
     )
 
 
-STEP_ID_RE = re.compile(r"^\d+(?:_\d+)?\.")
-_ARRAY_ROW_RE = re.compile(r"^(\d+)_")
+STEP_ID_RE = re.compile(r"^\d+(?:_\d+|\+\d+)?\.")
+# The job of an array's task / range row or a heterogeneous job's component
+# row (``123_4``, ``123+1``).
+_GROUPED_ROW_RE = re.compile(r"^(\d+)[_+]")
 
 
 def _status_rows(
@@ -100,10 +103,12 @@ def _status_rows(
         if STEP_ID_RE.match(raw_id):
             continue
         jid = try_parse_job_id(raw_id)
+        if jid is None and het_job_id(raw_id) is not None:
+            jid = raw_id
         if jid is None or len(parts) < min_fields:
-            array = _ARRAY_ROW_RE.match(raw_id)
-            if array is not None:
-                unreadable.add(array.group(1))
+            grouped = _GROUPED_ROW_RE.match(raw_id)
+            if grouped is not None:
+                unreadable.add(grouped.group(1))
             continue
         rows.append((jid, snapshot(jid, parts)))
     return rows
@@ -114,9 +119,11 @@ def parse_squeue_status_rows(
 ) -> list[tuple[str, JobSnapshot]]:
     """``(job id, snapshot)`` for each ``SQUEUE_STATUS_FORMAT`` row.
 
-    A row of an array (``<id>_...``) that cannot be read adds ``<id>`` to
-    *unreadable* (see ``resolve_queue_by_ids``). Other unreadable rows, such
-    as the heterogeneous ``123+0`` the id parser does not model, are skipped.
+    A heterogeneous job's component rows keep their ids (``123+0``,
+    ``123+1``; ``resolve_queue_by_ids`` folds them into ``123``). A row of
+    an array or a heterogeneous job (``<id>_...``, ``<id>+...``) that cannot
+    be read adds ``<id>`` to *unreadable* (see ``resolve_queue_by_ids``).
+    Other unreadable rows are skipped.
     """
     return _status_rows(
         stdout, min_fields=5, snapshot=squeue_status_snapshot, unreadable=unreadable
@@ -127,7 +134,7 @@ def parse_sacct_status_rows(
     stdout: str, *, unreadable: set[str]
 ) -> list[tuple[str, JobSnapshot]]:
     """:func:`parse_squeue_status_rows` for ``SACCT_STATUS_FORMAT``; step rows
-    (``123.batch``, ``123_4.extern``) are skipped."""
+    (``123.batch``, ``123_4.extern``, ``123+1.0``) are skipped."""
     return _status_rows(
         stdout, min_fields=6, snapshot=sacct_status_snapshot, unreadable=unreadable
     )
@@ -209,16 +216,19 @@ def ids_without_rows(
     """The *job_ids* no command had a row or record for
     (:attr:`~srunx.slurm.protocols.QueueAnswer.unseen`).
 
-    A row speaks for its own id, and a task or range row (``123_4``,
-    ``123_[5-9]``) also for its array's id. *records* are ids an ``scontrol``
-    record answered; *unreadable* holds the base ids of rows that could not
-    be read, which speak for that array and its tasks.
+    A row speaks for its own id, a task or range row (``123_4``,
+    ``123_[5-9]``) also for its array's id, and a heterogeneous job's
+    component row (``123+1``) for that job's id. *records* are ids an
+    ``scontrol`` record answered; *unreadable* holds the base ids of rows
+    that could not be read, which speak for that job and its tasks.
     """
     seen = set(records)
     for rid in row_ids:
         seen.add(rid)
         if array_task(rid) is not None:
             seen.add(base_job_id(rid))
+        elif (het := het_job_id(rid)) is not None:
+            seen.add(het)
     return frozenset(
         jid for jid in job_ids if jid not in seen and base_job_id(jid) not in unreadable
     )
@@ -231,16 +241,44 @@ def scontrol_job_snapshot(job_id: str, output: str) -> JobSnapshot | None:
     It counts only as the job's own record: several records, or for a bare
     id an array's (``ArrayJobId=<job_id>``: the array, or its one remaining
     task), are ``UNKNOWN``, because the first ``JobState=`` is then one
-    task's. A task id's record is its own.
+    task's. A task id's record is its own. The records of a heterogeneous
+    job's components (each ``HetJobId=<job_id>``) are that job's, folded as
+    its ``squeue`` / ``sacct`` rows are (see
+    :func:`~srunx.slurm.array_state.aggregate_parent_state`).
     """
     from srunx.ssh.core.utils import parse_scontrol_job_state
 
     state = parse_scontrol_job_state(output)
     if state is None:
         return None
+    if array_task(job_id) is None:
+        het = _het_records_state(job_id, output)
+        if het is not None:
+            return het
     if output.count("JobState=") != 1 or (
         array_task(job_id) is None
         and re.search(rf"\bArrayJobId={re.escape(job_id)}\b", output) is not None
     ):
         return JobSnapshot(status="UNKNOWN")
     return JobSnapshot(status=state, is_array_range=is_array_range(job_id))
+
+
+def _het_records_state(job_id: str, output: str) -> JobSnapshot | None:
+    """The folded state of several ``scontrol`` records that are all
+    components of heterogeneous job *job_id*; ``None`` when they are not."""
+    from srunx.slurm.array_state import aggregate_parent_state
+    from srunx.ssh.core.utils import parse_scontrol_job_state
+
+    records = [r for r in re.split(r"\n\s*\n", output) if "JobState=" in r]
+    own = re.compile(rf"\bHetJobId={re.escape(job_id)}\b")
+    if len(records) < 2 or not all(own.search(r) for r in records):
+        return None
+    components: list[JobSnapshot] = []
+    for record in records:
+        state = parse_scontrol_job_state(record)
+        if state is None or record.count("JobState=") != 1:
+            return JobSnapshot(status="UNKNOWN")
+        components.append(JobSnapshot(status=state))
+    return aggregate_parent_state(active=components, accounting=[]) or JobSnapshot(
+        status="UNKNOWN"
+    )
