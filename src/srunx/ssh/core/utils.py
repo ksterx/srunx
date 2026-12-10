@@ -153,15 +153,24 @@ _END_STATES_BY_SEVERITY: tuple[str, ...] = (
 _STATE_ROW_RE = re.compile(r"srunx-state=([A-Z_]+)$")
 # The requeue check: squeue, then a marker line with squeue's exit status
 # and ``$SLURM_CLUSTERS`` (``-h`` hides squeue's ``CLUSTER:`` lines, so the
-# rows cannot tell which cluster they came from). The command still starts
-# with ``squeue``, so ``execute_slurm_command`` finds the binary; no ``!``
-# (csh login shells expand it even inside single quotes).
+# rows cannot tell which cluster they came from). ``--local`` (Slurm 17.11)
+# asks only this cluster: in a federation squeue otherwise merges the
+# siblings' answers, and when the job's own cluster does not reply a
+# sibling's ``Invalid job id``, or its same-numbered job filtered out,
+# would answer for the job (job_info.c ``_load_fed_jobs``). ``-M`` /
+# ``SLURM_CLUSTERS`` already imply it. The command still starts with
+# ``squeue``, so ``execute_slurm_command`` finds the binary; no ``!`` (csh
+# login shells expand it even inside single quotes).
 _REQUEUE_CHECK = (
-    "squeue -h -j {job_id} -t all -o 'srunx-state=%T'; "
+    "squeue --local -h -j {job_id} -t all -o 'srunx-state=%T'; "
     "printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
     '"$?" "${{SLURM_CLUSTERS-}}"'
 )
 _SQUEUE_EXIT_RE = re.compile(r"srunx-squeue-exit=(\d+) srunx-clusters=(.*)$")
+# squeue refusing an option (getopt's message, then squeue's own hint): it
+# stopped before asking the controller, so its stderr says nothing about
+# the job (a Slurm older than 17.11 has no ``--local``).
+_OPTION_REJECTED_RE = re.compile(r"unrecognized option|squeue --help", re.IGNORECASE)
 
 # A job whose end the controller cannot confirm keeps its monitor polling;
 # that is logged at most this often per job (seconds).
@@ -259,14 +268,15 @@ def _confirm_requeueable_end(
     with no row (one unknown id), or, for an array task (``123_4``) only,
     exit 0 with no row (a task purged while its siblings remain: squeue
     loads the array by its parent id and filters the task out; a requeued
-    task would still be listed). Everything else is ``"ERROR"``, never an
-    end: no marker (the command did not finish), another failure, exit 0
-    with no row for a plain id (squeue answers an unknown one with ``Invalid
-    job id``, so this is a partial answer, e.g. a federation whose cluster
-    holding the job did not reply), or ``SLURM_CLUSTERS`` naming several
-    clusters or ``all`` (the rows may be another cluster's job with this
-    id; scancel refuses this case too). A :class:`QueryEnvironmentError`
-    from *execute* propagates.
+    task would still be listed). Only this cluster answers (``--local``),
+    never a federation sibling. Everything else is ``"ERROR"``, never an
+    end: no marker (the command did not finish), squeue rejecting an option
+    (no ``--local`` before Slurm 17.11; never read as ``Invalid job id``),
+    another failure, exit 0 with no row for a plain id (squeue answers an
+    unknown one with ``Invalid job id``; kept as a guard), or
+    ``SLURM_CLUSTERS`` naming several clusters or ``all`` (the rows may be
+    another cluster's job with this id; scancel refuses this case too). A
+    :class:`QueryEnvironmentError` from *execute* propagates.
     """
     try:
         stdout, stderr, _ = execute(_REQUEUE_CHECK.format(job_id=job_id))
@@ -303,7 +313,9 @@ def _confirm_requeueable_end(
     if squeue_exit == 0:
         if array_task(job_id) is not None:
             return ended
-        reason = "exit 0 without a row for the job (a partial answer)"
+        reason = "exit 0 without a row for a plain job id"
+    elif _OPTION_REJECTED_RE.search(stderr):
+        reason = "squeue rejected an option (--local needs Slurm 17.11 or later)"
     elif not states and "invalid job id" in stderr.lower():
         return ended
     else:

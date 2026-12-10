@@ -126,7 +126,8 @@ class TestGetJobStatus:
         sacct, squeue = (shlex.split(c)[3] for c in sent)
         assert f"{loop} && /opt/slurm/bin/sacct -j 12345 " in sacct
         assert (
-            f"{loop} && /opt/slurm/bin/squeue -h -j 12345 -t all -o 'srunx-state=%T'"
+            f"{loop} && /opt/slurm/bin/squeue --local -h -j 12345 -t all "
+            "-o 'srunx-state=%T'"
         ) in squeue
 
 
@@ -809,6 +810,26 @@ class TestJobStatusInBash:
     def test_plain_id_with_no_row_keeps_polling(self, cluster):
         """A partial (federation) answer: no row, exit 0, for a plain id."""
         slurm = cluster()
+
+        assert slurm.get_job_status("123") == "ERROR"
+
+    def test_squeue_without_local_keeps_polling(self, cluster):
+        """Slurm before 17.11 rejects ``--local`` (getopt, exit 1). A login
+        file printing ``Invalid job id`` on stderr does not make it an end."""
+        from pathlib import Path
+
+        slurm = cluster(
+            profile="echo 'slurm_load_jobs error: Invalid job id specified' >&2\n"
+        )
+        self._script(
+            Path(slurm._slurm_path) / "squeue",
+            'for a in "$@"; do [ "$a" = --local ] && {\n'
+            "  echo \"squeue: unrecognized option '--local'\" >&2\n"
+            "  echo 'Try \"squeue --help\" for more information' >&2\n"
+            "  exit 1\n"
+            "}; done\n"
+            "printf 'srunx-state=PREEMPTED\\n'",
+        )
 
         assert slurm.get_job_status("123") == "ERROR"
 

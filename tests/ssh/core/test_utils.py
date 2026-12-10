@@ -170,6 +170,7 @@ def _squeue_answer(
 
 
 _INVALID_ID = "slurm_load_jobs error: Invalid job id specified\n"
+_SQUEUE_HELP = 'Try "squeue --help" for more information'
 
 
 class TestQuerySlurmJobStateRequeue:
@@ -303,21 +304,47 @@ class TestQuerySlurmJobStateRequeue:
     def test_confirmation_command(self) -> None:
         """It starts with ``squeue`` so ``execute_slurm_command`` finds the
         binary, and the caller's environment setup drops SQUEUE_* / SACCT_*
-        (``SlurmRemoteClient.get_job_status``). squeue's exit status and
-        ``$SLURM_CLUSTERS`` come back on a marker line after the rows."""
+        (``SlurmRemoteClient.get_job_status``). ``--local``: only this
+        cluster answers, so in a federation a sibling cannot answer for the
+        job (job_info.c ``_load_fed_jobs``: a failed RPC to the job's cluster
+        left the siblings' answer, ``Invalid job id`` or a filtered-out
+        same-numbered job). squeue's exit status and ``$SLURM_CLUSTERS``
+        come back on a marker line after the rows."""
         execute, calls = self._cluster("NODE_FAIL", _squeue_answer("PENDING"))
 
         query_slurm_job_state("123", execute, self._Log())
 
         squeue_cmd = next(c for c in calls if "squeue" in c)
         assert squeue_cmd == (
-            "squeue -h -j 123 -t all -o 'srunx-state=%T'; "
+            "squeue --local -h -j 123 -t all -o 'srunx-state=%T'; "
             "printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
             '"$?" "${SLURM_CLUSTERS-}"'
         )
         assert "head" not in squeue_cmd
         # csh login shells expand ``!`` even inside single quotes.
         assert "!" not in squeue_cmd
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "squeue: unrecognized option '--local'\n" + _SQUEUE_HELP,
+            "squeue: unrecognized option `--local'\n" + _SQUEUE_HELP,
+            # A login file's stderr before squeue's: still not squeue's answer.
+            _INVALID_ID + "\nsqueue: unrecognized option '--local'\n" + _SQUEUE_HELP,
+            _INVALID_ID + "\n" + _SQUEUE_HELP,
+        ],
+    )
+    def test_squeue_without_local_cannot_confirm(self, stderr: str) -> None:
+        """Slurm before 17.11 has no ``--local``: squeue stops at the option
+        (exit 1, before loading any job), so the controller was never asked.
+        Never ``Invalid job id``, whatever else stderr holds."""
+        execute, _calls = self._cluster(
+            "PREEMPTED", _squeue_answer(stderr=stderr, exit=1)
+        )
+        log = self._Log()
+
+        assert query_slurm_job_state("123", execute, log) == "ERROR"
+        assert any("--local" in w for w in log.warnings), log.warnings
 
     @pytest.mark.parametrize(
         "prefix",
