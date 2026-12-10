@@ -162,15 +162,28 @@ Errors are returned with `{"success": false, "error": "...", "error_code": "..."
 
 ### get_job_logs
 
-Get stdout/stderr logs for a SLURM job.
+Get stdout/stderr logs for a SLURM job, bounded, with the real log paths.
 
 **Parameters:**
 
 | Name | Type | Required | Default | Description |
 |----|----|----|----|----|
-| `job_id` | str | Yes |  | SLURM job ID |
-| `job_name` | str \| null | No | `null` | Job name to help locate log files |
+| `job_id` | str | Yes |  | SLURM job ID, or an array task ID such as `12345_4` |
+| `job_name` | str \| null | No | `null` | Job name, also used by the file-name search |
 | `cluster` | str | Yes |  | Cluster name (see `list_clusters`). Required — MCP never picks a cluster implicitly |
+| `stream` | str | No | `"both"` | `stdout`, `stderr` or `both` |
+| `tail_lines` | int \| null | No | `200` | Lines to return from the end of each stream; `null` with offset 0 reads forward from the start |
+| `max_bytes` | int | No | `65536` | Byte cap per stream, applied on the cluster (at most 1048576) |
+| `offset` | int | No | `0` | Byte offset for stdout; pass a previous `next_offset` to follow the log |
+| `stderr_offset` | int | No | `0` | Byte offset for stderr |
+
+The log is found the same way as `srunx tail` finds it, on local and SSH
+clusters: `scontrol`, `squeue`, `sacct` (finished jobs), a file named after the
+job ID under the job's `WorkDir` (depth 3), then a file-name search in an
+absolute `$SLURM_LOG_DIR` and the MCP server's current directory (local) or
+the home directory to depth 3 (SSH). `/tmp` is not searched unless
+`$SLURM_LOG_DIR` points there. `%A` / `%a` / `%j` / `%x` / `%u` in the path are
+expanded.
 
 **Return value:**
 
@@ -178,16 +191,35 @@ Get stdout/stderr logs for a SLURM job.
 {
   "success": true,
   "job_id": "12345",
-  "stdout": "Epoch 1/10: loss=0.45 ...",
-  "stderr": "",
-  "log_files": ["logs/training-12345.out"]
+  "source": "scontrol",
+  "stdout": {
+    "path": "/home/me/logs/train_12345.out",
+    "content": "Epoch 1/10: loss=0.45 ...",
+    "next_offset": 2048,
+    "truncated": false,
+    "empty": false
+  },
+  "stderr": {
+    "path": "/home/me/logs/train_12345.out",
+    "content": "",
+    "next_offset": 0,
+    "truncated": false,
+    "empty": false,
+    "same_as_stdout": true
+  }
 }
 ```
 
-!!! note
-    The `log_files` field is populated the same way for every cluster
-    (local and SSH) — it lists the discovered log files, or `[]` when none
-    were found.
+`source` says where the path came from (`scontrol`, `squeue`, `sacct`,
+`workdir`, `pattern`). `truncated` means more data exists (forward read) or
+older data was left out (tail read). An empty log file is a success with
+`empty: true`.
+
+**Errors:** `log_not_found` (with `tried`, the sources consulted),
+`log_unreadable` (with `path`, e.g. the job is still pending), `usage_error`
+(a bad argument), and `unavailable` when the cluster cannot be reached or does
+not answer in time. An unreachable cluster is never reported as
+`log_not_found`.
 
 ## Resources
 

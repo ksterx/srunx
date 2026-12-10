@@ -142,14 +142,21 @@ Cancel a job with `scancel -v` (the same call as `srunx scancel`). Returns
 
 ### GET /api/jobs/{job_id}/logs
 
-**Response:**
-
 **Query parameters:**
 
 - `stdout_offset` (optional, default `0`) — Byte offset to read stdout from
 - `stderr_offset` (optional, default `0`) — Byte offset to read stderr from
 
 Pass the offsets returned by the previous call to receive only new content.
+`job_id` may be an array task id (`123_4`).
+
+The log is found the same way as `srunx tail` finds it: `scontrol`, `squeue`,
+`sacct` (finished jobs), a file named after the job ID under the job's
+`WorkDir`, then a file-name search in an absolute `$SLURM_LOG_DIR` and the
+home directory to depth 3. When stderr goes to the same file as stdout,
+`stderr` is empty.
+
+**Response:**
 
 ``` json
 {
@@ -159,6 +166,12 @@ Pass the offsets returned by the previous call to receive only new content.
   "stderr_offset": 24
 }
 ```
+
+**Errors:**
+
+- `404` — No log was found (`detail` lists the sources tried), or the log
+  exists but cannot be read, e.g. the job is still pending
+- `502` — The cluster could not be asked (connection failure, timeout)
 
 ## Resources
 

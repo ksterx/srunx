@@ -39,7 +39,7 @@ srunx-specific commands that don't map to a SLURM binary:
 - `uv run srunx scancel --cluster <c> --name <name>` / `-n`, `--state PENDING|RUNNING|SUSPENDED` / `-t` - Cancel **your own** matching jobs on `<c>`: an explicit `--cluster` is required ($SRUNX_CLUSTER / project / `default_cluster` are not used), and srunx always adds `--user=<uid>` (`id -u` on the cluster, read from one `srunx-uid=<n>` marker line so login-profile output cannot mix in, failing closed; native scancel only limits filters with `--me`/`--user`, and `--me` needs Slurm 22.05). Prints the job ids and array ranges scancel reported terminating (a range such as `123_[0-99]` counts once, so the number is not a task count), or that nothing matched. A `--name` with a control character exits 2: scancel echoes the name into its stderr, so a newline could forge a `Terminating job` line. Not combinable with ids (exit 2): scancel skips non-matching ids silently. MCP `cancel_job` stays single-id
 - Single-id cancels outside the CLI (`cancel()` of the local and SSH clients, the SSH `cancel_job` alias; used by MCP `cancel_job`, Web `DELETE /api/jobs/{id}`, workflow / sweep cancel and the runner's cancel) are `cancel_many([id])`: the same `scancel -v`, id check before any call, environment handling (`SLURM_CLUSTERS` rule above; several clusters raise `AmbiguousClustersError`, a `JobCancelRefusedError`) and marker. They return only when scancel confirmed the cancel and otherwise raise (`srunx.slurm.scancel.raise_unless_cancelled`): `JobNotFoundError` (unknown id), `JobAlreadyTerminalError` (every error says already completing or completed), `JobCancelRefusedError` (other refusal), `SchedulerUnavailableError` (nothing confirmed, or the error says the controller was not reached: `Unable to contact slurm controller`, `Socket timed out`, `Slurm backup controller in standby mode`, `Zero Bytes were transmitted or received`). Web maps them to 404 / 422 / 502 / 502 (an id scancel cannot take is 400). A workflow / sweep cancel counts an already completing / completed job neither as cancelled nor as a warning, and an unknown id the same only when the job's last recorded status is terminal (the controller forgets finished jobs after `MinJobAge`); an unknown id still recorded as running is a warning naming the job (scancel may be asking another cluster). The runner's own cancel of its submitted jobs logs a warning for any failure other than those two
 - Argument errors of `scancel` exit 2 with one `Error: ...` line (Click's own parse errors, e.g. an unknown option, still use Typer's box)
-- `tail` finds logs of finished jobs via `sacct` (`StdOut`/`StdErr` when the Slurm version has them, otherwise a file named after the job ID under `WorkDir`)
+- `tail`, the Web logs view, MCP `get_job_logs` and `flow run` failure output find a log the same way on local and SSH clusters (`src/srunx/slurm/logs.py`): `scontrol show job`, then `squeue`, then `sacct` (`StdOut`/`StdErr` when the Slurm version has them, so finished jobs are found too), then a file named after the job ID under the job's `WorkDir` (depth 3), then a file-name search (`<name>_<id>.log`, `slurm-<id>.out`, ...) in an absolute `$SLURM_LOG_DIR` and the current directory (local) or the home directory to depth 3 (SSH). `/tmp` is never searched unless `$SLURM_LOG_DIR` names it. `%A` / `%a` / `%j` / `%x` / `%u` in the path are expanded, so array tasks (`123_4`) work. A symlinked log is refused locally. An unreachable cluster is reported as a transport error, never as "no log found"
 - `uv run srunx sinfo` - Partition / state / nodelist listing (same columns as native SLURM `sinfo`)
 - `uv run srunx sinfo --cluster <name>` - Query a remote cluster via SSH adapter (#139)
 - `uv run srunx sinfo --partition gpu --format json` - Partition rows as JSON
@@ -55,8 +55,8 @@ srunx-specific commands that don't map to a SLURM binary:
 - `uv run srunx sacct -a -S now-1day` - All users over the last day (like native `sacct -a -S now-1day`)
 - `uv run srunx sacct -j <job_id>` / `-u <user>` / `-s FAILED,TIMEOUT` / `-p <partition>` - Standard sacct filters
 - `uv run srunx sacct --show-steps` - Include `.batch` / `.extern` sub-step rows
-- `uv run srunx tail <job_id>` - Show the last 10 lines of the job log (matches native `tail`; use `-n N` for a different cap, `--all` to dump the whole file)
-- `uv run srunx tail <job_id> --follow` - Stream job logs. Works over SSH via periodic `tail_log_incremental` polls; tune with `--interval <seconds>` (default 2s). Ctrl+C exits
+- `uv run srunx tail <job_id>` - Show the last 10 lines of the job log (matches native `tail`; use `-n N` for a different cap, at most the last 16 MiB, `--all` to dump the whole file; `--name` helps the file-name search). The log is written raw: stdout to stdout, a separate stderr file to stderr. No log found exits 1 with one `No log found for job <id> (tried: ...)` line; a log that cannot be read (job still pending, permission denied, symlink) exits 1 with the reason
+- `uv run srunx tail <job_id> --follow` - Stream job logs through periodic `tail_log_incremental` polls on both transports; tune with `--interval <seconds>` (default 2s). A poll that fails (no log yet, SSH hiccup) prints a dim notice once and keeps polling. On a local cluster it ends once the job is in a terminal state (after one last poll); over SSH it runs until Ctrl+C
 
 `sbatch` accepts the standard SLURM short flags (`-J` / `-N` / `-c` /
 `-t` / `-p` / `-w` / `-D`) and `--gres=gpu:N`. `-n` is also accepted, but
@@ -723,7 +723,7 @@ src/srunx/
 │   ├── parsing.py     # GPU_TRES_RE, parse_slurm_datetime, parse_slurm_duration
 │   ├── array_state.py # Array parent-state aggregation (task + range rows)
 │   ├── accounting.py  # sacct wrapper rows
-│   ├── logs.py        # resolve_log_paths + log reading (scontrol → squeue → sacct → WorkDir)
+│   ├── logs.py        # The one log lookup + reader for CLI / Web / MCP / workflows: resolve_log_paths (scontrol → squeue → sacct → WorkDir → file-name search), read_log, read_job_logs, job_log_details
 │   ├── waits.py       # wait_for_terminal (shared by MCP wait tools)
 │   ├── scancel.py     # Multi-id `scancel -v` argv (owner-limited filters) + per-id outcome classification (cancel_many) + raise_unless_cancelled (single-id cancel)
 │   ├── queue_filters.py, partitions.py
@@ -747,7 +747,7 @@ src/srunx/
 │
 ├── containers/        # Container runtime adapters (ContainerRuntime / PyxisRuntime / ApptainerRuntime / LaunchSpec)
 ├── ssh/               # SSH connection (ServerProfile view of a cluster) + SSHSlurmClient + ProxyJump
-│   ├── core/          # client.py, slurm.py, connection.py, proxy_client.py, file_manager.py, log_reader.py, config.py, ssh_config.py
+│   ├── core/          # client.py, slurm.py, connection.py, proxy_client.py, file_manager.py, config.py, ssh_config.py
 │   ├── cli/           # secret_impl (backs `srunx cluster secret`)
 │   └── helpers/       # proxy_helper
 ├── sync/              # rsync client + per-mount lock + owner_marker + hash_verify + approval (first-sync target approval)

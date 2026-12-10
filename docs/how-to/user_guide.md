@@ -587,11 +587,31 @@ in srunx's history: exactly one match selects its cluster (the banner says
 `via job history`); no match, or matches on several clusters, is an error asking
 for `--cluster`.
 
-`srunx tail` also finds logs of finished jobs, which Slurm no longer reports
-through `scontrol` / `squeue`: it asks accounting (`sacct`) for the job's
-`StdOut` / `StdErr` where the Slurm version provides them, and otherwise looks
-for a file named after the job ID under the job's `WorkDir` (this covers
-`--output=logs/%x_%j.log`-style relative paths).
+`srunx tail` finds a job's log the same way on local and SSH clusters (the
+Web UI log view, MCP `get_job_logs` and `flow run` failure output use the same
+lookup). It tries, in order:
+
+1.  `scontrol show job` and `squeue` for a job Slurm still knows;
+2.  accounting (`sacct`) for a finished job: its `StdOut` / `StdErr` where the
+    Slurm version provides them;
+3.  a file named after the job ID under the job's `WorkDir`, to depth 3 (this
+    covers `--output=logs/%x_%j.log`-style relative paths);
+4.  a file-name search (`<name>_<id>.log`, `slurm-<id>.out`, ...) in an
+    absolute `$SLURM_LOG_DIR`, then the current directory (local cluster) or
+    your home directory to depth 3 (SSH cluster). `/tmp` is not searched
+    unless `$SLURM_LOG_DIR` points there. Pass `--name` to search for the job
+    name as well.
+
+`%A`, `%a`, `%j`, `%x` and `%u` in the log path are expanded, so array tasks
+such as `srunx tail 123_4` work. When no log is found, `srunx tail` prints one
+`No log found for job <id> (tried: ...)` line and exits 1; when the log exists
+but cannot be read (the job is still pending, permission denied, or the file
+is a symlink on a local cluster) it prints the reason and exits 1. When the
+cluster cannot be reached it reports the connection error and exits 1.
+
+`srunx tail --follow` polls every `--interval` seconds (default 2). On a local
+cluster it stops once the job has finished; over SSH it keeps polling until
+Ctrl+C, like `tail -f`.
 
 ## Configuration
 
