@@ -333,7 +333,9 @@ class TestJobLogsThroughTheSSHAdapter:
         (logs / "slurm-123_4.out").write_text("task four\n")
         monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
 
-        def run_slurm_command(cmd: str, *, timeout: float | None = None):
+        def run_slurm_command(
+            cmd: str, *, timeout: float | None = None, unset_env_prefixes=()
+        ):
             argv = shlex.split(cmd)
             if argv[0] == "scontrol" and argv[-1] == "123_4":
                 return (
