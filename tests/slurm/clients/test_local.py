@@ -882,3 +882,205 @@ class TestRunControlInExecutor:
             t.join(5)
         assert not t.is_alive()
         assert len(outcome) == 1 and isinstance(outcome[0], WorkflowCancelled)
+
+
+# --- job logs (#272) ------------------------------------------------------
+
+
+class _LocalSlurm:
+    """Stands in for ``run_local_argv``: SLURM answers are canned, the rest runs."""
+
+    def __init__(self, slurm=None) -> None:
+        self.slurm = slurm or (lambda argv: None)
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv):
+        import subprocess
+
+        self.calls.append(list(argv))
+        if argv[0] in {"scontrol", "squeue", "sacct"}:
+            return self.slurm(argv) or ("", "", 1)
+        p = subprocess.Popen(
+            list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        out, err = p.communicate()
+        return out, err, p.returncode
+
+
+def _searches(calls: list[list[str]]) -> list[list[str]]:
+    """The file searches (srunx's ``find`` script) among *calls*."""
+    from srunx.slurm.logs import _FIND_SCRIPT
+
+    return [c for c in calls if c[:3] == ["sh", "-c", _FIND_SCRIPT]]
+
+
+@pytest.fixture
+def local_slurm(monkeypatch):
+    """Install a :class:`_LocalSlurm` as the local client's argv runner."""
+    monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+
+    def install(slurm=None) -> _LocalSlurm:
+        fake = _LocalSlurm(slurm)
+        monkeypatch.setattr("srunx.slurm.clients.local.run_local_argv", fake)
+        return fake
+
+    return install
+
+
+def _scontrol_answer(stdout: str, stderr: str | None = None, workdir: str = "/w"):
+    text = (
+        f"JobId=55 JobName=train\n   UserId=alice(1000)\n   WorkDir={workdir}\n"
+        f"   StdErr={stderr or stdout}\n   StdOut={stdout}\n"
+    )
+    return lambda argv: (text, "", 0) if argv[0] == "scontrol" else None
+
+
+class TestLocalJobLogs:
+    def test_output_elsewhere_found_through_scontrol(
+        self, client, local_slurm, tmp_path, monkeypatch
+    ):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        out, err = elsewhere / "o.out", elsewhere / "o.err"
+        out.write_text("hello\n")
+        err.write_text("warn\n")
+        local_slurm(_scontrol_answer(str(out), str(err)))
+        monkeypatch.chdir(tmp_path)
+        chunk = client.tail_log_incremental("55")
+        assert (chunk.stdout, chunk.stderr) == ("hello\n", "warn\n")
+        assert (chunk.stdout_offset, chunk.stderr_offset) == (6, 5)
+        with out.open("a") as f:
+            f.write("more\n")
+        chunk = client.tail_log_incremental("55", 6, 5)
+        assert (chunk.stdout, chunk.stderr, chunk.stdout_offset) == ("more\n", "", 11)
+
+    def test_array_task_log(self, client, local_slurm, tmp_path):
+        (tmp_path / "slurm-123_4.out").write_text("task four\n")
+
+        def slurm(argv):
+            if argv[0] == "scontrol" and argv[-1] == "123_4":
+                return (
+                    "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobName=arr\n"
+                    f"   WorkDir={tmp_path}\n   StdOut={tmp_path}/slurm-%A_%a.out\n",
+                    "",
+                    0,
+                )
+            return None
+
+        local_slurm(slurm)
+        chunk = client.tail_log_incremental("123_4", last_n=10)
+        assert chunk.stdout == "task four\n"
+
+    def test_finished_job_from_another_directory(
+        self, client, local_slurm, tmp_path, monkeypatch
+    ):
+        proj = tmp_path / "proj"
+        (proj / "logs").mkdir(parents=True)
+        (proj / "logs" / "train_77.out").write_text("done\n")
+
+        def slurm(argv):
+            if argv[0] == "sacct" and "StdOut" in argv[-1]:
+                return f"77|77|logs/%x_%j.out||{proj}|train|alice\n", "", 0
+            return None
+
+        local_slurm(slurm)
+        monkeypatch.chdir(tmp_path)
+        assert client.tail_log_incremental("77").stdout == "done\n"
+
+    def test_workdir_search(self, client, local_slurm, tmp_path):
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "run_88.log").write_text("from workdir\n")
+
+        def slurm(argv):
+            if argv[0] == "sacct" and "StdOut" not in argv[-1]:
+                return f"88|88|{tmp_path}|run|alice\n", "", 0
+            return None
+
+        local_slurm(slurm)
+        assert client.tail_log_incremental("88").stdout == "from workdir\n"
+
+    def test_cwd_and_slurm_log_dir_fallback(
+        self, client, local_slurm, tmp_path, monkeypatch
+    ):
+        logs, cwd = tmp_path / "logs", tmp_path / "cwd"
+        logs.mkdir()
+        cwd.mkdir()
+        (cwd / "slurm-55.out").write_text("in cwd\n")
+        monkeypatch.setenv("SLURM_LOG_DIR", str(logs))
+        monkeypatch.chdir(cwd)
+        fake = local_slurm()
+        assert client.tail_log_incremental("55").stdout == "in cwd\n"
+        assert [c[5] for c in _searches(fake.calls)] == [str(logs), str(cwd)]
+
+    def test_job_name_reaches_the_pattern_search(
+        self, client, local_slurm, tmp_path, monkeypatch
+    ):
+        (tmp_path / "train_55.log").write_text("named\n")
+        monkeypatch.chdir(tmp_path)
+        fake = local_slurm()
+        assert client.tail_log_incremental("55", job_name="train").stdout == "named\n"
+        (find,) = _searches(fake.calls)
+        assert "train_55.log" in find
+
+    def test_no_log_raises_not_found(self, client, local_slurm, tmp_path, monkeypatch):
+        from srunx.slurm.logs import LogNotFoundError
+
+        monkeypatch.chdir(tmp_path)
+        local_slurm()
+        with pytest.raises(LogNotFoundError) as info:
+            client.tail_log_incremental("55")
+        assert info.value.tried[-1] == f"pattern: no match in {os.getcwd()}"
+
+    def test_known_but_missing_file_is_unreadable(self, client, local_slurm, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError
+
+        local_slurm(_scontrol_answer(str(tmp_path / "pending.out")))
+        with pytest.raises(LogUnreadableError):
+            client.tail_log_incremental("55")
+
+    def test_symlink_refused(self, client, local_slurm, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError
+
+        secret = tmp_path / "secret"
+        secret.write_text("secret")
+        link = tmp_path / "job_55.log"
+        link.symlink_to(secret)
+        local_slurm(_scontrol_answer(str(link)))
+        with pytest.raises(LogUnreadableError, match="symlink"):
+            client.tail_log_incremental("55")
+
+    def test_detailed_output_for_the_workflow_runner(
+        self, client, local_slurm, tmp_path
+    ):
+        out = tmp_path / "o.out"
+        out.write_text("all\n")
+        local_slurm(_scontrol_answer(str(out)))
+        info = client.get_job_output_detailed("55", "train")
+        assert info["found_files"] == [str(out)]
+        assert info["primary_log"] == str(out)
+        assert (info["output"], info["error"]) == ("all\n", "")
+
+    def test_detailed_output_when_nothing_is_found(
+        self, client, local_slurm, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        local_slurm()
+        info = client.get_job_output_detailed("55")
+        assert info["found_files"] == [] and info["primary_log"] is None
+        assert info["searched_dirs"][-1] == f"pattern: no match in {os.getcwd()}"
+
+
+class TestRunLocalArgv:
+    def test_runs_without_a_shell(self, tmp_path):
+        from srunx.slurm.clients.local import run_local_argv
+
+        f = tmp_path / "a b; $(touch pwned).txt"
+        f.write_text("hi")
+        assert run_local_argv(["cat", str(f)])[::2] == ("hi", 0)
+        assert not (tmp_path / "pwned").exists()
+
+    def test_missing_binary_is_exit_127(self):
+        from srunx.slurm.clients.local import run_local_argv
+
+        _, err, rc = run_local_argv(["definitely-not-a-binary-xyz"])
+        assert rc == 127 and err

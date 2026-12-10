@@ -1160,7 +1160,7 @@ def _patch_logs(rt, runner):
         patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt))
     )
     stack.enter_context(
-        patch("srunx.mcp.tools.jobs.slurm_runner_for", lambda _rt: runner)
+        patch("srunx.mcp.tools.jobs.slurm_runner_for", lambda _rt, **_kw: runner)
     )
     return stack
 
@@ -1245,6 +1245,18 @@ class TestGetJobLogsBounded:
             )
         assert (r["stdout"]["content"], r["stdout"]["truncated"]) == ("456789", False)
 
+    def test_offset_past_a_rewritten_log_reads_from_the_start(self, tmp_path):
+        """A requeued job rewrote its log: say so instead of returning nothing."""
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("again\n")
+        err.write_text("")
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout", offset=500)
+            assert r["stdout"]["content"] == "again\n"
+            assert (r["stdout"]["next_offset"], r["stdout"]["restarted"]) == (6, True)
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout", offset=6)
+        assert "restarted" not in r["stdout"]
+
     def test_stderr_offset_independent(self, tmp_path):
         out, err = tmp_path / "o.out", tmp_path / "o.err"
         out.write_text("abcdef")
@@ -1253,6 +1265,32 @@ class TestGetJobLogsBounded:
             r = get_job_logs(job_id="55", cluster="prod", offset=1, stderr_offset=3)
         assert r["stdout"]["content"] == "bcdef"
         assert r["stderr"]["content"] == "xyz"
+
+    def test_follow_reads_a_stream_still_at_zero_forward(self, tmp_path):
+        """While stdout is followed (offset above 0), stderr at offset 0 is read
+        from its start, not as a new tail read: a tail would skip the stderr
+        lines beyond ``tail_lines`` written since the last call. As in the
+        shared reader, ``tail_lines`` applies only when both offsets are 0."""
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("abcdef")
+        lines = "".join(f"e{i}\n" for i in range(300))
+        err.write_text(lines)
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", offset=3)
+            first = get_job_logs(job_id="55", cluster="prod")
+            only_err = get_job_logs(job_id="55", cluster="prod", stream="stderr")
+            # The offset of a stream not asked for plays no part.
+            only_err_out_at_3 = get_job_logs(
+                job_id="55", cluster="prod", stream="stderr", offset=3
+            )
+        assert r["stdout"]["content"] == "def"
+        assert r["stderr"]["content"] == lines
+        assert r["stderr"]["next_offset"] == len(lines)
+        # Both offsets 0 (a first call, or one stream asked for): a tail read.
+        tail = "".join(f"e{i}\n" for i in range(100, 300))
+        assert first["stderr"]["content"] == tail
+        assert only_err["stderr"]["content"] == tail
+        assert only_err_out_at_3["stderr"]["content"] == tail
 
     def test_empty_file_flagged(self, tmp_path):
         out, err = tmp_path / "o.out", tmp_path / "o.err"
@@ -1321,6 +1359,99 @@ class TestGetJobLogsNotFound:
             r = get_job_logs(job_id="55", cluster="prod", stream="stderr")
         assert r["error_code"] == "log_not_found"
 
+    def test_ssh_pattern_stage_searches_home_and_slurm_log_dir(
+        self, tmp_path, monkeypatch
+    ):
+        """Before #272 an SSH cluster had no fallback directories at all."""
+        home = tmp_path / "home"
+        (home / "proj" / "logs").mkdir(parents=True)
+        log = home / "proj" / "logs" / "slurm-55.out"
+        log.write_text("found in home\n")
+        monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path / "slurm-logs"))
+        finds: list[list[str]] = []
+
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT
+
+        def fake(argv):
+            if argv[0] in {"scontrol", "squeue", "sacct"}:
+                return "", "", 1
+            if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
+                return f"srunx-home-{argv[4]}={home}\n", "", 0
+            if argv[:3] == ["sh", "-c", _FIND_SCRIPT]:
+                finds.append(list(argv[5:8]))
+            return None
+
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(fake)):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout")
+        assert r["success"] is True, r
+        assert r["source"] == "pattern"
+        assert r["stdout"]["path"] == str(log)
+        assert finds == [
+            [str(tmp_path / "slurm-logs"), "-maxdepth", "1"],
+            [str(home), "-maxdepth", "3"],
+        ]
+
+    def test_ssh_not_found_names_the_searched_dirs(self, monkeypatch):
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+
+        from srunx.slurm.logs import _HOME_SCRIPT
+
+        def fake(argv):
+            if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
+                return f"srunx-home-{argv[4]}=/home/alice\n", "", 0
+            return "", "", 1
+
+        with _patch_logs(_make_rt("ssh"), fake):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["error_code"] == "log_not_found"
+        assert r["tried"][-1] == "pattern: no match in /home/alice"
+
+    def test_ssh_searches_get_the_long_command_timeout(self, monkeypatch):
+        """``find ... -exec ls -t {} +`` prints nothing until it ends, so a home
+        search longer than the command timeout must not end the connection
+        (``unavailable``); CLI and Web give it ``long_command_timeout`` too."""
+        import shlex
+
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT
+
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        rt = _make_rt("ssh")
+        rt.job_ops.long_command_timeout = 600.0
+        calls: list[tuple[str, float | None]] = []
+
+        def run_slurm_command(cmd, *, timeout=None):
+            argv = shlex.split(cmd)
+            if argv[:3] == ["sh", "-c", _HOME_SCRIPT]:
+                calls.append(("home", timeout))
+                return f"srunx-home-{argv[4]}=/home/alice\n", "", 0
+            if argv[:3] == ["sh", "-c", _FIND_SCRIPT]:
+                calls.append(("find", timeout))
+            else:
+                calls.append((argv[0], timeout))
+            return "", "", 1
+
+        rt.job_ops.run_slurm_command = run_slurm_command
+        with patch("srunx.mcp.tools.jobs.mcp_transport", _fake_transport(rt)):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["error_code"] == "log_not_found", r
+        assert ("find", 600.0) in calls
+        assert all((t == 600.0) == (k == "find") for k, t in calls), calls
+
+    def test_unreachable_cluster_is_unavailable_not_not_found(self):
+        from srunx.common.exceptions import SSHConnectError
+
+        calls: list[list[str]] = []
+
+        def down(argv):
+            calls.append(list(argv))
+            raise SSHConnectError("SSH connection failed: refused")
+
+        with _patch_logs(_make_rt("ssh"), down):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is False
+        assert r["error_code"] == "unavailable", r
+        assert len(calls) == 1
+
     def test_error_mapping_for_log_errors(self):
         from srunx.mcp.helpers import error_from_exception
         from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
@@ -1365,6 +1496,24 @@ class TestGetJobLogsLocal:
         with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(link, link))):
             r = get_job_logs(job_id="78", stream="stdout", cluster="prod")
         assert r["stdout"]["content"] == "data"
+
+    def test_ssh_searched_path_replaced_by_a_symlink_is_unreadable(self, tmp_path):
+        """A file the search found is checked again when it is read (#272)."""
+        from srunx.slurm.logs import LogLocation
+
+        secret = tmp_path / "secret"
+        secret.write_text("data")
+        link = tmp_path / "x_78.log"
+        link.symlink_to(secret)
+        found = LogLocation(str(link), None, "pattern", None)
+        with (
+            _patch_logs(_make_rt("ssh"), _real_runner_with(lambda argv: None)),
+            patch("srunx.mcp.tools.jobs.resolve_log_paths", lambda *a, **k: found),
+        ):
+            r = get_job_logs(job_id="78", stream="stdout", cluster="prod")
+        assert r["success"] is False
+        assert r["error_code"] == "log_unreadable"
+        assert "owned by you" in r["error"]
 
     def test_only_stdout_found_reports_missing_stderr_path(self, tmp_path, monkeypatch):
         (tmp_path / "train_79.log").write_text("x\n")

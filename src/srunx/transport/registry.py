@@ -23,19 +23,19 @@ from __future__ import annotations
 
 import getpass
 import shlex
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rich.console import Console
 
 from srunx.common.exceptions import TransportError, TransportSelectionError
 from srunx.common.logging import get_logger
+from srunx.slurm.clients.local import run_local_argv
 from srunx.slurm.local import Slurm
 from srunx.slurm.protocols import (
     Client,
@@ -765,11 +765,10 @@ def resolve_transport(
         close()
 
 
-_LOCAL_COMMAND_TIMEOUT = 60.0
-
-
 def slurm_runner_for(
     rt: ResolvedTransport,
+    *,
+    long_running: bool = False,
 ) -> Callable[[Sequence[str]], tuple[str, str, int]]:
     """An argv runner for SLURM and file commands on *rt*'s machine.
 
@@ -777,41 +776,35 @@ def slurm_runner_for(
     joined with ``shlex.quote`` and run through the adapter's SLURM
     environment. Either way a path inside the argv is never interpreted.
     Returns ``(stdout, stderr, exit code)``; a command that cannot be started
-    is exit code 127 rather than an exception.
+    is exit code 127 rather than an exception. Over SSH a lost connection is
+    raised as a :class:`TransportError`.
+
+    ``long_running=True`` gives the SSH runner the adapter's
+    ``long_command_timeout``, for commands that can stay silent for minutes
+    (the log searches' ``find``); the local runner is unchanged.
     """
     if rt.transport_type == "ssh":
-        run_slurm = getattr(rt.job_ops, "run_slurm_command", None)
-        if not callable(run_slurm):
+        found = getattr(rt.job_ops, "run_slurm_command", None)
+        if not callable(found):
             raise TransportError(
                 f"Cluster {rt.label!r} has no SLURM command runner over SSH"
             )
+        run_slurm = cast(Callable[..., tuple[str, str, int]], found)
+        timeout = (
+            getattr(rt.job_ops, "long_command_timeout", None) if long_running else None
+        )
+        options = {} if timeout is None else {"timeout": timeout}
+
+        from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
 
         def ssh_run(argv: Sequence[str]) -> tuple[str, str, int]:
-            return run_slurm(shlex.join(argv))  # type: ignore[no-any-return]
+            # A dropped connection must not read as a failed command (#272).
+            with ssh_transport_errors():
+                return run_slurm(shlex.join(argv), **options)
 
         return ssh_run
 
-    def local_run(argv: Sequence[str]) -> tuple[str, str, int]:
-        # Popen rather than subprocess.run so the child is killed on timeout.
-        try:
-            proc = subprocess.Popen(
-                list(argv),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
-            )
-        except OSError as exc:
-            return "", str(exc), 127
-        try:
-            out, err = proc.communicate(timeout=_LOCAL_COMMAND_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            return "", f"{argv[0]} timed out", 124
-        return out, err, proc.returncode
-
-    return local_run
+    return run_local_argv
 
 
 class TransportRegistry:

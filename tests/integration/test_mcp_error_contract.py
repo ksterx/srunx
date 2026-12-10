@@ -197,7 +197,15 @@ def unreachable_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["list_jobs", "get_job_status", "cancel_job", "get_resources", "sinfo"]
+    "name",
+    [
+        "list_jobs",
+        "get_job_status",
+        "cancel_job",
+        "get_resources",
+        "sinfo",
+        "get_job_logs",
+    ],
 )
 def test_unreachable_ssh_cluster_is_unavailable(
     name: str, unreachable_ssh: None

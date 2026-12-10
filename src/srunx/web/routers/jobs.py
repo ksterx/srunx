@@ -25,6 +25,7 @@ from srunx.observability.storage.repositories.subscriptions import (
 )
 from srunx.observability.storage.repositories.watches import WatchRepository
 from srunx.slurm.clients.ssh import SlurmSSHClient
+from srunx.slurm.logs import LogNotFoundError, LogUnreadableError
 from srunx.slurm.scancel import validate_scancel_job_id
 
 from ..deps import get_adapter, get_db_conn
@@ -591,7 +592,9 @@ async def get_job_logs(
     """Get stdout/stderr log contents for a job via SSH.
 
     Pass ``stdout_offset`` / ``stderr_offset`` (byte positions) to
-    receive only the **new** content since the last read.
+    receive only the **new** content since the last read. 404 when no log
+    is found or it cannot be read (e.g. the job is still pending); 502 when
+    the cluster cannot be asked.
     """
     try:
         (
@@ -606,7 +609,7 @@ async def get_job_logs(
                 stderr_offset=stderr_offset,
             )
         )
-    except FileNotFoundError as e:
+    except (LogNotFoundError, LogUnreadableError) as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e)) from e

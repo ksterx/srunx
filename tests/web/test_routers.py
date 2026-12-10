@@ -183,9 +183,37 @@ class TestJobsRouter:
     def test_get_logs_not_found(
         self, client: TestClient, mock_adapter: MagicMock
     ) -> None:
-        mock_adapter.get_job_output.side_effect = FileNotFoundError("No logs")
+        from srunx.slurm.logs import LogNotFoundError
+
+        mock_adapter.get_job_output.side_effect = LogNotFoundError(
+            "10001", ["scontrol: no record or command unavailable"]
+        )
         resp = client.get("/api/jobs/10001/logs")
         assert resp.status_code == 404
+        assert "No log files found for job 10001" in resp.json()["detail"]
+
+    def test_get_logs_unreadable_is_404(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        from srunx.slurm.logs import LogUnreadableError
+
+        mock_adapter.get_job_output.side_effect = LogUnreadableError(
+            "/w/o.out", "No such file or directory"
+        )
+        resp = client.get("/api/jobs/10001/logs")
+        assert resp.status_code == 404
+        assert "/w/o.out" in resp.json()["detail"]
+
+    def test_get_logs_unreachable_cluster_is_502(
+        self, client: TestClient, mock_adapter: MagicMock
+    ) -> None:
+        from srunx.common.exceptions import TransportConnectionError
+
+        mock_adapter.get_job_output.side_effect = TransportConnectionError(
+            "SSH connection failed"
+        )
+        resp = client.get("/api/jobs/10001/logs")
+        assert resp.status_code == 502
 
     def test_submit_job(self, client: TestClient) -> None:
         resp = client.post(
@@ -288,6 +316,61 @@ class TestCancelJobScancelVerdicts:
         resp, commands = self._delete(client, bad, "", "")
         assert resp.status_code == 400
         assert commands == []
+
+
+class TestJobLogsThroughTheSSHAdapter:
+    """The route on a real adapter whose remote commands run here (#272)."""
+
+    @pytest.fixture
+    def mock_adapter(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+        import shlex
+        import subprocess
+
+        from srunx.slurm.clients.ssh import SlurmSSHClient
+
+        logs = tmp_path / "remote"
+        logs.mkdir()
+        (logs / "slurm-123_4.out").write_text("task four\n")
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+
+        def run_slurm_command(cmd: str, *, timeout: float | None = None):
+            argv = shlex.split(cmd)
+            if argv[0] == "scontrol" and argv[-1] == "123_4":
+                return (
+                    "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobName=arr\n"
+                    f"   WorkDir={logs}\n   StdOut={logs}/slurm-%A_%a.out\n"
+                    f"   StdErr={logs}/slurm-%A_%a.out\n",
+                    "",
+                    0,
+                )
+            if argv[0] in {"scontrol", "squeue", "sacct"}:
+                return "", "", 1
+            if argv[:2] == ["sh", "-c"] and "$HOME" in argv[2]:
+                return f"srunx-home={tmp_path / 'home'}\n", "", 0
+            p = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            out, err = p.communicate()
+            return out, err, p.returncode
+
+        adapter = SlurmSSHClient(hostname="h", username="me")
+        monkeypatch.setattr(adapter, "run_slurm_command", run_slurm_command)
+        return adapter
+
+    def test_array_task_log_is_found(self, client: TestClient) -> None:
+        resp = client.get("/api/jobs/123_4/logs")
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {
+            "stdout": "task four\n",
+            "stderr": "",
+            "stdout_offset": 10,
+            "stderr_offset": 0,
+        }
+
+    def test_job_without_a_log_is_404(self, client: TestClient) -> None:
+        resp = client.get("/api/jobs/999/logs")
+        assert resp.status_code == 404
+        assert "No log files found for job 999" in resp.json()["detail"]
 
 
 class TestJobsRouterScriptPath:

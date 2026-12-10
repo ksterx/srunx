@@ -10,7 +10,6 @@ shell calls.
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -41,7 +40,12 @@ from srunx.runtime.sbatch.plan import (
 )
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
-from srunx.slurm.logs import LogNotFoundError, read_log, resolve_log_paths
+from srunx.slurm.logs import (
+    LogNotFoundError,
+    default_search_dirs,
+    read_log,
+    resolve_log_paths,
+)
 from srunx.slurm.protocols import JobSnapshot
 from srunx.slurm.queue_filters import (
     compile_patterns,
@@ -610,14 +614,6 @@ def _check_log_args(
     return None
 
 
-def _log_search_dirs(transport_type: str) -> list[str]:
-    """Absolute directories for the filename-pattern fallback (local only)."""
-    if transport_type != "local":
-        return []
-    dirs = [os.environ.get("SLURM_LOG_DIR", ""), os.getcwd()]
-    return [d for d in dirs if d.startswith("/")]
-
-
 @blocking_tool()
 def get_job_logs(
     job_id: str,
@@ -639,9 +635,20 @@ def get_job_logs(
     By default the last ``tail_lines`` lines of each stream are returned.
     To follow a log, pass the returned ``next_offset`` back as ``offset``
     (stdout) / ``stderr_offset`` (stderr); an offset above 0 reads forward
-    from that byte, up to ``max_bytes``. ``tail_lines=None`` with offset 0
-    reads forward from the start. ``truncated`` tells you more data exists
-    (forward read) or older data was left out (tail read).
+    from that byte, up to ``max_bytes``. When the offsets of the streams
+    read are all 0 a new read starts: the last ``tail_lines`` lines of each
+    stream, or with ``tail_lines=None`` each log from its start. With
+    ``stream="both"``, a stream at offset 0 while the other offset is above
+    0 is read from its start. To read a log from its start or keep
+    following it, pass ``tail_lines=None`` on every call whose offsets are
+    all 0, in particular after answers with
+    ``next_offset`` 0 (``restarted: true`` or ``empty: true``); with the
+    default the lines written in between can be skipped.
+    ``truncated`` tells you more data exists (forward read) or older data
+    was left out (tail read). A log shorter than its offset, or one that
+    became shorter while it was read, was rewritten (e.g. a requeued job):
+    the stream has ``restarted: true`` and holds the new log's start
+    (forward read) or its last lines (tail read).
 
     Errors: ``log_not_found`` (with ``tried``, the sources consulted),
     ``log_unreadable`` (with ``path``), ``usage_error``. An empty log file is
@@ -652,7 +659,9 @@ def get_job_logs(
         job_name: Optional job name, used by the filename-pattern fallback
         cluster: Cluster name (required; see ``list_clusters``).
         stream: ``stdout``, ``stderr`` or ``both``
-        tail_lines: Lines to return from the end (default 200)
+        tail_lines: Lines to return from the end when the offsets of the
+            streams read are all 0
+            (default 200); ``None`` reads from the start
         max_bytes: Byte cap per stream, applied on the cluster (default 65536)
         offset: Byte offset for stdout (resume from a previous ``next_offset``)
         stderr_offset: Byte offset for stderr
@@ -668,11 +677,20 @@ def get_job_logs(
                 job_id,
                 run,
                 job_name=job_name,
-                search_dirs=_log_search_dirs(rt.transport_type),
+                search_dirs=default_search_dirs(rt.transport_type),
+                # A ``find`` prints nothing until it ends; a deep home search
+                # gets the long timeout, as on the CLI and Web.
+                find_run_cmd=slurm_runner_for(rt, long_running=True),
             )
             wanted = ("stdout", "stderr") if stream == "both" else (stream,)
             paths = {"stdout": loc.stdout, "stderr": loc.stderr}
             offsets = {"stdout": offset, "stderr": stderr_offset}
+            # A tail read only when every stream read is at offset 0, as in
+            # the shared reader: a stream still at 0 while the other is
+            # followed is read from its start, or lines written since the
+            # last call beyond ``tail_lines`` would be skipped. The offset of
+            # a stream not asked for plays no part.
+            tail = tail_lines if all(offsets[n] == 0 for n in wanted) else None
             if stream != "both" and paths[stream] is None:
                 other = "stderr" if stream == "stdout" else "stdout"
                 raise LogNotFoundError(
@@ -706,8 +724,9 @@ def get_job_logs(
                     run,
                     offset=offsets[name],
                     max_bytes=max_bytes,
-                    tail_lines=tail_lines if offsets[name] == 0 else None,
+                    tail_lines=tail,
                     local=rt.transport_type == "local",
+                    owned=loc.searched,
                 )
                 result[name] = {
                     "path": path,
@@ -716,6 +735,9 @@ def get_job_logs(
                     "truncated": read.truncated,
                     "empty": read.size == 0,
                 }
+                if read.reset:
+                    # Rewritten (e.g. requeued): the new log was read instead.
+                    result[name]["restarted"] = True
             return ok(**result)
     except Exception as e:
         return error_from_exception(e)
