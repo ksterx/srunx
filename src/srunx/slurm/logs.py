@@ -23,7 +23,6 @@ from typing import Literal
 
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import array_task, base_job_id, normalize_job_id
-from srunx.ssh.core.log_reader import expand_slurm_filename
 
 logger = get_logger(__name__)
 
@@ -100,6 +99,42 @@ def _run(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, int]:
         logger.debug("log resolution command {} failed: {}", argv[0], exc)
         return "", 1
     return out, rc
+
+
+_FILENAME_TOKEN = re.compile(r"%(%|[jJAxuNn]|a)")
+
+
+def expand_slurm_filename(
+    pattern: str,
+    *,
+    job_id: str,
+    job_name: str,
+    user: str,
+    array_job_id: str | None = None,
+    array_task_id: str | None = None,
+) -> str:
+    """Expand the common sbatch filename-pattern tokens.
+
+    ``%j`` (the job's own ID), ``%A`` (array parent ID, or the job ID when
+    not an array task), ``%a`` (array task index, left untouched when
+    unknown), ``%x`` (job name), ``%u`` (user) and ``%%``. Tokens that need
+    per-node context (``%N``, ``%n``, ``%J``) are left untouched; such paths
+    will simply not be found.
+    """
+    values = {
+        "%": "%",
+        "j": job_id,
+        "A": array_job_id or job_id,
+        "x": job_name,
+        "u": user,
+    }
+    if array_task_id:
+        values["a"] = array_task_id
+
+    def sub(m: re.Match[str]) -> str:
+        return values.get(m.group(1), m.group(0))
+
+    return _FILENAME_TOKEN.sub(sub, pattern)
 
 
 def _requested_array_ids(job_id: str) -> tuple[str | None, str | None]:

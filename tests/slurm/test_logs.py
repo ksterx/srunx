@@ -171,6 +171,55 @@ class TestResolveArrayLogPaths:
         assert loc.stdout == "/w/%j.out"
 
 
+def test_expand_slurm_filename():
+    from srunx.slurm.logs import expand_slurm_filename
+
+    assert (
+        expand_slurm_filename("%x_%j-%A.%u.%%.%N", job_id="9", job_name="t", user="u")
+        == "t_9-9.u.%.%N"
+    )
+
+
+class TestExpandSlurmFilenameArray:
+    def test_array_task_tokens(self):
+        from srunx.slurm.logs import expand_slurm_filename
+
+        assert (
+            expand_slurm_filename(
+                "slurm-%A_%a.out",
+                job_id="124",
+                array_job_id="123",
+                array_task_id="4",
+                job_name="t",
+                user="u",
+            )
+            == "slurm-123_4.out"
+        )
+
+    def test_j_is_the_tasks_own_id(self):
+        from srunx.slurm.logs import expand_slurm_filename
+
+        assert (
+            expand_slurm_filename(
+                "%x-%j-%A-%a.log",
+                job_id="124",
+                array_job_id="123",
+                array_task_id="4",
+                job_name="t",
+                user="u",
+            )
+            == "t-124-123-4.log"
+        )
+
+    def test_without_array_arguments_unchanged(self):
+        from srunx.slurm.logs import expand_slurm_filename
+
+        assert (
+            expand_slurm_filename("%j-%A-%a", job_id="9", job_name="t", user="u")
+            == "9-9-%a"
+        )
+
+
 class TestReadLog:
     """read_log against a real local runner over a temp file."""
 
