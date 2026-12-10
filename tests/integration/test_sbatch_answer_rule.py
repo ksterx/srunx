@@ -28,16 +28,21 @@ TIMED_OUT = (
 INVALID_PARTITION = (
     "sbatch: error: Batch job submission failed: Invalid partition name specified"
 )
+# (sbatch's stderr, its exit code, stdout discarded by a login file, a job may exist)
 ANSWERS = [
-    pytest.param(TIMED_OUT, 1, True, id="timed-out"),
-    pytest.param("Killed", 137, True, id="killed"),
-    pytest.param(INVALID_PARTITION, 1, False, id="rejected"),
-    pytest.param("bash: line 1: sbatch: command not found", 127, False, id="not-found"),
+    pytest.param(TIMED_OUT, 1, False, True, id="timed-out"),
+    pytest.param("Killed", 137, False, True, id="killed"),
+    pytest.param(INVALID_PARTITION, 1, False, False, id="rejected"),
+    pytest.param(
+        "bash: line 1: sbatch: command not found", 127, False, False, id="not-found"
+    ),
+    pytest.param("", 0, True, True, id="stdout-lost"),
 ]
 
 
-def _adapter(err: str, rc: int) -> SlurmSSHClient:
-    """A Slurm SSH adapter whose remote sbatch answers *err* / *rc*."""
+def _adapter(err: str, rc: int, lose_stdout: bool) -> SlurmSSHClient:
+    """A Slurm SSH adapter whose remote sbatch answers *err* / *rc*; with
+    *lose_stdout* a login file discarded the shell's stdout."""
     # Any: the methods below are replaced with mocks.
     client: Any = SSHSlurmClient(hostname="h", username="u", key_filename="/k")
     client.connection.ssh_client = MagicMock()
@@ -46,21 +51,24 @@ def _adapter(err: str, rc: int) -> SlurmSSHClient:
     client.files.validate_remote_script = Mock(return_value=(True, ""))
     client.slurm._get_slurm_command = Mock(return_value="sbatch")
     client.slurm._secret_file_exists = Mock(return_value=False)
-    client.slurm.execute_slurm_command = Mock(
-        side_effect=lambda cmd, *a, **kw: remote_sbatch_output(cmd, err=err, rc=rc)
-    )
+
+    def answer(cmd: str, *a: Any, **kw: Any) -> tuple[str, str, int]:
+        out, stderr, status = remote_sbatch_output(cmd, err=err, rc=rc)
+        return ("" if lose_stdout else out), stderr, status
+
+    client.slurm.execute_slurm_command = Mock(side_effect=answer)
     adapter = _bare_adapter()
     adapter._client = client
     return adapter
 
 
 class TestSnapshotLease:
-    @pytest.mark.parametrize(("err", "rc", "may_exist"), ANSWERS)
+    @pytest.mark.parametrize(("err", "rc", "lose_stdout", "may_exist"), ANSWERS)
     def test_provisional_lease_is_kept_while_a_job_may_exist(
-        self, err: str, rc: int, may_exist: bool
+        self, err: str, rc: int, lose_stdout: bool, may_exist: bool
     ) -> None:
         store = FakeStore()
-        adapter = _adapter(err, rc)
+        adapter = _adapter(err, rc, lose_stdout)
 
         expected = SbatchIndeterminateError if may_exist else SbatchRejectedError
         with pytest.raises(expected):
@@ -101,11 +109,11 @@ class TestMcpOutcomeUnknown:
 
         return run
 
-    @pytest.mark.parametrize(("err", "rc", "may_exist"), ANSWERS)
+    @pytest.mark.parametrize(("err", "rc", "lose_stdout", "may_exist"), ANSWERS)
     def test_outcome_unknown_follows_the_answer(
-        self, submit: Any, err: str, rc: int, may_exist: bool
+        self, submit: Any, err: str, rc: int, lose_stdout: bool, may_exist: bool
     ) -> None:
-        result = submit(_adapter(err, rc))
+        result = submit(_adapter(err, rc, lose_stdout))
 
         assert result["success"] is False
         assert result["error_code"] == "submit_failed"

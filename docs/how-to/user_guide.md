@@ -558,10 +558,11 @@ at `sbatch`'s own output and exit code (login-script output does not count):
   job was sent (for example `Socket timed out on send/recv operation`). The
   controller often queued the job in that case.
 - In every other case (the answer never came back, `sbatch` was killed by a
-  signal, exit 0 without a job id, or such a connection failure) srunx cannot
-  tell whether the job was queued. It reports the submission outcome as
-  unknown instead of a rejection, `srunx sbatch` exits 1, and a workflow does
-  not retry that job: check `srunx squeue` before you submit it again.
+  signal, exit 0 without a job id, such a connection failure, or a login file
+  discarded `sbatch`'s output) srunx cannot tell whether the job was queued.
+  It reports the submission outcome as unknown instead of a rejection,
+  `srunx sbatch` exits 1, and a workflow does not retry that job: check
+  `srunx squeue` before you submit it again.
 
 A job that is already running is not resubmitted when the cluster stops
 answering: the workflow keeps polling its state until the cluster answers

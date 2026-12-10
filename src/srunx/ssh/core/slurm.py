@@ -45,7 +45,8 @@ _EXPORT_REDACT_RE = re.compile(r"(export\s+[A-Za-z_][A-Za-z0-9_]*=')(?:[^']|'\\'
 _SUBMITTED_LINE_RE = re.compile(r"Submitted batch job (\d+)(?: on cluster \S+)?")
 _SBATCH_ERROR_PREFIX = "sbatch: error:"
 # sbatch errors raised after the request may already have reached slurmctld:
-# the job is often queued although sbatch reports a failure. "(connect
+# the job is often queued although sbatch reports a failure. The last three
+# are errors in slurmctld's reply, so the request itself arrived. "(connect
 # failure)" and "Communication connection failure" are not listed: with those
 # the request never left this host.
 _COMMUNICATION_FAILURES = (
@@ -57,6 +58,9 @@ _COMMUNICATION_FAILURES = (
     "Message send failure",
     "Message receive failure",
     "Communication shutdown failure",
+    "Protocol authentication error",
+    "Unexpected message received",
+    "Insane message length",
 )
 
 
@@ -571,9 +575,13 @@ class SlurmRemoteClient:
         * A whole ``Submitted batch job <id>`` line on sbatch's stdout: the
           job exists, whatever else happened (a non-zero or lost exit
           status is logged).
-        * No BEGIN marker in a shell that finished: sbatch never ran (the
-          environment setup or ``cd`` failed), so nothing was submitted
-          (:class:`SbatchRejectedError`).
+        * No BEGIN marker on either stream and a non-zero shell exit: sbatch
+          never ran (the environment setup or ``cd`` failed), so nothing was
+          submitted (:class:`SbatchRejectedError`). A BEGIN marker on stderr
+          only means a login file discarded stdout (``exec >/dev/null``)
+          while sbatch ran; no marker at all with exit 0 means it discarded
+          both. Then only a job id sbatch printed decides; otherwise
+          :class:`SbatchIndeterminateError`.
         * The answer was lost (an exception, no exit status, a missing END
           marker): :class:`SbatchIndeterminateError`.
         * Otherwise sbatch's exit code and error lines decide
@@ -601,9 +609,29 @@ class SlurmRemoteClient:
         out = bracket.own_output(stdout or "")
         err = bracket.own_output(stderr or "")
         if out is None:
+            if err is not None:
+                # stdout was lost after sbatch started; a login file may have
+                # sent it to stderr, where sbatch's id line still counts.
+                job_id = _submitted_job_id(err.text)
+                if job_id is not None:
+                    self.logger.warning(
+                        f"sbatch reported job {job_id} on stderr; its standard "
+                        f"output was redirected. {detail}"
+                    )
+                    return job_id
+                raise SbatchIndeterminateError(
+                    "sbatch started but its standard output was lost (a login "
+                    f"file may redirect it); a job may exist. {detail}"
+                )
             if no_status:
                 raise SbatchIndeterminateError(
                     f"sbatch returned no exit status; a job may exist. {detail}"
+                )
+            if status == 0:
+                # The wrapper ran to its end, so its output was discarded.
+                raise SbatchIndeterminateError(
+                    "the remote shell finished without printing sbatch's markers "
+                    f"(a login file may discard its output); a job may exist. {detail}"
                 )
             raise SbatchRejectedError(
                 f"sbatch did not run (the remote shell stopped before it). {detail}"

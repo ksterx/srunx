@@ -578,10 +578,14 @@ class TestRemoteSbatchOutcomeClassification:
         client.slurm.execute_slurm_command = Mock(side_effect=fake)
 
     @classmethod
-    def _prep_raw(cls, client, stdout_fn):
+    def _prep_raw(cls, client, stdout_fn, status=0):
         cls._prep(client, ("", "", 0))
         client.slurm.execute_slurm_command = Mock(
-            side_effect=lambda cmd, *a, **kw: (stdout_fn(*cls._markers(cmd)), "", 0)
+            side_effect=lambda cmd, *a, **kw: (
+                stdout_fn(*cls._markers(cmd)),
+                "",
+                status,
+            )
         )
 
     def test_command_brackets_sbatch_between_markers(self, client):
@@ -625,16 +629,23 @@ class TestRemoteSbatchOutcomeClassification:
             client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
 
     def test_no_begin_marker_means_sbatch_never_ran(self, client):
-        """The shell finished without reaching sbatch (``cd`` or the
-        environment setup failed): nothing was submitted."""
-        self._prep_raw(client, lambda b, e: "bash: cd: /w: No such file\n")
+        """The shell stopped before sbatch (``cd`` or the environment setup
+        failed, so it exits non-zero): nothing was submitted."""
+        self._prep_raw(client, lambda b, e: "bash: cd: /w: No such file\n", 1)
         with pytest.raises(SbatchRejectedError, match="did not run"):
+            client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
+
+    def test_no_marker_from_a_shell_that_finished_is_indeterminate(self, client):
+        """Exit 0 without any marker: the wrapper ran to its end, but a login
+        file discarded both streams (``exec >/dev/null 2>&1``)."""
+        self._prep_raw(client, lambda b, e: "", 0)
+        with pytest.raises(SbatchIndeterminateError, match="a job may exist"):
             client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
 
     def test_markers_must_be_whole_lines(self, client):
         """Output that only contains the marker text does not count."""
         self._prep_raw(
-            client, lambda b, e: f"echo {b}\nSubmitted batch job 3\nx {e} 0\n"
+            client, lambda b, e: f"echo {b}\nSubmitted batch job 3\nx {e} 0\n", 1
         )
         with pytest.raises(SbatchRejectedError, match="did not run"):
             client.slurm.submit_remote_sbatch_file_checked("/r/x.sh")
@@ -986,6 +997,10 @@ _COMMUNICATION_FAILURES = [
     "sbatch: error: Batch job submission failed: Message send failure",
     "sbatch: error: Batch job submission failed: Message receive failure",
     "sbatch: error: Batch job submission failed: Communication shutdown failure",
+    # errors in slurmctld's reply: the request itself arrived
+    "sbatch: error: Batch job submission failed: Protocol authentication error",
+    "sbatch: error: Batch job submission failed: Unexpected message received",
+    "sbatch: error: Batch job submission failed: Insane message length",
 ]
 
 
@@ -1140,6 +1155,32 @@ class TestSbatchAnswerRule:
         assert self._submit(client, tmp_path, path, _answers(out, err, rc)) is None
 
     @pytest.mark.parametrize("path", _SBATCH_PATHS)
+    @pytest.mark.parametrize(
+        ("err", "expected"),
+        [
+            ("Submitted batch job 123", "123"),  # stdout redirected to stderr
+            ("", SbatchIndeterminateError),
+            (_INVALID_PARTITION, SbatchIndeterminateError),  # exit code was lost too
+        ],
+        ids=["id-on-stderr", "nothing", "error-line"],
+    )
+    def test_lost_stdout_is_not_sbatch_never_ran(
+        self, client, tmp_path, path, err, expected
+    ):
+        """A login file discarded stdout (``exec >/dev/null``) but stderr
+        shows sbatch started: only a job id sbatch printed decides."""
+
+        def fake(cmd, *a, **kw):
+            return ("", remote_sbatch_output(cmd, err=err, rc=1)[1], 0)
+
+        if expected is SbatchIndeterminateError:
+            with pytest.raises(SbatchIndeterminateError, match="a job may exist"):
+                self._submit(client, tmp_path, path, Mock(side_effect=fake))
+        else:
+            job = self._submit(client, tmp_path, path, Mock(side_effect=fake))
+            assert job is not None and job.job_id == expected
+
+    @pytest.mark.parametrize("path", _SBATCH_PATHS)
     def test_sbatch_that_never_ran_is_nothing_submitted(self, client, tmp_path, path):
         """No BEGIN marker in a shell that finished: the environment setup
         failed before sbatch, so a caller may retry."""
@@ -1172,7 +1213,7 @@ class TestSbatchInARealShell:
             state["setup"] = setup
             if body is not None:
                 fake = bin_dir / "sbatch"
-                fake.write_text(f"#!/bin/sh\ntouch {ran}\n{body}\n")
+                fake.write_text(f"#!/bin/sh\n: > {ran}\n{body}\n")  # no touch on PATH
                 fake.chmod(0o755)
 
         def run(cmd, *a, **kw):
@@ -1247,6 +1288,50 @@ class TestSbatchInARealShell:
 
         assert self._submit(client, tmp_path, path) is None
         assert not shell.ran.exists()
+
+    @pytest.mark.parametrize("path", _SBATCH_PATHS)
+    @pytest.mark.parametrize(
+        ("setup", "body", "expected"),
+        [
+            # stdout discarded: sbatch ran and queued the job, its id is gone
+            (
+                "exec >/dev/null",
+                "echo 'Submitted batch job 77'",
+                SbatchIndeterminateError,
+            ),
+            (
+                "exec >/dev/null",
+                f"echo '{_INVALID_PARTITION}' >&2; exit 1",
+                SbatchIndeterminateError,
+            ),
+            # both streams discarded: no marker at all, but the shell finished
+            (
+                "exec >/dev/null 2>&1",
+                "echo 'Submitted batch job 77'",
+                SbatchIndeterminateError,
+            ),
+            # stdout sent to stderr: sbatch's own id line still counts
+            ("exec 1>&2", "echo 'Submitted batch job 77'", "77"),
+        ],
+        ids=[
+            "stdout-discarded",
+            "stdout-discarded-rejected",
+            "both-discarded",
+            "stdout-to-stderr",
+        ],
+    )
+    def test_login_file_redirecting_output(
+        self, client, tmp_path, shell, path, setup, body, expected
+    ):
+        shell(body, setup=setup)
+
+        if expected is SbatchIndeterminateError:
+            with pytest.raises(SbatchIndeterminateError, match="a job may exist"):
+                self._submit(client, tmp_path, path)
+        else:
+            job = self._submit(client, tmp_path, path)
+            assert job is not None and job.job_id == expected
+        assert shell.ran.exists()
 
     def test_failed_cd_never_runs_sbatch(self, client, tmp_path, shell):
         shell("echo 'Submitted batch job 77'")
