@@ -14,6 +14,7 @@ from srunx.cli._helpers.snapshot_gc import (
     render_list_table,
     render_plan,
 )
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.snapshot.errors import SnapshotLockTimeoutError
 from srunx.snapshot.gc import list_as_json, slurm_runner
 from srunx.snapshot.inventory import PruneRepoResult, PruneTarget
@@ -54,7 +55,9 @@ def test_slurm_runner_returns_the_clients_runner_or_none() -> None:
     run = slurm_runner(rt)
     assert run is not None
     run("squeue -h")
-    rt.job_ops.run_slurm_command.assert_called_once_with("squeue -h", timeout=300.0)
+    rt.job_ops.run_slurm_command.assert_called_once_with(
+        "squeue -h", timeout=300.0, unset_env_prefixes=QUERY_ENV_PREFIXES
+    )
     rt.job_ops = MagicMock(spec=[])
     assert slurm_runner(rt) is None
 
