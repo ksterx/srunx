@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 
 from srunx.domain.job_ids import is_array_range, try_parse_job_id
 from srunx.slurm.protocols import (
@@ -32,11 +33,20 @@ def _clean(value: str) -> str | None:
     return value or None
 
 
+def _slurm_time(value: str) -> datetime | None:
+    """A SLURM time field: epoch seconds (``SLURM_TIME_FORMAT=%s``, UTC) or
+    the default ISO form in the cluster's local time (naive)."""
+    value = value.strip()
+    if value.isdigit():
+        return datetime.fromtimestamp(int(value), tz=UTC) if int(value) else None
+    return parse_slurm_datetime(value)
+
+
 def squeue_status_snapshot(job_id: str, parts: list[str]) -> JobSnapshot:
     """Build a snapshot from a ``SQUEUE_STATUS_FORMAT`` row (5+ fields)."""
     return JobSnapshot(
         status=parts[1].strip(),
-        started_at=parse_slurm_datetime(parts[2]),
+        started_at=_slurm_time(parts[2]),
         duration_secs=parse_slurm_duration(parts[3]),
         nodelist=_clean(parts[4]),
         reason=_clean(parts[5]) if len(parts) > 5 else None,

@@ -266,18 +266,23 @@ srunx history -j 12345
 ```
 
 `srunx history` lists the jobs srunx submitted. Before showing them it
-refreshes the jobs that are not finished: it asks each cluster with `sacct`,
-one call per 500 jobs, and saves the
-answer, so later runs and the Web UI show the current state. Jobs with a
-notification watch are shown refreshed but saved by the Web poller. When a cluster cannot be reached or
-queried, or `sacct` does not report a job, that row shows `UNKNOWN` and a
+refreshes the jobs that are not finished. It asks each cluster with `squeue`
+first, which shows what the scheduler sees now, and then with `sacct` for the
+jobs `squeue` no longer lists as waiting or running (finished jobs, with their
+end times). Each call covers up to 500 jobs. `sacct` reads the accounting
+database, which can be some seconds behind the scheduler: asked alone, it can
+still call a running job PENDING, or not know a job submitted a moment ago.
+srunx saves the answer, so later runs and the Web UI show the current state.
+Jobs with a notification watch are shown refreshed but saved by the Web
+poller. When a cluster cannot be reached or queried (including a failed
+`squeue`), or neither command reports a job, that row shows `UNKNOWN` and a
 warning on stderr says why; the saved status is left unchanged. An SSH cluster
 that does not answer is given up after its SSH timeouts (see
 [SSH timeouts](#ssh-timeouts)).
 
 ``` bash
 srunx history --no-refresh      # read only srunx's database, no cluster contact
-srunx history --format json     # adds state_source: history / sacct / unavailable / not_found
+srunx history --format json     # adds state_source: history / squeue / sacct / unavailable / not_found
 ```
 
 The Submitted column is your local time with its UTC offset

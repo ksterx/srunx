@@ -53,6 +53,25 @@ class TestParseSqueueStatusRows:
         assert rows == []
         assert unreadable == set()
 
+    def test_epoch_start_time_is_utc(self) -> None:
+        """``SLURM_TIME_FORMAT=%s`` prints ``%S`` as epoch seconds."""
+        unreadable: set[str] = set()
+        ((_, snap),) = parse_squeue_status_rows(
+            "10|RUNNING|1765000000|1:30|n1\n", unreadable=unreadable
+        )
+        assert snap.started_at is not None
+        assert snap.started_at.utcoffset() is not None
+        assert int(snap.started_at.timestamp()) == 1765000000
+        assert snap.duration_secs == 90
+
+    def test_local_start_time_stays_naive(self) -> None:
+        unreadable: set[str] = set()
+        ((_, snap),) = parse_squeue_status_rows(
+            "10|RUNNING|2026-01-01T00:00:00|0:10|n1\n", unreadable=unreadable
+        )
+        assert snap.started_at is not None
+        assert snap.started_at.tzinfo is None
+
 
 class TestParseSacctStatusRows:
     def test_steps_are_skipped(self) -> None:

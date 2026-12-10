@@ -1,13 +1,18 @@
-"""Refresh the state of non-terminal jobs in srunx's history (#257).
+"""Refresh the state of non-terminal jobs in srunx's history (#257, #285).
 
 ``srunx history`` reads srunx's own SQLite, where a job keeps the status
 recorded at submission until something observes it again. Before display,
 the rows that are not terminal are grouped by cluster (``scheduler_key``) and
-each cluster is asked via :func:`srunx.slurm.accounting.query_job_states`
-(batched: one ``sacct`` per 500 jobs). Each query is bounded by its transport:
-over SSH by the cluster's ``connect_timeout`` and ``command_timeout`` (#282),
-locally by the runner's subprocess timeout, and on both by ``timeout`` around
-``sacct`` where the machine has it. What it
+each cluster is asked via :func:`srunx.slurm.state_query.query_job_states`:
+``squeue`` first, because the controller knows the current state of every job
+it still lists, and ``sacct`` only for the jobs ``squeue`` does not list as
+active (finished, or gone from the queue). The accounting database ``sacct``
+reads can lag behind the controller, so asking it about a queued job could
+move a RUNNING job back to PENDING or miss a job submitted seconds ago.
+Both commands are batched (500 ids per call). Each query is bounded by its
+transport: over SSH by the cluster's ``connect_timeout`` and
+``command_timeout`` (#282), locally by the runner's subprocess timeout, and
+on both by ``timeout`` around each command where the machine has it. What it
 reports is stored back into the DB so later reads (and the Web UI) see it,
 with compare-and-set: a row another observer changed since it was read keeps
 (and shows) the stored value (see
@@ -16,14 +21,16 @@ with compare-and-set: a row another observer changed since it was read keeps
 What is shown when the state cannot be learned (never stored):
 
 * the cluster cannot be reached or queried in time (not configured, SSH
-  failure, timeout, ``sacct`` unavailable): every such row is ``UNKNOWN``,
-  with one warning per cluster;
-* ``sacct`` answered but did not report the job, or its rows could not be
-  read (accounting lag right after submission, purged records): the row is ``UNKNOWN`` and the DB keeps the
-  recorded status, with one warning per cluster naming the jobs.
+  failure, timeout, ``squeue`` failed, or ``sacct`` was needed and is
+  unavailable): every such row is ``UNKNOWN``, with one warning per cluster.
+  A failed ``squeue`` is never read as "not in the queue";
+* neither ``squeue`` nor ``sacct`` reported the job, or its rows could not be
+  read (purged records, a cut array row): the row is ``UNKNOWN`` and the DB
+  keeps the recorded status, with one warning per cluster naming the jobs.
 
 Each returned row gets ``state_source``: ``"history"`` (recorded value, not
-refreshed), ``"sacct"`` (refreshed now), ``"unavailable"`` or ``"not_found"``.
+refreshed), ``"squeue"`` or ``"sacct"`` (refreshed now, by that command),
+``"unavailable"`` or ``"not_found"``.
 """
 
 from __future__ import annotations
@@ -37,21 +44,18 @@ from srunx.observability.storage.cli_helpers import (
     record_refreshed_states,
     utc_iso,
 )
-from srunx.slurm.array_state import SEVERITY
-from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
+from srunx.slurm.array_state import TERMINAL_STATES
 
 if TYPE_CHECKING:
-    from srunx.slurm.protocols import JobSnapshot
+    from srunx.slurm.state_query import JobStates
     from srunx.transport import ResolvedTransport
 
 logger = get_logger(__name__)
 
-StateSource = Literal["history", "sacct", "unavailable", "not_found"]
-StateQuery = Callable[[str, list[str]], "dict[str, JobSnapshot]"]
-"""``(scheduler_key, job ids) -> {job id: snapshot}``; raises when the
-cluster could not be asked."""
-
-TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
+StateSource = Literal["history", "squeue", "sacct", "unavailable", "not_found"]
+StateQuery = Callable[[str, list[str]], "JobStates"]
+"""``(scheduler_key, job ids) -> JobStates``; raises when the cluster could
+not be asked."""
 
 _MAX_IDS_IN_WARNING = 10
 
@@ -84,8 +88,8 @@ def refresh_history_rows(
     A row the DB changed between the read and the write (the poller or a CLI
     monitor stored a state meanwhile) keeps that stored state, shown with its
     stored end and duration and ``state_source: "history"``: it may be newer
-    than this ``sacct`` answer. A watched job is shown refreshed but not
-    stored (the poller owns it).
+    than this answer. A watched job is shown refreshed but not stored (the
+    poller owns it).
     """
     out = [{**row, "state_source": "history"} for row in rows]
     pending: dict[str, list[dict[str, Any]]] = {}
@@ -99,7 +103,7 @@ def refresh_history_rows(
         read_status = {str(r["job_id"]): str(r.get("status")) for r in group}
         ids = list(read_status)
         try:
-            states = query(scheduler_key, ids)
+            answer = query(scheduler_key, ids)
         except Exception as exc:  # noqa: BLE001 — contained to this cluster
             warnings.append(
                 f"Could not refresh job states on cluster {label!r}: "
@@ -109,6 +113,7 @@ def refresh_history_rows(
                 _mark_unknown(row, "unavailable")
             continue
 
+        states = answer.states
         kept: dict[str, dict[str, Any]] = {}
         if persist:
             kept = record_refreshed_states(
@@ -132,7 +137,7 @@ def refresh_history_rows(
                 missing.append(jid)
                 continue
             row["status"] = snap.status
-            row["state_source"] = "sacct"
+            row["state_source"] = "squeue" if jid in answer.queued else "sacct"
             if snap.duration_secs is not None:
                 row["duration_seconds"] = snap.duration_secs
             if snap.completed_at is not None:
@@ -143,9 +148,9 @@ def refresh_history_rows(
             if more > 0:
                 shown += f" (+{more} more)"
             warnings.append(
-                f"sacct on cluster {label!r} did not report job(s) {shown}, "
-                "or their rows could not be read; shown as UNKNOWN (the "
-                "recorded status is kept)."
+                f"Neither squeue nor sacct on cluster {label!r} reported "
+                f"job(s) {shown}, or their rows could not be read; shown as "
+                "UNKNOWN (the recorded status is kept)."
             )
 
     return RefreshResult(rows=out, warnings=warnings)
@@ -162,13 +167,11 @@ def _reason(exc: Exception) -> str:
     return f"{text} ({detail})" if detail else text
 
 
-def query_states_via_transport(
-    rt: ResolvedTransport, job_ids: list[str]
-) -> dict[str, JobSnapshot]:
-    """One batched ``sacct`` for *job_ids* on *rt*'s cluster."""
+def query_states_via_transport(rt: ResolvedTransport, job_ids: list[str]) -> JobStates:
+    """Batched ``squeue``, then ``sacct``, for *job_ids* on *rt*'s cluster."""
     from srunx.domain.job_ids import array_task
     from srunx.observability.storage.cli_helpers import recorded_array_ids
-    from srunx.slurm.accounting import query_job_states
+    from srunx.slurm.state_query import query_job_states
     from srunx.transport import slurm_runner_for
 
     recorded = recorded_array_ids(
@@ -194,13 +197,12 @@ def cluster_for_scheduler_key(scheduler_key: str) -> str:
     raise LookupError("no cluster with transport = 'local' is configured")
 
 
-def query_states_by_scheduler_key(
-    scheduler_key: str, job_ids: list[str]
-) -> dict[str, JobSnapshot]:
+def query_states_by_scheduler_key(scheduler_key: str, job_ids: list[str]) -> JobStates:
     """:data:`StateQuery` for the CLI: open the cluster, ask once, close.
 
-    Raises whatever prevents asking (unknown cluster, SSH failure, ``sacct``
-    unavailable); :func:`refresh_history_rows` turns it into a warning.
+    Raises whatever prevents asking (unknown cluster, SSH failure, ``squeue``
+    failed, ``sacct`` unavailable); :func:`refresh_history_rows` turns it
+    into a warning.
     """
     from srunx.transport import open_transport
 
