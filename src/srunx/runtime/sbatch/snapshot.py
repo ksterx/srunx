@@ -13,7 +13,7 @@ from typing import Any, TypedDict
 
 from srunx.common.exceptions import SbatchSubmitError, TransportError
 from srunx.common.logging import get_logger
-from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
+from srunx.runtime.sbatch.errors import SbatchUsageError, sbatch_failure
 from srunx.runtime.sbatch.request import SbatchEvent
 from srunx.runtime.sbatch.resolve import (
     has_clusters_option,
@@ -266,7 +266,7 @@ def submit_via_snapshot(
     except SnapshotValidationError as exc:
         raise SbatchUsageError(str(exc)) from exc
     except (SnapshotError, SbatchSubmitError, TransportError) as exc:
-        raise SbatchSubmissionError(str(exc), exit_code=1) from exc
+        raise sbatch_failure(exc, prefix="") from exc
 
     if hasattr(job, "script_path"):
         job.script_path = script_path

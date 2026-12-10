@@ -113,6 +113,54 @@ def _rt(transport: str = "ssh") -> MagicMock:
     return rt
 
 
+def _snapshot_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: list[str]
+) -> SbatchPlan:
+    """A snapshot plan (built by hand, no git repo) and a fake snapshot
+    service that records the job id each lease is bound to in *bound*."""
+    from dataclasses import replace
+
+    from srunx.snapshot import SnapshotPlan
+
+    script = _script(tmp_path, "#SBATCH --array=1-3\necho\n", "snap.sbatch")
+    sha = "a" * 40
+    snapshot_plan = SnapshotPlan(
+        repo_top=tmp_path,
+        repo_id="repo-123456789abc",
+        sha=sha,
+        script_rel="snap.sbatch",
+        script_text=script.read_text(),
+        cwd_rel=None,
+        warnings=(),
+    )
+    plan = replace(
+        _plan(tmp_path, script=script),
+        snapshot_plan=snapshot_plan,
+        mode="snapshot",
+        route="snapshot",
+        submission=None,
+        sync_required=False,
+    )
+
+    class FakeService:
+        def __init__(self, **_kw: Any) -> None: ...
+
+        @contextmanager
+        def leased_snapshot(self, p: Any) -> Iterator[Any]:
+            handle = MagicMock()
+            handle.prepared.status = "created"
+            handle.prepared.path = "/snap"
+            handle.prepared.script_path = "/snap/snap.sbatch"
+            handle.prepared.submit_cwd = "/snap"
+            handle.prepared.env_vars.return_value = {"SRUNX_CODE_DIR": "/snap"}
+            handle.metadata.return_value = {"snapshot": {"sha": sha}}
+            handle.bind.side_effect = bound.append
+            yield handle
+
+    monkeypatch.setattr("srunx.runtime.sbatch.snapshot.SnapshotService", FakeService)
+    return plan
+
+
 @pytest.fixture
 def rsync(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
     calls: list[tuple[Any, ...]] = []
@@ -348,52 +396,9 @@ class TestSubmitRoutes:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         rt = _rt()
-        script = _script(tmp_path, "#SBATCH --array=1-3\necho\n", "snap.sbatch")
-        plan = _plan(tmp_path, script=script)
-        # Re-plan as a snapshot plan without a git repo: build it by hand.
-        from dataclasses import replace
-
-        from srunx.snapshot import SnapshotPlan
-
-        sha = "a" * 40
-        snapshot_plan = SnapshotPlan(
-            repo_top=tmp_path,
-            repo_id="repo-123456789abc",
-            sha=sha,
-            script_rel="snap.sbatch",
-            script_text=script.read_text(),
-            cwd_rel=None,
-            warnings=(),
-        )
-        plan = replace(
-            plan,
-            snapshot_plan=snapshot_plan,
-            mode="snapshot",
-            route="snapshot",
-            submission=None,
-            sync_required=False,
-        )
-
         bound: list[str] = []
-
-        class FakeService:
-            def __init__(self, **_kw: Any) -> None: ...
-
-            @contextmanager
-            def leased_snapshot(self, p: Any) -> Iterator[Any]:
-                handle = MagicMock()
-                handle.prepared.status = "created"
-                handle.prepared.path = "/snap"
-                handle.prepared.script_path = "/snap/snap.sbatch"
-                handle.prepared.submit_cwd = "/snap"
-                handle.prepared.env_vars.return_value = {"SRUNX_CODE_DIR": "/snap"}
-                handle.metadata.return_value = {"snapshot": {"sha": sha}}
-                handle.bind.side_effect = bound.append
-                yield handle
-
-        monkeypatch.setattr(
-            "srunx.runtime.sbatch.snapshot.SnapshotService", FakeService
-        )
+        plan = _snapshot_plan(tmp_path, monkeypatch, bound)
+        sha = "a" * 40
         events: list[SbatchEvent] = []
         result = submit_sbatch(plan, rt, on_event=events.append)
 
@@ -485,6 +490,28 @@ class TestSubmitErrors:
             submit_sbatch(_plan(tmp_path, script=_script(tmp_path / "proj")), rt)
         assert exc_info.value.__cause__ is cause
         assert "a job may exist" in str(exc_info.value)
+        # exit 1 like the other routes, not the in-place route's usual 2
+        # (a parameter error): nothing about the request was wrong.
+        assert exc_info.value.exit_code == 1
+
+    def test_snapshot_with_unknown_outcome_says_a_job_may_exist(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        cause = SbatchIndeterminateError("sbatch was killed by signal 9")
+        rt = _rt()
+        rt.job_ops.submit_remote_sbatch.side_effect = cause
+        bound: list[str] = []
+        plan = _snapshot_plan(tmp_path, monkeypatch, bound)
+        with pytest.raises(SbatchSubmissionError) as exc_info:
+            submit_sbatch(plan, rt)
+        assert exc_info.value.__cause__ is cause
+        assert exc_info.value.exit_code == 1
+        assert "a job may exist; check `srunx squeue` before submitting again" in str(
+            exc_info.value
+        )
+        assert bound == []
 
     def test_sync_aborted_keeps_its_message_and_exits_2(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
