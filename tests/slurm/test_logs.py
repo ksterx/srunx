@@ -1459,7 +1459,7 @@ def _as_sent(argv: Sequence[str]) -> str:
     """The string a login shell receives for *argv* (see execute_slurm_command)."""
     import shlex
 
-    inner = 'export PATH=/opt/slurm/bin:"$PATH"; ' + shlex.join(argv)
+    inner = '{ export PATH=/opt/slurm/bin:"$PATH" || true; } && ' + shlex.join(argv)
     return "bash -l -c " + shlex.quote("true && " + inner)
 
 
