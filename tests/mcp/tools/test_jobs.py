@@ -1279,6 +1279,10 @@ class TestGetJobLogsBounded:
             r = get_job_logs(job_id="55", cluster="prod", offset=3)
             first = get_job_logs(job_id="55", cluster="prod")
             only_err = get_job_logs(job_id="55", cluster="prod", stream="stderr")
+            # The offset of a stream not asked for plays no part.
+            only_err_out_at_3 = get_job_logs(
+                job_id="55", cluster="prod", stream="stderr", offset=3
+            )
         assert r["stdout"]["content"] == "def"
         assert r["stderr"]["content"] == lines
         assert r["stderr"]["next_offset"] == len(lines)
@@ -1286,6 +1290,7 @@ class TestGetJobLogsBounded:
         tail = "".join(f"e{i}\n" for i in range(100, 300))
         assert first["stderr"]["content"] == tail
         assert only_err["stderr"]["content"] == tail
+        assert only_err_out_at_3["stderr"]["content"] == tail
 
     def test_empty_file_flagged(self, tmp_path):
         out, err = tmp_path / "o.out", tmp_path / "o.err"
