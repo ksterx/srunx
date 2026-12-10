@@ -266,18 +266,30 @@ srunx history -j 12345
 ```
 
 `srunx history` lists the jobs srunx submitted. Before showing them it
-refreshes the jobs that are not finished: it asks each cluster with `sacct`,
-one call per 500 jobs, and saves the
-answer, so later runs and the Web UI show the current state. Jobs with a
-notification watch are shown refreshed but saved by the Web poller. When a cluster cannot be reached or
-queried, or `sacct` does not report a job, that row shows `UNKNOWN` and a
-warning on stderr says why; the saved status is left unchanged. An SSH cluster
-that does not answer is given up after its SSH timeouts (see
-[SSH timeouts](#ssh-timeouts)).
+refreshes the jobs that are not finished. It asks each cluster with `squeue`
+first, which shows what the scheduler sees now, and then with `sacct` for the
+jobs `squeue` no longer lists as waiting or running (finished jobs, with their
+end times). Each call covers up to 500 jobs. `sacct` reads the accounting
+database, which can be some seconds behind the scheduler: asked alone, it can
+still call a running job PENDING, or not know a job submitted a moment ago.
+srunx saves the answer, so later runs and the Web UI show the current state.
+Jobs with a notification watch are shown refreshed but saved by the Web
+poller. `squeue` lists every job that has not finished, so when it no longer
+lists a job that `sacct` still calls pending or running, the job has ended and
+the accounting database has not recorded it yet: srunx shows that row as
+`UNKNOWN` and keeps the saved status. When a cluster cannot be reached or
+queried (including a failed `squeue`), or neither command reports a job, that
+row also shows `UNKNOWN`. When only `sacct` fails, the jobs `squeue` lists are
+still shown and the others show `UNKNOWN`. Each case prints a warning on stderr
+that says why, and the saved status is left unchanged. An SSH cluster that
+does not answer is given up after its SSH timeouts (see
+[SSH timeouts](#ssh-timeouts)). Both commands run without any `SQUEUE_*` /
+`SACCT_*` variables from your environment or login profile, since those would
+change which jobs they list.
 
 ``` bash
 srunx history --no-refresh      # read only srunx's database, no cluster contact
-srunx history --format json     # adds state_source: history / sacct / unavailable / not_found
+srunx history --format json     # adds state_source: history / squeue / sacct / unavailable / accounting_behind / not_found
 ```
 
 The Submitted column is your local time with its UTC offset
@@ -605,11 +617,56 @@ in srunx's history: exactly one match selects its cluster (the banner says
 `via job history`); no match, or matches on several clusters, is an error asking
 for `--cluster`.
 
-`srunx tail` also finds logs of finished jobs, which Slurm no longer reports
-through `scontrol` / `squeue`: it asks accounting (`sacct`) for the job's
-`StdOut` / `StdErr` where the Slurm version provides them, and otherwise looks
-for a file named after the job ID under the job's `WorkDir` (this covers
-`--output=logs/%x_%j.log`-style relative paths).
+`srunx tail` finds a job's log the same way on local and SSH clusters (the
+Web UI log view, MCP `get_job_logs` and `flow run` failure output use the same
+lookup). It tries, in order:
+
+1.  `scontrol show job` and `squeue` for a job Slurm still knows;
+2.  accounting (`sacct`) for a finished job: its `StdOut` / `StdErr` where the
+    Slurm version provides them;
+3.  a file named after the job ID under the job's `WorkDir`, to depth 3 (this
+    covers `--output=logs/%x_%j.log`-style relative paths);
+4.  a file-name search (`slurm-<id>.out`, `*_<id>.log`, ...) in an absolute
+    `$SLURM_LOG_DIR`, then the current directory (local cluster) or your home
+    directory to depth 3 (SSH cluster). `/tmp` is not one of these
+    directories. With `--name`, a file named `<name>_<id>.log` / `.out` is
+    preferred for stdout; stderr then comes only from a match in the same
+    directory, such as `slurm-<id>.err`.
+
+The two searches (steps 3 and 4) accept only regular files you own, under the
+directory searched and without control characters in their path, so a file
+someone else put in a shared working directory or in `/tmp` is never shown. A
+symlinked search directory is followed; symlinks below it are not. Each read
+of a file found this way, including later reads of `--follow`, checks again
+that it is still a regular file you own and not a symlink; if someone replaced
+it, the read fails and the log is looked up again. On an SSH cluster this
+check runs just before the file is opened, so a file swapped in that short gap
+is not caught; doing so needs write access to the log's directory. Paths that
+Slurm itself reports (steps 1 and 2) are used as they are.
+
+`%A`, `%a`, `%j`, `%x` and `%u` in the log path are expanded, so array tasks
+such as `srunx tail 123_4` work. For an array's own id (`srunx tail 123`)
+srunx shows the log of its started task with the lowest id; when no task has
+started it says so and asks for `123_<task>`. For a task that is still
+pending (`srunx tail 123_4` while Slurm lists task 4 as pending), the lookup
+stops with `task 123_4 has not started` and no directory is searched. When no
+log is found, `srunx tail` prints one
+`No log found for job <id> (tried: ...)` line and exits 1; when the log exists
+but cannot be read (the job is still pending, permission denied, or the file
+is a symlink on a local cluster) it prints the reason and exits 1. When the
+cluster cannot be reached it reports the connection error and exits 1.
+
+`srunx tail --follow` polls every `--interval` seconds (default 2). When the
+log becomes shorter than what was already shown (a requeued job rewrote it),
+also while it was being read, a notice is printed and the log is shown again
+from its start (from its last lines when that happens during the first read).
+Like `tail -f`, srunx notices a rewrite only by the smaller size: a log that
+was rewritten and has grown past the shown part again before the next poll is
+not noticed. On a local cluster it stops once the job has
+finished; over SSH it keeps polling until Ctrl+C, like `tail -f`.
+
+Over SSH the log lookup and reads also work when your login shell on the
+cluster is csh or tcsh.
 
 ## Configuration
 

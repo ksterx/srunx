@@ -76,9 +76,66 @@ class TestRunSlurmCmd:
             "squeue --jobs 1", job_env_vars={"SLURM_BITSTR_LEN": "0"}, timeout=None
         )
 
+    def test_unset_prefixes_go_to_the_environment_setup(self) -> None:
+        client = fake_client(stdout="ok\n")
+        _run_slurm_cmd(
+            client,
+            "squeue --jobs 1",
+            env={"SLURM_BITSTR_LEN": "0"},
+            unset_env_prefixes=("SQUEUE_", "SACCT_"),
+        )
+        client._client.slurm.execute_slurm_command.assert_called_once_with(
+            "squeue --jobs 1",
+            job_env_vars={"SLURM_BITSTR_LEN": "0"},
+            unset_env_prefixes=("SQUEUE_", "SACCT_"),
+            timeout=None,
+        )
+
     def test_without_env_the_command_is_sent_alone(self) -> None:
         client = fake_client(stdout="ok\n")
         _run_slurm_cmd(client, "squeue --jobs 1")
         client._client.slurm.execute_slurm_command.assert_called_once_with(
             "squeue --jobs 1", timeout=None
         )
+
+
+class TestSshTransportErrors:
+    """paramiko / socket failures leave as TransportError subclasses (#272)."""
+
+    @pytest.mark.parametrize(
+        ("raised", "expected"),
+        [
+            ("auth", "TransportAuthError"),
+            ("channel", "TransportConnectionError"),
+            ("eof", "TransportConnectionError"),
+            ("oserror", "TransportConnectionError"),
+            ("timeout", "TransportTimeoutError"),
+        ],
+    )
+    def test_mapping(self, raised: str, expected: str) -> None:
+        import paramiko
+
+        from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
+
+        exc = {
+            "auth": paramiko.AuthenticationException("denied"),
+            "channel": paramiko.ChannelException(2, "Connect failed"),
+            "eof": EOFError(),
+            "oserror": ConnectionResetError("reset"),
+            "timeout": TimeoutError("slow"),
+        }[raised]
+        with pytest.raises(Exception) as info:
+            with ssh_transport_errors():
+                raise exc
+        assert type(info.value).__name__ == expected
+        assert info.value.__cause__ is exc
+
+    def test_transport_and_other_errors_pass_unchanged(self) -> None:
+        from srunx.common.exceptions import TransportTimeoutError
+        from srunx.slurm.clients._ssh_helpers import ssh_transport_errors
+
+        for exc in (TransportTimeoutError("t"), ValueError("v")):
+            with pytest.raises(type(exc)) as info:
+                with ssh_transport_errors():
+                    raise exc
+            assert info.value is exc

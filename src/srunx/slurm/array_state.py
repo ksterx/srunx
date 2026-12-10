@@ -41,10 +41,12 @@ SEVERITY: tuple[str, ...] = (
     "COMPLETED",
 )
 
-_TERMINAL: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
-_PENDING_LIKE: frozenset[str] = frozenset(
+TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
+PENDING_STATES: frozenset[str] = frozenset(
     {"PENDING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}
 )
+"""States of a job that waits to (re)start: squeue's ``%S`` is then an
+expected start time, and an array with only such rows is ``PENDING``."""
 
 Row = tuple[str, JobSnapshot]
 
@@ -69,9 +71,9 @@ def aggregate_parent_state(
     """
     rows = [*active, *(accounting or [])]
 
-    live = [r for r in rows if r.status not in _TERMINAL]
+    live = [r for r in rows if r.status not in TERMINAL_STATES]
     if live:
-        running = [r for r in live if r.status not in _PENDING_LIKE]
+        running = [r for r in live if r.status not in PENDING_STATES]
         starts = [r.started_at for r in running if r.started_at is not None]
         return JobSnapshot(
             status="RUNNING" if running else "PENDING",
@@ -149,7 +151,7 @@ def resolve_queue_by_ids(
         if array_task(jid) is None:
             kids = _children(squeue_rows, jid)
             if kids or jid in recorded_arrays:
-                if any(k.status not in _TERMINAL for k in kids):
+                if any(k.status not in TERMINAL_STATES for k in kids):
                     live = aggregate_parent_state(active=kids, accounting=None)
                     if live is not None:
                         results[jid] = live

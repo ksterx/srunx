@@ -419,3 +419,315 @@ class TestSingleCancel:
         with pytest.raises(ValueError):
             adapter.cancel(bad)
         assert commands == []
+
+
+# --- job logs (#272) ------------------------------------------------------
+
+_SLURM = {"scontrol", "squeue", "sacct"}
+
+
+class _Cluster:
+    """Stands in for ``run_slurm_command``.
+
+    SLURM commands get the answer of ``slurm(argv)`` (``None``: the command
+    fails); file commands (the search, ``$HOME`` and read scripts) really run
+    here with ``HOME`` set to *home*, after the same ``shlex`` round trip as
+    over SSH. *banner* is put in front of every stdout, as a login shell that
+    prints on stdout does.
+    """
+
+    def __init__(
+        self, slurm=None, *, home: str = "/nonexistent-home", banner: str = ""
+    ) -> None:
+        self.slurm = slurm or (lambda argv: None)
+        self.home = home
+        self.banner = banner
+        self.calls: list[tuple[list[str], float | None]] = []
+
+    def __call__(self, cmd: str, *, timeout: float | None = None):
+        import os
+        import shlex
+        import subprocess
+
+        argv = shlex.split(cmd)
+        self.calls.append((argv, timeout))
+        if argv[0] in _SLURM:
+            out, err, rc = self.slurm(argv) or ("", "", 1)
+        else:
+            p = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "HOME": self.home},
+            )
+            out, err = p.communicate()
+            rc = p.returncode
+        return self.banner + out, err, rc
+
+    @staticmethod
+    def kind(argv: list[str]) -> str:
+        """``find`` / ``home`` / ``read`` for srunx's scripts, else the binary."""
+        from srunx.slurm.logs import _FIND_SCRIPT, _HOME_SCRIPT, _READ_SCRIPT
+
+        scripts = {_FIND_SCRIPT: "find", _HOME_SCRIPT: "home", _READ_SCRIPT: "read"}
+        if argv[:2] == ["sh", "-c"]:
+            return scripts.get(argv[2], "sh")
+        return argv[0]
+
+    def ran(self, name: str) -> list[list[str]]:
+        return [argv for argv, _ in self.calls if self.kind(argv) == name]
+
+
+def _scontrol(stdout: str, stderr: str | None = None, *, extra: str = ""):
+    text = (
+        f"JobId=55 JobName=train{extra}\n   UserId=alice(1000) GroupId=g(1)\n"
+        f"   WorkDir=/w\n   StdErr={stderr or stdout}\n   StdOut={stdout}\n"
+    )
+    return lambda argv: (text, "", 0) if argv[0] == "scontrol" else None
+
+
+def _log_adapter(monkeypatch, cluster: _Cluster) -> SlurmSSHClient:
+    client = SlurmSSHClient(hostname="h", username="me")
+    monkeypatch.setattr(client, "run_slurm_command", cluster)
+    return client
+
+
+class TestJobLogs:
+    def test_scontrol_paths_then_only_new_bytes(self, monkeypatch, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("epoch 1\n")
+        err.write_text("warn\n")
+        client = _log_adapter(monkeypatch, _Cluster(_scontrol(str(out), str(err))))
+        assert client.get_job_output("55") == ("epoch 1\n", "warn\n", 8, 5)
+        with out.open("a") as f:
+            f.write("epoch 2\n")
+        assert client.get_job_output("55", stdout_offset=8, stderr_offset=5) == (
+            "epoch 2\n",
+            "",
+            16,
+            5,
+        )
+
+    def test_array_task_log_with_a_and_a_pattern(self, monkeypatch, tmp_path):
+        (tmp_path / "slurm-123_4.out").write_text("task four\n")
+
+        def slurm(argv):
+            if argv[0] == "scontrol":
+                assert argv[-1] == "123_4"
+                return (
+                    "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobName=arr\n"
+                    f"   WorkDir={tmp_path}\n"
+                    f"   StdErr={tmp_path}/slurm-%A_%a.out\n"
+                    f"   StdOut={tmp_path}/slurm-%A_%a.out\n",
+                    "",
+                    0,
+                )
+            return None
+
+        client = _log_adapter(monkeypatch, _Cluster(slurm))
+        chunk = client.tail_log_incremental("123_4", last_n=10)
+        assert (chunk.stdout, chunk.stderr) == ("task four\n", "")
+        assert chunk.stdout_offset == len("task four\n")
+
+    def test_finished_job_from_sacct(self, monkeypatch, tmp_path):
+        (tmp_path / "logs").mkdir()
+        (tmp_path / "logs" / "train_77.out").write_text("done\n")
+
+        def slurm(argv):
+            if argv[0] == "sacct" and "StdOut" in argv[-1]:
+                return f"77|77|logs/%x_%j.out||{tmp_path}|train|alice\n", "", 0
+            return None
+
+        client = _log_adapter(monkeypatch, _Cluster(slurm))
+        assert client.get_job_output("77") == ("done\n", "", 5, 0)
+
+    def test_workdir_search_uses_the_long_timeout(self, monkeypatch, tmp_path):
+        (tmp_path / "logs").mkdir()
+        (tmp_path / "logs" / "trial_51053.log").write_text("hello\n")
+
+        def slurm(argv):
+            if argv[0] == "sacct" and "StdOut" not in argv[-1]:
+                return f"51053|51053|{tmp_path}|trial|alice\n", "", 0
+            return None
+
+        cluster = _Cluster(slurm)
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("51053")[0] == "hello\n"
+        timeouts = {cluster.kind(argv): t for argv, t in cluster.calls}
+        assert timeouts["find"] == client.long_command_timeout
+        assert timeouts["scontrol"] is None
+        assert timeouts["sacct"] is None
+
+    def test_empty_file_is_empty_without_a_search(self, monkeypatch, tmp_path):
+        log = tmp_path / "job.log"
+        log.write_text("")
+        cluster = _Cluster(_scontrol(str(log)))
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("55", last_n=10) == ("", "", 0, 0)
+        assert cluster.ran("find") == []
+
+    def test_no_log_raises_not_found_after_searching_home(self, monkeypatch, tmp_path):
+        from srunx.slurm.logs import LogNotFoundError
+
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        cluster = _Cluster(home=str(tmp_path))
+        client = _log_adapter(monkeypatch, cluster)
+        with pytest.raises(LogNotFoundError) as info:
+            client.get_job_output("55")
+        assert info.value.tried[-1] == f"pattern: no match in {tmp_path}"
+        assert [a[5:8] for a in cluster.ran("find")] == [
+            [str(tmp_path), "-maxdepth", "3"]
+        ]
+
+    def test_login_shell_output_is_not_log_content(self, monkeypatch, tmp_path):
+        """A profile printing on stdout must not break reads or lookups (#272)."""
+        out = tmp_path / "o.out"
+        out.write_text("epoch 1\n")
+        banner = "Last login: today\nsrunx-log-0 5 0 5 0\n/etc/hosts\n"
+        cluster = _Cluster(_scontrol(str(out)), home=str(tmp_path), banner=banner)
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("55") == ("epoch 1\n", "", 8, 0)
+        assert client.get_job_output("55", last_n=1) == ("epoch 1\n", "", 8, 0)
+        with out.open("a") as f:
+            f.write("epoch 2\n")
+        assert client.get_job_output("55", stdout_offset=8)[:3] == ("epoch 2\n", "", 16)
+        # One command per read: measuring and reading are one script.
+        assert len(cluster.ran("read")) == 3
+
+        (tmp_path / "x_77.log").write_text("found\n")
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        cluster = _Cluster(home=str(tmp_path), banner=banner)
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("77")[0] == "found\n"
+
+    def test_rewritten_log_is_read_from_the_start(self, monkeypatch, tmp_path):
+        out = tmp_path / "o.out"
+        out.write_text("A" * 100)
+        client = _log_adapter(monkeypatch, _Cluster(_scontrol(str(out))))
+        out.write_text("again\n")
+        chunk = client.tail_log_incremental("55", 100, 0)
+        assert (chunk.stdout, chunk.stdout_offset, chunk.restarted) == (
+            "again\n",
+            6,
+            True,
+        )
+
+    def test_home_search_finds_the_newest_match(self, monkeypatch, tmp_path):
+        import os
+
+        (tmp_path / "a").mkdir()
+        old, new = tmp_path / "a" / "x_55.log", tmp_path / "y_55.log"
+        old.write_text("old\n")
+        new.write_text("new\n")
+        os.utime(old, (1, 1))
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        client = _log_adapter(monkeypatch, _Cluster(home=str(tmp_path)))
+        assert client.get_job_output("55")[0] == "new\n"
+
+    def test_known_path_that_cannot_be_read_raises(self, monkeypatch, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError
+
+        cluster = _Cluster(_scontrol(str(tmp_path / "pending.out")))
+        client = _log_adapter(monkeypatch, cluster)
+        with pytest.raises(LogUnreadableError):
+            client.get_job_output("55")
+
+    @pytest.mark.parametrize(
+        "raised, expected",
+        [
+            ("ssh", "TransportConnectionError"),
+            ("timeout", "TransportTimeoutError"),
+            ("auth", "TransportAuthError"),
+        ],
+    )
+    def test_ssh_failure_is_a_transport_error_not_a_missing_log(
+        self, monkeypatch, raised, expected
+    ):
+        import paramiko
+
+        from srunx.common import exceptions
+
+        errors = {
+            "ssh": paramiko.SSHException("session not active"),
+            "timeout": TimeoutError("no output"),
+            "auth": paramiko.AuthenticationException("denied"),
+        }
+        calls: list[str] = []
+
+        def down(cmd: str, *, timeout: float | None = None):
+            calls.append(cmd)
+            raise errors[raised]
+
+        client = SlurmSSHClient(hostname="h", username="me")
+        monkeypatch.setattr(client, "run_slurm_command", down)
+        with pytest.raises(getattr(exceptions, expected)):
+            client.get_job_output("55")
+        assert len(calls) == 1
+
+    def test_unreachable_cluster_is_tried_once(self, monkeypatch):
+        from srunx.common.exceptions import TransportConnectionError
+
+        client, attempts = _unreachable_client(monkeypatch)
+        with pytest.raises(TransportConnectionError):
+            client.tail_log_incremental("55")
+        assert len(attempts) == 1
+
+    def test_location_cached_only_for_offsets_above_zero(self, monkeypatch, tmp_path):
+        out = tmp_path / "o.out"
+        out.write_text("abc\n")
+        cluster = _Cluster(_scontrol(str(out)))
+        client = _log_adapter(monkeypatch, cluster)
+        client.get_job_output("55")
+        client.get_job_output("55", stdout_offset=4)
+        assert len(cluster.ran("scontrol")) == 1
+        client.get_job_output("55")
+        assert len(cluster.ran("scontrol")) == 2
+
+    def test_cached_location_refreshed_after_unreadable_read(
+        self, monkeypatch, tmp_path
+    ):
+        first, moved = tmp_path / "a.out", tmp_path / "b.out"
+        first.write_text("1234")
+        answer = {"path": str(first)}
+        cluster = _Cluster(lambda argv: _scontrol(answer["path"])(argv))
+        client = _log_adapter(monkeypatch, cluster)
+        assert client.get_job_output("55")[2] == 4
+        first.unlink()
+        moved.write_text("1234more")
+        answer["path"] = str(moved)
+        assert client.get_job_output("55", stdout_offset=4)[:3] == ("more", "", 8)
+        assert len(cluster.ran("scontrol")) == 2
+
+    def test_tail_passes_the_job_name_to_the_search(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        (tmp_path / "train_55.log").write_text("named\n")
+        cluster = _Cluster(home=str(tmp_path))
+        client = _log_adapter(monkeypatch, cluster)
+        chunk = client.tail_log_incremental("55", job_name="train")
+        assert chunk.stdout == "named\n"
+        (find,) = cluster.ran("find")
+        assert "train_55.log" in find
+
+    def test_detailed_output_for_the_workflow_runner(self, monkeypatch, tmp_path):
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("out\n")
+        err.write_text("err\n")
+        client = _log_adapter(monkeypatch, _Cluster(_scontrol(str(out), str(err))))
+        info = client.get_job_output_detailed("55", "train")
+        assert info["found_files"] == [str(out), str(err)]
+        assert info["primary_log"] == str(out)
+        assert (info["output"], info["error"]) == ("out\n", "err\n")
+        skipped = client.get_job_output_detailed("55", skip_content=True)
+        assert (skipped["output"], skipped["error"]) == ("", "")
+
+    def test_detailed_output_lists_what_was_tried(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        client = _log_adapter(monkeypatch, _Cluster(home=str(tmp_path)))
+        info = client.get_job_output_detailed("55")
+        assert info["found_files"] == []
+        assert info["primary_log"] is None
+        searched = info["searched_dirs"]
+        assert isinstance(searched, list)
+        assert searched[-1] == f"pattern: no match in {tmp_path}"
+        assert not any("/tmp " in s or s.endswith("/tmp") for s in searched)

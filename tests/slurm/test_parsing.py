@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
+from srunx.common import slurm_env
+from srunx.slurm import parsing
 from srunx.slurm.parsing import (
-    FULL_ARRAY_ENV,
     parse_sacct_status_rows,
     parse_squeue_status_rows,
 )
@@ -14,8 +17,11 @@ SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
 SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
 
 
-def test_full_array_env_prints_whole_task_expressions() -> None:
-    assert dict(FULL_ARRAY_ENV) == {"SLURM_BITSTR_LEN": "0"}
+def test_query_environment_is_re_exported_from_common() -> None:
+    """Defined in the common layer so ``srunx.ssh`` can use it too."""
+    assert parsing.FULL_ARRAY_ENV is slurm_env.FULL_ARRAY_ENV
+    assert parsing.QUERY_ENV_PREFIXES is slurm_env.QUERY_ENV_PREFIXES
+    assert parsing.query_env is slurm_env.query_env
 
 
 class TestParseSqueueStatusRows:
@@ -52,6 +58,35 @@ class TestParseSqueueStatusRows:
         )
         assert rows == []
         assert unreadable == set()
+
+    def test_epoch_start_time_is_utc(self) -> None:
+        """``SLURM_TIME_FORMAT=%s`` prints ``%S`` as epoch seconds."""
+        unreadable: set[str] = set()
+        ((_, snap),) = parse_squeue_status_rows(
+            "10|RUNNING|1765000000|1:30|n1\n", unreadable=unreadable
+        )
+        assert snap.started_at is not None
+        assert snap.started_at.utcoffset() is not None
+        assert int(snap.started_at.timestamp()) == 1765000000
+        assert snap.duration_secs == 90
+
+    @pytest.mark.parametrize("value", ["20251206054640", "9" * 30])
+    def test_digits_that_are_no_epoch_time_are_no_start(self, value: str) -> None:
+        """A user ``SLURM_TIME_FORMAT`` such as ``%Y%m%d%H%M%S`` (login
+        profile over SSH) prints digits that are out of range as epoch."""
+        unreadable: set[str] = set()
+        ((_, snap),) = parse_squeue_status_rows(
+            f"10|RUNNING|{value}|1:30|n1\n", unreadable=unreadable
+        )
+        assert snap.started_at is None
+
+    def test_local_start_time_stays_naive(self) -> None:
+        unreadable: set[str] = set()
+        ((_, snap),) = parse_squeue_status_rows(
+            "10|RUNNING|2026-01-01T00:00:00|0:10|n1\n", unreadable=unreadable
+        )
+        assert snap.started_at is not None
+        assert snap.started_at.tzinfo is None
 
 
 class TestParseSacctStatusRows:

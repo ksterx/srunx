@@ -2,9 +2,9 @@
 
 ``job_history`` reads srunx's own SQLite (only jobs srunx submitted) scoped to
 the explicit cluster's scheduler key and, unless ``refresh=False``, refreshes
-non-terminal states from that cluster only (batched: one ``sacct`` per 500
-jobs); a state it
-cannot learn is ``UNKNOWN`` with a warning. ``sacct`` asks the cluster's
+non-terminal states from that cluster only (``squeue`` first, ``sacct`` for
+the jobs no longer queued; 500 ids per call); a state it cannot learn is
+``UNKNOWN`` with a warning. ``sacct`` asks the cluster's
 accounting database; when that cannot answer (denied, no slurmdbd, non-zero
 exit) the result is an ``unavailable`` error, never an empty success.
 """
@@ -30,7 +30,7 @@ from srunx.slurm.accounting import (
     fetch_sacct_rows_ssh,
     filter_out_steps,
 )
-from srunx.slurm.protocols import JobSnapshot
+from srunx.slurm.state_query import JobStates
 from srunx.transport.registry import peek_scheduler_key
 
 
@@ -58,15 +58,20 @@ def job_history(
     ``sbatch`` on the cluster) are not listed, use ``sacct`` for those.
 
     With ``refresh`` (default) the jobs whose recorded status is not
-    terminal are looked up on ``cluster`` (batched: one ``sacct`` per 500
-    jobs, at most 30 s; while an earlier query to the cluster that timed
-    out is still running none is started) and the result is stored, except for a row that
-    changed meanwhile (the stored row is shown) or a job with an open watch
-    (shown refreshed, stored by the poller). A row whose state could not be learned (cluster
-    unreachable, ``sacct`` unavailable, job not reported) has ``status:
-    "UNKNOWN"`` (not stored) and the reason is in ``warnings``. Every row
-    carries ``state_source``: ``"history"`` (recorded value), ``"sacct"``
-    (refreshed now), ``"unavailable"`` or ``"not_found"``. With
+    terminal are looked up on ``cluster``: ``squeue`` first (the controller's
+    current view), then ``sacct`` for the jobs it does not list as active
+    (finished or gone from the queue), 500 ids per call, each call bounded
+    by the cluster's SSH timeouts. The result is stored, except for a row
+    that changed meanwhile (the stored row is shown) or a job with an open
+    watch (shown refreshed, stored by the poller). A row whose state could
+    not be learned (cluster unreachable, ``squeue`` failed, ``sacct``
+    needed but unavailable, job reported by neither, or gone from
+    ``squeue`` while ``sacct`` has not recorded its end yet) has ``status:
+    "UNKNOWN"`` (not stored) and the reason is in ``warnings``; when only
+    ``sacct`` failed, the jobs ``squeue`` lists are still answered. Every
+    row carries ``state_source``: ``"history"`` (recorded value),
+    ``"squeue"`` or ``"sacct"`` (refreshed now, by that command),
+    ``"unavailable"``, ``"accounting_behind"`` or ``"not_found"``. With
     ``refresh=False`` the tool is a pure database read.
 
     Times are the stored ISO 8601 strings: UTC (``Z``) for submission times
@@ -93,7 +98,7 @@ def job_history(
         warnings: list[str] = []
         if refresh:
 
-            def query(key: str, ids: list[str]) -> dict[str, JobSnapshot]:
+            def query(key: str, ids: list[str]) -> JobStates:
                 if key != scheduler_key:
                     raise ValueError(f"row from {key!r}, not {scheduler_key!r}")
                 with mcp_transport(cluster) as rt:

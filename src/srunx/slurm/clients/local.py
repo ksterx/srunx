@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import glob
 import os
 import re
 import shutil
@@ -31,6 +30,12 @@ from srunx.domain.job_ids import (
 )
 from srunx.runtime.lifecycle import JobLifecycleSink, NoOpSink
 from srunx.runtime.rendering import render_job_script, render_shell_job_script
+from srunx.slurm.logs import (
+    LocationCache,
+    default_search_dirs,
+    job_log_details,
+    read_job_logs,
+)
 from srunx.slurm.parsing import GPU_TRES_RE
 from srunx.slurm.scancel import (
     ScancelResult,
@@ -48,6 +53,37 @@ if TYPE_CHECKING:
     from srunx.slurm.protocols import JobSnapshot, LogChunk
 
 logger = get_logger(__name__)
+
+_LOCAL_COMMAND_TIMEOUT = 60.0
+
+
+def run_local_argv(argv: Sequence[str]) -> tuple[str, str, int]:
+    """Run *argv* on this machine without a shell; ``(stdout, stderr, exit code)``.
+
+    The argv runner of the local transport (see
+    :func:`srunx.transport.registry.slurm_runner_for` and
+    :mod:`srunx.slurm.logs`): a path inside it is never interpreted. A
+    command that cannot be started is exit code 127, one still running after
+    60 s is killed and exit code 124; neither raises.
+    """
+    # Popen rather than subprocess.run so the child is killed on timeout.
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        return "", str(exc), 127
+    try:
+        out, err = proc.communicate(timeout=_LOCAL_COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return "", f"{argv[0]} timed out", 124
+    return out, err, proc.returncode
 
 
 def _sbatch_invocation(
@@ -119,6 +155,8 @@ class LocalClient:
         """
         self.default_template = default_template or self._get_default_template()
         self._sink: JobLifecycleSink = sink if sink is not None else NoOpSink()
+        # Log locations found for follow polls (see tail_log_incremental).
+        self._log_locations = LocationCache()
 
     def submit(
         self,
@@ -363,101 +401,46 @@ class LocalClient:
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
+        job_name: str | None = None,
     ) -> LogChunk:
         """Return new log content since the given byte offsets.
 
-        Reads local log files using ``open`` + ``seek`` instead of a
-        subprocess ``tail``, so the Protocol contract (pure, no side
-        effects, no stdout writes) is honoured. If the log file does not
-        yet exist (e.g. the job is still PENDING), returns an empty chunk
-        with the offsets unchanged — callers should treat a missing file
-        as "no new data" rather than a hard error.
+        The log is found by :func:`srunx.slurm.logs.read_job_logs` (scontrol,
+        squeue, sacct, WorkDir, then ``$SLURM_LOG_DIR`` and the current
+        directory) and read in this process with ``O_NOFOLLOW``, so a
+        symlinked log is refused. Pure: no stdout writes, no blocking.
 
-        ``last_n`` is honoured on the initial read (both offsets 0):
-        we still read the full file from disk (it's local, no network
-        cost), then slice to the last N lines and set the offset to
-        file size. This keeps the Protocol symmetric with the SSH
-        implementation's optimization.
+        ``last_n`` is honoured on the initial read (both offsets 0): only
+        the last N lines are returned (at most 16 MiB) and the offsets point
+        at the end of the file. A call with an offset above 0 reuses the
+        location found by the previous call for this job; a log shorter than
+        its offset is read from the start and ``restarted`` is set.
+
+        Raises:
+            LogNotFoundError: No log path could be found.
+            LogUnreadableError: A path is known but no stream could be read
+                (the job is still pending, permission denied, a symlink).
         """
         from srunx.slurm.protocols import LogChunk
 
-        stdout_path, stderr_path = self._find_log_paths(job_id)
-        stdout_content, new_stdout_offset = self._read_file_from_offset(
-            stdout_path, stdout_offset, last_n=last_n
+        chunk = read_job_logs(
+            job_id,
+            run_local_argv,
+            local=True,
+            job_name=job_name,
+            search_dirs=default_search_dirs("local"),
+            stdout_offset=stdout_offset,
+            stderr_offset=stderr_offset,
+            last_n=last_n,
+            cache=self._log_locations,
         )
-        if stderr_path is not None and stderr_path != stdout_path:
-            stderr_content, new_stderr_offset = self._read_file_from_offset(
-                stderr_path, stderr_offset, last_n=last_n
-            )
-        else:
-            stderr_content, new_stderr_offset = "", stderr_offset
         return LogChunk(
-            stdout=stdout_content,
-            stderr=stderr_content,
-            stdout_offset=new_stdout_offset,
-            stderr_offset=new_stderr_offset,
+            stdout=chunk.stdout,
+            stderr=chunk.stderr,
+            stdout_offset=chunk.stdout_offset,
+            stderr_offset=chunk.stderr_offset,
+            restarted=chunk.restarted,
         )
-
-    @staticmethod
-    def _find_log_paths(
-        job_id: int | str, job_name: str | None = None
-    ) -> tuple[str | None, str | None]:
-        """Locate (stdout_path, stderr_path) for *job_id*.
-
-        Reuses :meth:`_find_log_files` discovery. When SLURM is configured
-        with a single combined log (the srunx default), both returned
-        paths will be the same — callers must deduplicate to avoid
-        double-counting byte offsets. Returns ``(None, None)`` when no
-        log file has appeared yet (common for PENDING jobs).
-        """
-        found_files, _ = LocalClient._find_log_files(job_id, job_name)
-        if not found_files:
-            return None, None
-        stdout_path: str | None = found_files[0]
-        stderr_path: str | None = None
-        for candidate in found_files:
-            if "err" in Path(candidate).name.lower():
-                stderr_path = candidate
-                break
-        if stderr_path is None:
-            # srunx's default template routes stderr into the primary log.
-            stderr_path = stdout_path
-        return stdout_path, stderr_path
-
-    @staticmethod
-    def _read_file_from_offset(
-        path: str | None, offset: int, *, last_n: int | None = None
-    ) -> tuple[str, int]:
-        """Read log content from *offset* (or last N lines on initial read).
-
-        Missing file → ``("", offset)``. When ``offset == 0`` and
-        ``last_n`` is set, returns only the last N lines with the new
-        offset at end-of-file — matches the SSH implementation's
-        semantic so callers see consistent behaviour across transports.
-        """
-        if not path:
-            return "", offset
-        try:
-            with open(path, "rb") as f:
-                if offset:
-                    f.seek(offset)
-                data = f.read()
-        except FileNotFoundError:
-            return "", offset
-        except OSError as exc:
-            logger.warning(f"Failed to read log file {path}: {exc}")
-            return "", offset
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = data.decode("utf-8", errors="replace")
-
-        if offset == 0 and last_n is not None and last_n > 0:
-            # Slice to last N lines; new offset stays at file size so
-            # the follow loop picks up future writes from EOF.
-            lines = text.splitlines(keepends=True)
-            text = "".join(lines[-last_n:]) if lines else ""
-        return text, offset + len(data)
 
     def submit_remote_sbatch(
         self,
@@ -670,19 +653,20 @@ class LocalClient:
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.parsing import (
-            FULL_ARRAY_ENV,
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
             is_invalid_job_id_error,
             parse_sacct_status_rows,
             parse_squeue_status_rows,
+            query_env,
         )
 
         if not job_ids:
             return {}
 
         ids = [normalize_job_id(j) for j in job_ids]
-        query_env = {**os.environ, **FULL_ARRAY_ENV}
+        # Full array expressions; no inherited SQUEUE_* / SACCT_* filters.
+        env = query_env(os.environ)
         unreadable: set[str] = set()
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
@@ -698,7 +682,7 @@ class LocalClient:
         squeue_res: subprocess.CompletedProcess[str] | None
         try:
             squeue_res = subprocess.run(
-                squeue_cmd, capture_output=True, text=True, check=False, env=query_env
+                squeue_cmd, capture_output=True, text=True, check=False, env=env
             )
         except FileNotFoundError as exc:
             squeue_res = None
@@ -736,7 +720,7 @@ class LocalClient:
                     capture_output=True,
                     text=True,
                     check=False,
-                    env=query_env,
+                    env=env,
                 )
             except FileNotFoundError:
                 accounting_down.append("sacct not found")
@@ -907,240 +891,27 @@ class LocalClient:
             # This should not happen in practice, but needed for type safety
             return submitted_job
 
-    @staticmethod
-    def _find_log_files(
-        job_id: int | str, job_name: str | None = None
-    ) -> tuple[list[str], list[str]]:
-        """Find SLURM log files for a job.
-
-        Returns:
-            Tuple of (found_files, searched_dirs)
-        """
-        job_id_str = str(job_id)
-        potential_log_patterns: list[str | None] = [
-            f"{job_name}_{job_id_str}.log" if job_name else None,
-            f"{job_name}_{job_id_str}.out" if job_name else None,
-            f"*_{job_id_str}.log",
-            f"*_{job_id_str}.out",
-            f"slurm-{job_id_str}.out",
-            f"slurm-{job_id_str}.err",
-            f"job_{job_id_str}.log",
-            f"{job_id_str}.log",
-        ]
-        patterns = [p for p in potential_log_patterns if p is not None]
-        # Deliberately excludes /tmp: it is world-writable on shared login
-        # nodes, so another user could plant `*_<jobid>.log` (or a symlink to
-        # a file we can read) and have us read/print it. Restrict discovery to
-        # the operator-configured log dir and the user's own cwd.
-        log_dirs = [
-            os.environ.get("SLURM_LOG_DIR", ""),
-            "./",
-        ]
-
-        found_files: list[str] = []
-        for log_dir in log_dirs:
-            if not log_dir:
-                continue
-            log_dir_path = Path(log_dir)
-            if not log_dir_path.exists():
-                continue
-            for pattern in patterns:
-                found_files.extend(glob.glob(str(log_dir_path / pattern)))
-
-        return found_files, [d for d in log_dirs if d]
-
-    @staticmethod
-    def _read_log_contents(found_files: list[str]) -> tuple[str, str]:
-        """Read output and error content from found log files.
-
-        Returns:
-            Tuple of (output_content, error_content)
-        """
-        output_content = ""
-        error_content = ""
-        if not found_files:
-            return output_content, error_content
-
-        primary_log = found_files[0]
-        try:
-            # O_NOFOLLOW: refuse to follow a symlink at the final path
-            # component, so a planted `*_<jobid>.log -> ~/.ssh/id_rsa` symlink
-            # cannot redirect us into an unrelated file.
-            fd = os.open(primary_log, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, encoding="utf-8") as f:
-                output_content = f.read()
-        except (OSError, UnicodeDecodeError) as e:
-            logger.warning(f"Failed to read log file {primary_log}: {e}")
-            output_content = f"Could not read log file {primary_log}: {e}"
-
-        for log_file in found_files:
-            if "err" in Path(log_file).name.lower():
-                try:
-                    with open(log_file, encoding="utf-8") as f:
-                        error_content += f.read()
-                except (OSError, UnicodeDecodeError) as e:
-                    logger.warning(f"Failed to read error file {log_file}: {e}")
-
-        return output_content, error_content
-
-    def get_job_output(
-        self, job_id: int | str, job_name: str | None = None
-    ) -> tuple[str, str]:
-        """Get job output from SLURM log files.
-
-        Args:
-            job_id: SLURM job ID
-            job_name: Job name for better log file detection
-
-        Returns:
-            Tuple of (output_content, error_content)
-        """
-        found_files, _ = self._find_log_files(job_id, job_name)
-        if not found_files:
-            logger.warning(f"No log files found for job {job_id}")
-        return self._read_log_contents(found_files)
-
     def get_job_output_detailed(
         self, job_id: int | str, job_name: str | None = None, skip_content: bool = False
     ) -> dict[str, str | list[str] | None]:
         """Get detailed job output information including found log files.
 
+        Same lookup as :meth:`tail_log_incremental`; see
+        :func:`srunx.slurm.logs.job_log_details` for the dict.
+
         Args:
             job_id: SLURM job ID
             job_name: Job name for better log file detection
             skip_content: If True, only find log files without reading content
-
-        Returns:
-            Dictionary with detailed log information
         """
-        found_files, searched_dirs = self._find_log_files(job_id, job_name)
-        primary_log = found_files[0] if found_files else None
-
-        if skip_content:
-            output_content, error_content = "", ""
-        else:
-            output_content, error_content = self._read_log_contents(found_files)
-
-        return {
-            "found_files": found_files,
-            "primary_log": primary_log,
-            "output": output_content,
-            "error": error_content,
-            "slurm_log_dir": os.environ.get("SLURM_LOG_DIR"),
-            "searched_dirs": searched_dirs,
-        }
-
-    def tail_log(
-        self,
-        job_id: int | str,
-        job_name: str | None = None,
-        follow: bool = False,
-        last_n: int | None = None,
-        poll_interval: float = 1.0,
-    ) -> None:
-        """Display job logs with optional real-time streaming.
-
-        Args:
-            job_id: SLURM job ID
-            job_name: Job name for better log file detection
-            follow: If True, continuously stream new log lines (like tail -f)
-            last_n: Show only the last N lines
-            poll_interval: Polling interval in seconds for follow mode
-        """
-        from collections import deque
-
-        from rich.console import Console
-
-        console = Console()
-        job_id_str = str(job_id)
-
-        # Skip reading full content when we only need file paths
-        skip_content = follow or (last_n is not None)
-        log_info = self.get_job_output_detailed(
-            job_id, job_name, skip_content=skip_content
+        return job_log_details(
+            str(job_id),
+            run_local_argv,
+            local=True,
+            job_name=job_name,
+            search_dirs=default_search_dirs("local"),
+            skip_content=skip_content,
         )
-        primary_log = log_info.get("primary_log")
-        found_files = log_info.get("found_files", [])
-
-        if not found_files:
-            console.print(f"[red]❌ No log files found for job {job_id_str}[/red]")
-            searched_dirs = log_info.get("searched_dirs", [])
-            if searched_dirs:
-                console.print(
-                    f"[yellow]📁 Searched in: {', '.join(searched_dirs)}[/yellow]"
-                )
-            slurm_log_dir = log_info.get("slurm_log_dir")
-            if slurm_log_dir:
-                console.print(f"[yellow]💡 SLURM_LOG_DIR: {slurm_log_dir}[/yellow]")
-            return
-
-        if not primary_log:
-            console.print("[red]❌ Could not find primary log file[/red]")
-            return
-
-        log_file = Path(str(primary_log))
-        console.print(f"[cyan]📄 Log file: {log_file}[/cyan]")
-
-        try:
-            if follow:
-                # Real-time streaming mode (like tail -f)
-                console.print(
-                    "[yellow]📡 Streaming logs (Ctrl+C to stop)...[/yellow]\n"
-                )
-
-                # If last_n is specified, show last N lines first
-                if last_n:
-                    with open(log_file, encoding="utf-8") as f:
-                        tail_lines = deque(f, maxlen=last_n)
-                        for line in tail_lines:
-                            console.print(line, end="")
-
-                # Start streaming from current position
-                with open(log_file, encoding="utf-8") as f:
-                    # Always seek to end to avoid duplicating already-printed lines
-                    f.seek(0, os.SEEK_END)
-
-                    while True:
-                        line = f.readline()
-                        if line:
-                            console.print(line, end="")
-                        else:
-                            # Check if job is still running
-                            job = self.retrieve(normalize_job_id(job_id))
-                            if job.status.value in [
-                                "COMPLETED",
-                                "FAILED",
-                                "CANCELLED",
-                                "TIMEOUT",
-                            ]:
-                                console.print(
-                                    f"\n[yellow]Job {job_id} finished with status: {job.status.value}[/yellow]"
-                                )
-                                break
-                            time.sleep(poll_interval)
-            else:
-                # Static display mode
-                if last_n:
-                    # Read only last N lines efficiently using deque
-                    with open(log_file, encoding="utf-8") as f:
-                        tail_lines = deque(f, maxlen=last_n)
-                    output = "".join(tail_lines)
-                else:
-                    output = str(log_info.get("output", ""))
-
-                if output:
-                    console.print(output)
-                else:
-                    console.print("[yellow]Log file is empty[/yellow]")
-
-        except FileNotFoundError:
-            console.print(f"[red]❌ Log file not found: {log_file}[/red]")
-        except PermissionError:
-            console.print(f"[red]❌ Permission denied: {log_file}[/red]")
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Streaming stopped by user[/yellow]")
-        except Exception as e:
-            console.print(f"[red]❌ Error reading log file: {e}[/red]")
 
     def _get_job_gpu_count(self, job_id: str) -> int | None:
         """

@@ -418,11 +418,14 @@ class TestHistoryRefresh:
 
     def test_default_refreshes_and_stores(self, runner: CliRunner) -> None:
         from srunx.slurm.protocols import JobSnapshot
+        from srunx.slurm.state_query import JobStates
 
         self._record("41")
         with patch(
             self._QUERY,
-            return_value={"41": JobSnapshot(status="COMPLETED", duration_secs=75)},
+            return_value=JobStates(
+                {"41": JobSnapshot(status="COMPLETED", duration_secs=75)}
+            ),
         ) as query:
             result = runner.invoke(app, ["history"])
 
@@ -479,15 +482,23 @@ class TestHistoryRefresh:
         from datetime import UTC, datetime
 
         from srunx.slurm.protocols import JobSnapshot
+        from srunx.slurm.state_query import JobStates
 
         self._record("45")
         self._record("46")
+        self._record("50")
         end = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
         with patch(
             self._QUERY,
-            return_value={
-                "45": JobSnapshot(status="FAILED", completed_at=end, duration_secs=9)
-            },
+            return_value=JobStates(
+                {
+                    "45": JobSnapshot(
+                        status="FAILED", completed_at=end, duration_secs=9
+                    ),
+                    "50": JobSnapshot(status="RUNNING", duration_secs=30),
+                },
+                queued=frozenset({"50"}),
+            ),
         ):
             result = runner.invoke(app, ["history", "--format", "json"])
 
@@ -499,6 +510,10 @@ class TestHistoryRefresh:
         assert rows["45"]["completed_at"] == "2026-12-01T10:00:00.000Z"
         assert rows["46"]["status"] == "UNKNOWN"
         assert rows["46"]["state_source"] == "not_found"
+        assert (rows["50"]["status"], rows["50"]["state_source"]) == (
+            "RUNNING",
+            "squeue",
+        )
         submitted = datetime.fromisoformat(rows["45"]["submitted_at"])
         assert submitted.utcoffset() is not None
 

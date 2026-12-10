@@ -47,7 +47,7 @@ from srunx.slurm.array_state import SEVERITY
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
 # are referenced in default-value position on ``_record_job_submission``,
 # which ``from __future__ import annotations`` does not defer.
-from srunx.slurm.clients._ssh_helpers import _MountsOnly
+from srunx.slurm.clients._ssh_helpers import _MountsOnly, ssh_transport_errors
 from srunx.slurm.clients._ssh_queries import (
     get_job as _get_job,
 )
@@ -76,6 +76,14 @@ from srunx.slurm.clients._ssh_types import (
     SlurmSSHClientSpec,
     SSHMonitorTimeoutError,
     _resolve_monitor_timeout_default,
+)
+from srunx.slurm.logs import (
+    JobLogChunk,
+    LocationCache,
+    RunCmd,
+    default_search_dirs,
+    job_log_details,
+    read_job_logs,
 )
 from srunx.slurm.scancel import (
     UID_COMMAND,
@@ -186,6 +194,9 @@ class SlurmSSHClient:
         # Callbacks attached to this client; invoked by :meth:`run` on the
         # sweep path. Mirrors ``Slurm.callbacks`` in ``srunx.slurm.local``.
         self.callbacks: list[Callback] = list(callbacks) if callbacks else []
+
+        # Log locations found for follow polls (see :meth:`get_job_output`).
+        self._log_locations = LocationCache()
 
         if profile_name:
             cm = ConfigManager()
@@ -630,6 +641,28 @@ class SlurmSSHClient:
 
         return callbacks_job
 
+    def _log_runners(self) -> tuple[RunCmd, RunCmd]:
+        """``(run, slow_run)``: argv runners for the log lookup and reads.
+
+        Both go through :meth:`run_slurm_command`. Each command holds
+        ``_io_lock`` for as long as it runs (a slow ``find`` included), so
+        other calls on this adapter, such as a Web status poll, wait for that
+        command; the lock is released between commands. ``slow_run`` has
+        :attr:`long_command_timeout` for the ``find`` searches and unbounded
+        reads, which can stay silent for minutes. An SSH failure is raised as
+        a :class:`TransportError`, which ends the lookup: a dropped
+        connection is not a missing log.
+        """
+
+        def runner(timeout: float | None) -> RunCmd:
+            def run(argv: Sequence[str]) -> tuple[str, str, int]:
+                with ssh_transport_errors():
+                    return self.run_slurm_command(shlex.join(argv), timeout=timeout)
+
+            return run
+
+        return runner(None), runner(self.long_command_timeout)
+
     def get_job_output(
         self,
         job_id: str,
@@ -640,30 +673,51 @@ class SlurmSSHClient:
     ) -> tuple[str, str, int, int]:
         """Get job stdout/stderr log contents from remote.
 
-        Returns ``(stdout, stderr, new_stdout_offset, new_stderr_offset)``.
+        Returns ``(stdout, stderr, new_stdout_offset, new_stderr_offset)``;
+        the offsets are the file sizes measured for the read. The log is found
+        by :func:`srunx.slurm.logs.read_job_logs` (scontrol, squeue, sacct,
+        WorkDir, then ``$SLURM_LOG_DIR`` and ``~`` three levels deep).
 
         ``last_n`` is the initial-read optimization: when both offsets
-        are 0 and ``last_n`` is set, only the last N lines are
-        transferred (via ``tail -n N`` on the remote) and the returned
-        offsets point at end-of-file. This avoids shipping a multi-GB
-        log across SSH when the user only wants the tail.
+        are 0 and ``last_n`` is set, only the last N lines (at most 16 MiB)
+        are transferred and the returned offsets point at end-of-file. This
+        avoids shipping a multi-GB log across SSH when the user only wants
+        the tail. A call with an offset above 0 reuses the location found by
+        the previous call for this job.
 
-        Ensures the SSH connection is live before reading — callers that
-        reach this method via a fresh :class:`SlurmSSHClient` (e.g. CLI
-        ``srunx tail --cluster foo``, which builds the client via
-        :func:`srunx.transport.registry._build_ssh_handle` without the
-        Web app's startup connect) would otherwise hit
-        ``SSH client is not connected`` on the first call.
+        Raises:
+            LogNotFoundError: No log path could be found.
+            LogUnreadableError: A path is known but no stream could be read
+                (job still pending, permission denied).
+            TransportError: The cluster could not be asked.
         """
-        with self._io_lock:
-            self._ensure_connected()
-            return self._client.logs.get_job_output(
-                str(job_id),
-                job_name=job_name,
-                stdout_offset=stdout_offset,
-                stderr_offset=stderr_offset,
-                last_n=last_n,
-            )
+        chunk = self._read_job_logs(
+            job_id, job_name, stdout_offset, stderr_offset, last_n
+        )
+        return chunk.stdout, chunk.stderr, chunk.stdout_offset, chunk.stderr_offset
+
+    def _read_job_logs(
+        self,
+        job_id: str,
+        job_name: str | None,
+        stdout_offset: int,
+        stderr_offset: int,
+        last_n: int | None,
+    ) -> JobLogChunk:
+        run, slow_run = self._log_runners()
+        return read_job_logs(
+            job_id,
+            run,
+            local=False,
+            job_name=job_name,
+            search_dirs=default_search_dirs("ssh"),
+            find_run_cmd=slow_run,
+            read_run_cmd=slow_run,
+            stdout_offset=stdout_offset,
+            stderr_offset=stderr_offset,
+            last_n=last_n,
+            cache=self._log_locations,
+        )
 
     def get_job_status(self, job_id: str) -> str:
         """Get job status string.
@@ -688,8 +742,13 @@ class SlurmSSHClient:
         caller that must tell "the command failed" from "no rows" (snapshot
         prune) can judge the exit code itself. ``timeout`` overrides the
         cluster's command timeout (see :attr:`long_command_timeout`).
+
+        Raises:
+            TransportError: The command could not be run (connection lost,
+                authentication refused, timed out); paramiko and socket errors
+                are raised as its subclasses (see ``ssh_transport_errors``).
         """
-        with self._io_lock:
+        with ssh_transport_errors(), self._io_lock:
             self._ensure_connected()
             slurm = self._client.slurm
             # execute_slurm_command only rewrites a command that *starts with* a
@@ -709,21 +768,23 @@ class SlurmSSHClient:
 
         Signature + return shape match :meth:`srunx.slurm.local.Slurm.get_job_output_detailed`
         so ``SSHWorkflowJobExecutor`` satisfies
-        :class:`WorkflowJobExecutor` transparently.
+        :class:`WorkflowJobExecutor` transparently. Built on the same lookup
+        as :meth:`get_job_output` (see :func:`srunx.slurm.logs.job_log_details`).
 
         ``skip_content=True`` suppresses file content reads so callers that
-        only want the primary-log path pay only the ``find`` round-trips.
+        only want the primary-log path pay only the lookup.
         """
-        with self._io_lock:
-            self._ensure_connected()
-            info = self._client.logs.get_job_output_detailed(
-                str(job_id), job_name=job_name
-            )
-        if skip_content:
-            # Preserve the list[str] / None / str shape expected by callers.
-            info["output"] = ""
-            info["error"] = ""
-        return info
+        run, slow_run = self._log_runners()
+        return job_log_details(
+            str(job_id),
+            run,
+            local=False,
+            job_name=job_name,
+            search_dirs=default_search_dirs("ssh"),
+            find_run_cmd=slow_run,
+            read_run_cmd=slow_run,
+            skip_content=skip_content,
+        )
 
     # ── JobOperations surface ────────────────
     #
@@ -1040,47 +1101,32 @@ class SlurmSSHClient:
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
+        job_name: str | None = None,
     ) -> LogChunk:
         """Return new log content since the given byte offsets.
 
-        Thin wrapper around :meth:`get_job_output` which already returns
-        ``(stdout, stderr, new_stdout_offset, new_stderr_offset)``. Pure
+        Same read as :meth:`get_job_output`, plus ``restarted`` when a log
+        was shorter than its offset and was read again from the start. Pure
         function: no stdout writes, no blocking. Callers that want
         ``tail -f`` semantics poll this method in a loop.
 
-        ``last_n`` honours the Protocol hint — applied by the underlying
-        ``RemoteLogReader`` when both offsets are 0 so a ``tail -f -n N``
-        kicks off with only the tail of a large log on the wire.
+        ``last_n`` honours the Protocol hint (applied when both offsets are
+        0, so a ``tail -f -n N`` kicks off with only the tail of a large log
+        on the wire). ``job_name`` is used by the filename-pattern fallback.
+        Raises ``LogNotFoundError`` / ``LogUnreadableError`` like
+        :meth:`get_job_output`; SSH failures are ``TransportError`` subclasses.
         """
-
-        import paramiko
-
-        from srunx.common.exceptions import (
-            TransportAuthError,
-            TransportConnectionError,
-            TransportTimeoutError,
-        )
         from srunx.slurm.protocols import LogChunk
 
-        try:
-            stdout, stderr, new_stdout_offset, new_stderr_offset = self.get_job_output(
-                normalize_job_id(job_id),
-                stdout_offset=stdout_offset,
-                stderr_offset=stderr_offset,
-                last_n=last_n,
-            )
-        except paramiko.AuthenticationException as exc:
-            raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
-        except TimeoutError as exc:
-            raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
-        except paramiko.SSHException as exc:
-            raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
-
+        chunk = self._read_job_logs(
+            normalize_job_id(job_id), job_name, stdout_offset, stderr_offset, last_n
+        )
         return LogChunk(
-            stdout=stdout,
-            stderr=stderr,
-            stdout_offset=new_stdout_offset,
-            stderr_offset=new_stderr_offset,
+            stdout=chunk.stdout,
+            stderr=chunk.stderr,
+            stdout_offset=chunk.stdout_offset,
+            stderr_offset=chunk.stderr_offset,
+            restarted=chunk.restarted,
         )
 
     # ── Workflow executor surface ────────────────

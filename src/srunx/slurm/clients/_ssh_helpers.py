@@ -11,11 +11,19 @@ duplicating private helpers.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from srunx.common.exceptions import SchedulerCommandDeniedError, denied_reason
+from srunx.common.exceptions import (
+    SchedulerCommandDeniedError,
+    TransportAuthError,
+    TransportConnectionError,
+    TransportError,
+    TransportTimeoutError,
+    denied_reason,
+)
 
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
@@ -34,11 +42,35 @@ def _validate_identifier(value: str, name: str) -> None:
         raise ValueError(f"Invalid {name}: {value!r}")
 
 
+@contextmanager
+def ssh_transport_errors() -> Iterator[None]:
+    """Raise paramiko and socket failures as :class:`TransportError` subclasses.
+
+    A caller that runs a remote command and judges its output (a log lookup)
+    otherwise cannot tell a dropped connection from a failed command, and
+    reports "no log found" for an unreachable cluster. Transport errors and
+    unrelated exceptions pass through unchanged.
+    """
+    import paramiko
+
+    try:
+        yield
+    except TransportError:
+        raise
+    except paramiko.AuthenticationException as exc:
+        raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
+    except TimeoutError as exc:  # before OSError, which it subclasses
+        raise TransportTimeoutError(f"SSH timed out: {exc}") from exc
+    except (paramiko.SSHException, OSError, EOFError) as exc:
+        raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
+
+
 def _run_slurm_cmd(
     client: SlurmSSHClient,
     cmd: str,
     *,
     env: Mapping[str, str] | None = None,
+    unset_env_prefixes: Sequence[str] = (),
     timeout: float | None = None,
 ) -> str:
     """Execute a SLURM command on the remote host.
@@ -50,7 +82,8 @@ def _run_slurm_cmd(
 
     ``env`` is exported in that environment setup rather than prefixed to
     *cmd*: the SLURM path rewrite only applies to a command that starts
-    with the bare binary name.
+    with the bare binary name. Variables named with one of
+    ``unset_env_prefixes`` are removed there too, after the login files.
 
     Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
     when the cluster refuses the command to this user (e.g. ``sinfo`` is
@@ -62,14 +95,14 @@ def _run_slurm_cmd(
     with client._io_lock:  # noqa: SLF001
         client._ensure_connected()
         slurm = client._client.slurm  # noqa: SLF001
+        options: dict[str, Any] = {}
         if env:
-            stdout, stderr, exit_code = slurm.execute_slurm_command(
-                cmd, job_env_vars=dict(env), timeout=timeout
-            )
-        else:
-            stdout, stderr, exit_code = slurm.execute_slurm_command(
-                cmd, timeout=timeout
-            )
+            options["job_env_vars"] = dict(env)
+        if unset_env_prefixes:
+            options["unset_env_prefixes"] = tuple(unset_env_prefixes)
+        stdout, stderr, exit_code = slurm.execute_slurm_command(
+            cmd, **options, timeout=timeout
+        )
     if exit_code != 0:
         command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
         # A site wrapper may print its refusal on stdout.

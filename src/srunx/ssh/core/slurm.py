@@ -10,6 +10,7 @@ import re
 import shlex
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,29 @@ _logger = get_logger(__name__)
 
 # Valid POSIX shell environment-variable name.
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A variable-name prefix such as ``SQUEUE_`` (interpolated into a ``case``
+# pattern, so nothing but upper-case letters, digits and the final ``_``).
+_ENV_PREFIX_RE = re.compile(r"[A-Z][A-Z0-9]*_")
+
+
+def unset_env_command(prefixes: Sequence[str]) -> str:
+    """Bash loop unsetting every exported variable named ``<prefix>...``.
+
+    A variable that cannot be unset (read-only) ends the shell with exit 1,
+    so the command after it never runs with the variable still set.
+    """
+    for prefix in prefixes:
+        if not _ENV_PREFIX_RE.fullmatch(prefix):
+            raise ValueError(
+                f"Invalid environment variable prefix {prefix!r}: must match "
+                "[A-Z][A-Z0-9]*_"
+            )
+    patterns = "|".join(f"{prefix}*" for prefix in prefixes)
+    return (
+        f'for v in $(compgen -e); do case $v in {patterns}) unset "$v" || exit 1;; '
+        "esac; done"
+    )
+
 
 # Redacts `export KEY='value'` values in log output so job --env secrets never
 # reach a debug sink. Sourced-secret-file lines carry no inline values.
@@ -305,6 +329,7 @@ class SlurmRemoteClient:
         job_env_vars: dict[str, str] | None = None,
         *,
         source_secret: bool | None = None,
+        unset_env_prefixes: Sequence[str] = (),
     ) -> str:
         """Get environment setup commands for SLURM execution.
 
@@ -323,7 +348,14 @@ class SlurmRemoteClient:
         the submit methods (atomicity — one probe, one truth). When ``None``
         the probe is performed here (e.g. the ``execute_slurm_command`` path
         for squeue/sacct/etc., which have no ``--export`` decision).
+
+        ``unset_env_prefixes`` (e.g. ``("SQUEUE_", "SACCT_")``) removes every
+        exported variable with one of those prefixes last, after the login
+        files, the secret file and the exports (:func:`unset_env_command`).
         """
+        unset_loop = (
+            unset_env_command(unset_env_prefixes) if unset_env_prefixes else None
+        )
         env_commands = [
             "cd ~",
             "source /etc/profile 2>/dev/null || true",
@@ -375,6 +407,8 @@ class SlurmRemoteClient:
             env_commands.append(f"export {key}='{escaped_value}'")
             self.logger.debug(f"Adding job environment variable: {key}")
 
+        if unset_loop is not None:
+            env_commands.append(unset_loop)
         return " && ".join(env_commands)
 
     def _quoted_secret_path(self) -> str:
@@ -413,10 +447,12 @@ class SlurmRemoteClient:
         job_env_vars: dict[str, str] | None = None,
         *,
         source_secret: bool | None = None,
+        unset_env_prefixes: Sequence[str] = (),
         timeout: float | None = None,
     ) -> tuple[str, str, int]:
         """Execute a SLURM command with proper environment.
 
+        ``unset_env_prefixes`` is forwarded to :meth:`_get_slurm_env_setup`.
         ``source_secret`` is forwarded to :meth:`_get_slurm_env_setup` so a
         submit method that already probed for the secret file can reuse that
         single result for both the ``source`` prefix and its ``--export=ALL``
@@ -424,7 +460,11 @@ class SlurmRemoteClient:
         ``timeout`` overrides the cluster's command timeout for this call
         (see :meth:`SSHConnection.execute_command`).
         """
-        env_setup = self._get_slurm_env_setup(job_env_vars, source_secret=source_secret)
+        env_setup = self._get_slurm_env_setup(
+            job_env_vars,
+            source_secret=source_secret,
+            unset_env_prefixes=unset_env_prefixes,
+        )
 
         if self._slurm_path:
             slurm_commands = [

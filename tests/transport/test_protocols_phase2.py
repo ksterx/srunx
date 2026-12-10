@@ -46,38 +46,47 @@ class TestSlurmProtocolCompliance:
                 s.status("99999")
 
 
-class TestSlurmTailLogIncremental:
-    def test_missing_file_returns_empty_chunk_at_same_offset(self) -> None:
-        """If the log file doesn't exist yet, return empty LogChunk at same offset."""
-        s = Slurm()
-        with patch.object(Slurm, "_find_log_paths", return_value=(None, None)):
-            chunk = s.tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)
-            assert isinstance(chunk, LogChunk)
-            assert chunk.stdout == ""
-            assert chunk.stderr == ""
-            assert chunk.stdout_offset == 0
-            assert chunk.stderr_offset == 0
+def _scontrol_runner(path: str):
+    """``run_local_argv`` stand-in: scontrol names *path*, the rest fails."""
 
-    def test_reads_from_offset_and_advances(self, tmp_path) -> None:
+    def run(argv):
+        if argv[0] == "scontrol":
+            return f"JobId=1 JobName=j\n   StdOut={path}\n   StdErr={path}\n", "", 0
+        return "", "", 1
+
+    return run
+
+
+class TestSlurmTailLogIncremental:
+    def test_missing_log_raises_not_found(self, monkeypatch, tmp_path) -> None:
+        """No log anywhere is an error now (#272), not an empty chunk."""
+        from srunx.slurm.logs import LogNotFoundError
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            "srunx.slurm.clients.local.run_local_argv", lambda argv: ("", "", 1)
+        )
+        with pytest.raises(LogNotFoundError):
+            Slurm().tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)
+
+    def test_reads_from_offset_and_advances(self, monkeypatch, tmp_path) -> None:
         """Reading from a real file advances the offset by bytes consumed."""
         log = tmp_path / "job.log"
         log.write_text("line1\nline2\n")
+        monkeypatch.setattr(
+            "srunx.slurm.clients.local.run_local_argv", _scontrol_runner(str(log))
+        )
         s = Slurm()
-        with patch.object(Slurm, "_find_log_paths", return_value=(str(log), str(log))):
-            # Fresh read: offset 0 → all bytes.
-            chunk = s.tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)
-            assert chunk.stdout == "line1\nline2\n"
-            assert chunk.stdout_offset == len(b"line1\nline2\n")
-            # When stderr is the same path as stdout, we don't double-count.
-            assert chunk.stderr == ""
-            assert chunk.stderr_offset == 0
-
-    def test_returns_log_chunk_type(self) -> None:
-        """Return value is a Pydantic LogChunk, not a tuple or dict."""
-        s = Slurm()
-        with patch.object(Slurm, "_find_log_paths", return_value=(None, None)):
-            chunk = s.tail_log_incremental(job_id="1")
+        # Fresh read: offset 0 → all bytes.
+        chunk = s.tail_log_incremental(job_id="1", stdout_offset=0, stderr_offset=0)
         assert isinstance(chunk, LogChunk)
+        assert chunk.stdout == "line1\nline2\n"
+        assert chunk.stdout_offset == len(b"line1\nline2\n")
+        # When stderr is the same path as stdout, we don't double-count.
+        assert chunk.stderr == ""
+        assert chunk.stderr_offset == 0
+        chunk = s.tail_log_incremental(job_id="1", stdout_offset=6)
+        assert (chunk.stdout, chunk.stdout_offset) == ("line2\n", 12)
 
 
 class TestSlurmSSHClientProtocolCompliance:
@@ -183,13 +192,17 @@ class TestSlurmSSHClientProtocolCompliance:
     def test_ssh_adapter_tail_log_incremental_returns_log_chunk(self) -> None:
         """``tail_log_incremental`` returns a Pydantic LogChunk."""
         from srunx.slurm.clients.ssh import SlurmSSHClient
+        from srunx.slurm.logs import JobLogChunk, LogLocation
         from srunx.slurm.protocols import LogChunk
 
-        with patch.object(
-            SlurmSSHClient,
-            "get_job_output",
-            return_value=("stdout bytes", "stderr bytes", 12, 12),
-        ):
+        read = JobLogChunk(
+            "stdout bytes",
+            "stderr bytes",
+            12,
+            12,
+            LogLocation(None, None, "pattern", None),
+        )
+        with patch.object(SlurmSSHClient, "_read_job_logs", return_value=read):
             adapter = SlurmSSHClient.__new__(SlurmSSHClient)
             chunk = adapter.tail_log_incremental(
                 job_id="1",
@@ -201,3 +214,13 @@ class TestSlurmSSHClientProtocolCompliance:
         assert chunk.stderr == "stderr bytes"
         assert chunk.stdout_offset == 12
         assert chunk.stderr_offset == 12
+
+    def test_both_clients_take_job_name(self) -> None:
+        """The CLI passes ``job_name`` to either transport (#272)."""
+        import inspect
+
+        from srunx.slurm.clients.ssh import SlurmSSHClient
+
+        for cls in (Slurm, SlurmSSHClient):
+            params = inspect.signature(cls.tail_log_incremental).parameters
+            assert params["job_name"].default is None
