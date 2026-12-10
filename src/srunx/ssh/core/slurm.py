@@ -37,6 +37,7 @@ _logger = get_logger(__name__)
 
 # Valid POSIX shell environment-variable name.
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MARKER_RE = re.compile(r"[0-9A-Za-z]+")
 # A variable-name prefix such as ``SQUEUE_`` (interpolated into a ``case``
 # pattern, so nothing but upper-case letters, digits and the final ``_``).
 _ENV_PREFIX_RE = re.compile(r"[A-Z][A-Z0-9]*_")
@@ -422,8 +423,15 @@ class SlurmRemoteClient:
         source_secret: bool | None = None,
         unset_env_prefixes: Sequence[str] = (),
         timeout: float | None = None,
+        begin_marker: str | None = None,
     ) -> tuple[str, str, int]:
         """Execute a SLURM command with proper environment.
+
+        ``begin_marker`` (letters and digits) is printed on a line of its own
+        right before *command*, after the login files and the unset loop, so
+        a caller can read only what *command* printed: output of a login
+        file without a final newline would otherwise glue onto its first
+        line. ``printf '\\n%s\\n'`` starts the marker on a new line.
 
         ``unset_env_prefixes`` is forwarded to :meth:`_get_slurm_env_setup`.
         ``source_secret`` is forwarded to :meth:`_get_slurm_env_setup` so a
@@ -433,11 +441,15 @@ class SlurmRemoteClient:
         ``timeout`` overrides the cluster's command timeout for this call
         (see :meth:`SSHConnection.execute_command`).
         """
+        if begin_marker is not None and not _MARKER_RE.fullmatch(begin_marker):
+            raise ValueError(f"Invalid begin marker {begin_marker!r}")
         env_setup = self._get_slurm_env_setup(
             job_env_vars,
             source_secret=source_secret,
             unset_env_prefixes=unset_env_prefixes,
         )
+        if begin_marker is not None:
+            env_setup = f"{env_setup} && printf '\\n%s\\n' {begin_marker}"
 
         if self._slurm_path:
             slurm_commands = [

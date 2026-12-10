@@ -264,7 +264,10 @@ def queue_by_ids(
     ``squeue`` lists every unfinished job, so when it answered, a job it
     did not list has ended. If ``sacct`` still calls such a job
     unfinished, accounting has not recorded the end yet, and the job is
-    answered ``UNKNOWN`` (#297).
+    answered ``UNKNOWN`` (#297). Both commands' output is read after a
+    marker line printed right before them, so login output cannot hide a
+    row; a missing marker counts as no answer (``squeue`` failed, or
+    accounting unavailable).
 
     With ``strict=True``, a ``squeue`` that failed (other than "Invalid job
     id") together with an unavailable ``sacct`` raises
@@ -292,6 +295,7 @@ def queue_by_ids(
             f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
             env=FULL_ARRAY_ENV,
             unset_env_prefixes=QUERY_ENV_PREFIXES,
+            after_marker=True,
         )
     except TransportConnectionError:
         # Not an answer: the session could not be opened. "Not found" here
@@ -322,6 +326,7 @@ def queue_by_ids(
                 f"--noheader --parsable2",
                 env=FULL_ARRAY_ENV,
                 unset_env_prefixes=QUERY_ENV_PREFIXES,
+                after_marker=True,
             )
         except TransportConnectionError:
             raise

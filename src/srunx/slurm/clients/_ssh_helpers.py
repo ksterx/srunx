@@ -11,6 +11,7 @@ duplicating private helpers.
 from __future__ import annotations
 
 import re
+import secrets
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -72,6 +73,7 @@ def _run_slurm_cmd(
     env: Mapping[str, str] | None = None,
     unset_env_prefixes: Sequence[str] = (),
     timeout: float | None = None,
+    after_marker: bool = False,
 ) -> str:
     """Execute a SLURM command on the remote host.
 
@@ -85,6 +87,12 @@ def _run_slurm_cmd(
     with the bare binary name. Variables named with one of
     ``unset_env_prefixes`` are removed there too, after the login files.
 
+    ``after_marker=True`` returns only what *cmd* printed: the remote shell
+    prints a random marker line right before *cmd* (after the login files
+    and the unset loop), and the output up to that line is dropped, so login
+    output without a final newline cannot glue onto the first row. Without
+    the marker line :class:`RuntimeError` is raised: *cmd* did not answer.
+
     Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
     when the cluster refuses the command to this user (e.g. ``sinfo`` is
     not executable), else :class:`RuntimeError` if the command fails.
@@ -92,6 +100,7 @@ def _run_slurm_cmd(
     Runs under the client's ``_io_lock`` so concurrent workflow / sweep
     threads cannot interleave SSH I/O on the shared paramiko session.
     """
+    marker = secrets.token_hex(8) if after_marker else None
     with client._io_lock:  # noqa: SLF001
         client._ensure_connected()
         slurm = client._client.slurm  # noqa: SLF001
@@ -100,11 +109,13 @@ def _run_slurm_cmd(
             options["job_env_vars"] = dict(env)
         if unset_env_prefixes:
             options["unset_env_prefixes"] = tuple(unset_env_prefixes)
+        if marker is not None:
+            options["begin_marker"] = marker
         stdout, stderr, exit_code = slurm.execute_slurm_command(
             cmd, **options, timeout=timeout
         )
+    command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
     if exit_code != 0:
-        command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
         # A site wrapper may print its refusal on stdout.
         reason = denied_reason(command, f"{stdout}\n{stderr}", exit_code)
         if reason is not None:
@@ -114,7 +125,12 @@ def _run_slurm_cmd(
                 detail=reason,
             )
         raise RuntimeError(f"Remote command failed ({exit_code}): {stderr.strip()}")
-    return stdout
+    if marker is None:
+        return stdout
+    lines = stdout.split("\n")
+    if marker not in lines:
+        raise RuntimeError(f"Remote {command} printed no answer marker line")
+    return "\n".join(lines[lines.index(marker) + 1 :])
 
 
 @dataclass(frozen=True)

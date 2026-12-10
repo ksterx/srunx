@@ -123,11 +123,17 @@ spelling, same meaning, everywhere:
   while any is active, otherwise the most severe accounting state, `UNKNOWN`
   (non-terminal) when accounting is unavailable. Range rows never decide a
   single task's state; ids the parsers do not model (`123+0`) are skipped.
-  A job, array parent or task that `squeue` did not list while `sacct` still
-  calls it unfinished is `UNKNOWN` (#297, see the ActiveWatchPoller bullet
-  below).
-  The `queue_by_ids` lookups (local and SSH; ActiveWatchPoller, `status`,
-  MCP) run `squeue` / `sacct` with `SLURM_BITSTR_LEN=0`, as the `history`
+  When `squeue` answered, a job, array parent or task it did not list while
+  `sacct` still calls it unfinished is `UNKNOWN` (#297, see the
+  ActiveWatchPoller bullet below). Over SSH, `queue_by_ids` reads the
+  `squeue` and `sacct` output only after a random marker line the remote
+  shell prints right before the command (after the login files and the
+  unset loop), so login output without a final newline cannot hide the first
+  row; without that line the command counts as not answered.
+  The `queue_by_ids` lookups (local and SSH; the ActiveWatchPoller, the SSH
+  client's `status`, the local `status` only for an array parent or when its
+  own `sacct` lookup fails, MCP `get_job_status` details and `wait_for_job`)
+  run `squeue` / `sacct` with `SLURM_BITSTR_LEN=0`, as the `history`
   refresh does, because otherwise both cut array expressions at 64 bytes; over
   SSH the variable is exported in the environment setup so the command still
   runs the discovered SLURM binary. They also run without inherited `SQUEUE_*` /
@@ -952,7 +958,7 @@ Tables (abbreviated):
 - `endpoints` + `watches` + `subscriptions` + `events` + `deliveries` — the notification 5-concept outbox. `events` has a UNIQUE `(kind, source_ref, payload_hash)` dedup index; `deliveries` has UNIQUE `(endpoint_id, idempotency_key)`. `deliveries` uses a SELECT-then-UPDATE claim pattern inside `BEGIN IMMEDIATE` (stock Python `sqlite3` lacks `UPDATE ... LIMIT RETURNING`).
 
 Background pollers (lifespan tasks managed by `PollerSupervisor`):
-- `ActiveWatchPoller` (producer) — polls SLURM every 15 s, writes `job_state_transitions`, `jobs` status, `events`, and fan-outs into `deliveries`. It asks the clients' `queue_by_ids`, which uses the `history` refresh's rule for a lagging accounting DB (#297): a watched job `squeue` no longer lists while `sacct` still calls it unfinished is answered `UNKNOWN`, so the poller writes and sends nothing for it until accounting records the end (it skips `UNKNOWN`). The rule needs an answer from `squeue` (exit 0, or `Invalid job id` when asked for one id); when `squeue` failed, `sacct`'s answer is used as before.
+- `ActiveWatchPoller` (producer) — polls SLURM every 15 s, writes `job_state_transitions`, `jobs` status, `events`, and fan-outs into `deliveries`. It asks the clients' `queue_by_ids`, which uses the `history` refresh's rule for a lagging accounting DB (#297): a watched job `squeue` no longer lists while `sacct` still calls it unfinished is answered `UNKNOWN`, so the poller writes and sends nothing for it until accounting records the end (it skips `UNKNOWN`). The rule needs an answer from `squeue` (exit 0, or `Invalid job id` when asked for one id; over SSH also its marker line); when `squeue` failed, `sacct`'s answer is used as before.
 - `DeliveryPoller` (consumer) — claims `pending` deliveries every 10 s, sends via `SlackWebhookAdapter` (or future channels), handles retry/abandon with exponential backoff (base 10 s, cap 1 h, max 5 attempts).
 - `ResourceSnapshotter` — every 5 min, writes one `resource_snapshots` row.
 

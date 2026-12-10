@@ -6,6 +6,7 @@ SSH: the shell's ``Permission denied`` line and exit 126.
 
 from __future__ import annotations
 
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -97,6 +98,55 @@ class TestRunSlurmCmd:
         client._client.slurm.execute_slurm_command.assert_called_once_with(
             "squeue --jobs 1", timeout=None
         )
+
+
+class TestRunSlurmCmdAfterMarker:
+    """#297: with ``after_marker`` only what the command printed after the
+    marker line comes back, so login output cannot glue onto its first row."""
+
+    @staticmethod
+    def _client(answer) -> MagicMock:
+        client = MagicMock()
+        client._profile_name = "dgx"
+        client._client.slurm.execute_slurm_command.side_effect = answer
+        return client
+
+    def test_output_before_the_marker_is_dropped(self) -> None:
+        def answer(cmd: str, **kw: object) -> tuple[str, str, int]:
+            return f"Welcome\n{kw['begin_marker']}\n7|RUNNING\n", "", 0
+
+        client = self._client(answer)
+        assert _run_slurm_cmd(client, "squeue", after_marker=True) == "7|RUNNING\n"
+        marker = client._client.slurm.execute_slurm_command.call_args.kwargs[
+            "begin_marker"
+        ]
+        assert re.fullmatch(r"[0-9a-f]{16}", marker)
+
+    def test_each_call_gets_its_own_marker(self) -> None:
+        seen: list[object] = []
+
+        def answer(cmd: str, **kw: object) -> tuple[str, str, int]:
+            seen.append(kw["begin_marker"])
+            return f"\n{kw['begin_marker']}\n", "", 0
+
+        client = self._client(answer)
+        _run_slurm_cmd(client, "squeue", after_marker=True)
+        _run_slurm_cmd(client, "squeue", after_marker=True)
+        assert len(set(seen)) == 2
+
+    def test_missing_marker_is_no_answer(self) -> None:
+        client = self._client(lambda cmd, **kw: ("7|RUNNING\n", "", 0))
+        with pytest.raises(RuntimeError) as info:
+            _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
+        assert "marker" in str(info.value)
+        assert "invalid job id" not in str(info.value).lower()
+
+    def test_failed_command_keeps_its_error(self) -> None:
+        client = self._client(
+            lambda cmd, **kw: ("", "slurm_load_jobs error: Invalid job id\n", 1)
+        )
+        with pytest.raises(RuntimeError, match="Invalid job id"):
+            _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
 
 
 class TestSshTransportErrors:

@@ -6,6 +6,7 @@ the parsing functions with sample SLURM command output.
 
 from __future__ import annotations
 
+import re
 import shlex
 import threading
 from collections.abc import Sequence
@@ -1099,6 +1100,109 @@ class TestAccountingBehindOverSsh:
         assert adapter.queue_by_ids(["123_4"])["123_4"].status == "UNKNOWN"
 
 
+class TestLoginOutputOverSsh:
+    """#297 review: a login profile printing without a final newline glued
+    onto squeue's first row, so a running job looked unlisted and became
+    ``UNKNOWN``. squeue and sacct output is read after a marker line the
+    remote shell prints right before the command."""
+
+    BANNER = "Welcome to dgx"
+    SQUEUE_7 = "7|RUNNING|2026-01-01T00:00:00|0:10|n1\n"
+    SACCT_7 = "7|RUNNING|N/A|N/A|0:10|n1\n"
+
+    @classmethod
+    def _adapter(
+        cls,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        squeue: str = "",
+        sacct: str = "",
+        banner: str = BANNER,
+        marked: frozenset[str] = frozenset({"squeue", "sacct"}),
+    ) -> SlurmSSHClient:
+        """An adapter whose remote shell prints *banner* from the login files,
+        then the marker line (``printf '\\n%s\\n'``) when asked for one and
+        *marked* names the command, then the command's own output."""
+        from types import SimpleNamespace
+
+        def execute(cmd: str, **kw: object) -> tuple[str, str, int]:
+            name = cmd.split(maxsplit=1)[0]
+            out = {"squeue": squeue, "sacct": sacct}.get(name)
+            if out is None:
+                return "", "no scontrol record", 1
+            marker = kw.get("begin_marker")
+            if marker is not None and name in marked:
+                return f"{banner}\n{marker}\n{out}", "", 0
+            return f"{banner}{out}", "", 0
+
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: set(),
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._io_lock = threading.RLock()  # type: ignore[attr-defined]
+        adapter._profile_name = "dgx"  # type: ignore[attr-defined]
+        adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+        adapter._client = SimpleNamespace(  # type: ignore[assignment]
+            slurm=SimpleNamespace(slurm_path=None, execute_slurm_command=execute)
+        )
+        return adapter
+
+    @pytest.mark.parametrize("banner", [BANNER, BANNER + "\n"])
+    def test_running_job_is_answered_by_squeue(
+        self, monkeypatch: pytest.MonkeyPatch, banner: str
+    ) -> None:
+        adapter = self._adapter(
+            monkeypatch, squeue=self.SQUEUE_7, sacct=self.SACCT_7, banner=banner
+        )
+        snap = adapter.queue_by_ids(["7"])["7"]
+        assert snap.status == "RUNNING"
+        assert snap.nodelist == "n1"
+
+    def test_array_parent_with_one_active_task_is_running(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._adapter(
+            monkeypatch,
+            squeue="123_1|RUNNING|2026-01-01T00:00:00|0:10|n1\n",
+            sacct="123_1|RUNNING|N/A|N/A|0:10|n1\n",
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "RUNNING"
+
+    def test_squeue_without_marker_did_not_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No marker: nothing says which jobs left the queue, so sacct's
+        answer stands, as for a failed squeue."""
+        adapter = self._adapter(
+            monkeypatch,
+            squeue=self.SQUEUE_7,
+            sacct=self.SACCT_7,
+            marked=frozenset({"sacct"}),
+        )
+        assert adapter.queue_by_ids(["7"])["7"].status == "RUNNING"
+
+    def test_sacct_without_marker_is_unavailable_accounting(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._adapter(
+            monkeypatch,
+            sacct="7|COMPLETED|N/A|N/A|0:10|n1\n",
+            marked=frozenset({"squeue"}),
+        )
+        assert adapter.queue_by_ids(["7"]) == {}
+
+    def test_strict_without_any_marker_raises_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        adapter = self._adapter(monkeypatch, sacct=self.SACCT_7, marked=frozenset())
+        with pytest.raises(SchedulerUnavailableError) as raised:
+            adapter.queue_by_ids(["7"], strict=True)
+        assert "marker" in raised.value.detail
+
+
 # Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
 # unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).
 SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
@@ -1134,7 +1238,12 @@ class TestFullArrayExpressionsOverSsh:
         for binary in ("squeue", "sacct"):
             (cmd,) = [c for c in sent if f"/{binary} --jobs 123 " in c]
             assert " && export SLURM_BITSTR_LEN='0' && " in cmd
-            assert f"; done && /opt/slurm/bin/{binary} --jobs 123 " in cmd
+            # The answer marker (#297) sits between the loop and the command.
+            assert re.search(
+                r"; done && printf '\\n%s\\n' [0-9a-f]{16} && "
+                rf"/opt/slurm/bin/{binary} --jobs 123 ",
+                cmd,
+            )
 
     def test_without_discovered_path_the_bare_binary_still_gets_the_variable(
         self, monkeypatch: pytest.MonkeyPatch
