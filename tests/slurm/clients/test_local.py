@@ -980,7 +980,7 @@ class TestLocalJobLogs:
 
         def slurm(argv):
             if argv[0] == "sacct" and "StdOut" in argv[-1]:
-                return f"logs/%x_%j.out||{proj}|train|alice|77|77\n", "", 0
+                return f"77|77|logs/%x_%j.out||{proj}|train|alice\n", "", 0
             return None
 
         local_slurm(slurm)
@@ -992,8 +992,8 @@ class TestLocalJobLogs:
         (tmp_path / "out" / "run_88.log").write_text("from workdir\n")
 
         def slurm(argv):
-            if argv[0] == "sacct" and argv[-1].startswith("WorkDir"):
-                return f"{tmp_path}|run|alice|88|88\n", "", 0
+            if argv[0] == "sacct" and "StdOut" not in argv[-1]:
+                return f"88|88|{tmp_path}|run|alice\n", "", 0
             return None
 
         local_slurm(slurm)

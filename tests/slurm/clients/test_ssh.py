@@ -536,7 +536,7 @@ class TestJobLogs:
 
         def slurm(argv):
             if argv[0] == "sacct" and "StdOut" in argv[-1]:
-                return f"logs/%x_%j.out||{tmp_path}|train|alice|77|77\n", "", 0
+                return f"77|77|logs/%x_%j.out||{tmp_path}|train|alice\n", "", 0
             return None
 
         client = _log_adapter(monkeypatch, _Cluster(slurm))
@@ -547,8 +547,8 @@ class TestJobLogs:
         (tmp_path / "logs" / "trial_51053.log").write_text("hello\n")
 
         def slurm(argv):
-            if argv[0] == "sacct" and argv[-1].startswith("WorkDir"):
-                return f"{tmp_path}|trial|alice|51053|51053\n", "", 0
+            if argv[0] == "sacct" and "StdOut" not in argv[-1]:
+                return f"51053|51053|{tmp_path}|trial|alice\n", "", 0
             return None
 
         cluster = _Cluster(slurm)

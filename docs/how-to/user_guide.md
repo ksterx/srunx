@@ -600,8 +600,8 @@ lookup). It tries, in order:
     `$SLURM_LOG_DIR`, then the current directory (local cluster) or your home
     directory to depth 3 (SSH cluster). `/tmp` is not one of these
     directories. With `--name`, a file named `<name>_<id>.log` / `.out` is
-    preferred for stdout; stderr still comes from a match such as
-    `slurm-<id>.err`.
+    preferred for stdout; stderr then comes only from a match in the same
+    directory, such as `slurm-<id>.err`.
 
 The two searches (steps 3 and 4) accept only regular files you own, under the
 directory searched and without control characters in their path, so a file
@@ -609,8 +609,10 @@ someone else put in a shared working directory or in `/tmp` is never shown. A
 symlinked search directory is followed; symlinks below it are not. Each read
 of a file found this way, including later reads of `--follow`, checks again
 that it is still a regular file you own and not a symlink; if someone replaced
-it, the read fails and the log is looked up again. Paths that Slurm itself
-reports (steps 1 and 2) are used as they are.
+it, the read fails and the log is looked up again. On an SSH cluster this
+check runs just before the file is opened, so a file swapped in that short gap
+is not caught; doing so needs write access to the log's directory. Paths that
+Slurm itself reports (steps 1 and 2) are used as they are.
 
 `%A`, `%a`, `%j`, `%x` and `%u` in the log path are expanded, so array tasks
 such as `srunx tail 123_4` work. For an array's own id (`srunx tail 123`)
@@ -627,9 +629,10 @@ cluster cannot be reached it reports the connection error and exits 1.
 `srunx tail --follow` polls every `--interval` seconds (default 2). When the
 log becomes shorter than what was already shown (a requeued job rewrote it),
 also while it was being read, a notice is printed and the log is shown again
-from its start. On a local
-cluster it stops once the job has finished; over SSH it keeps polling until
-Ctrl+C, like `tail -f`.
+from its start. Like `tail -f`, srunx notices a rewrite only by the smaller
+size: a log that was rewritten and has grown past the shown part again before
+the next poll is not noticed. On a local cluster it stops once the job has
+finished; over SSH it keeps polling until Ctrl+C, like `tail -f`.
 
 Over SSH the log lookup and reads also work when your login shell on the
 cluster is csh or tcsh.

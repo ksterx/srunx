@@ -385,7 +385,8 @@ def _from_scontrol(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
     if rc != 0:
         return None
     # One record per array task Slurm keeps apart (its pending tasks share
-    # one); text before the first record, such as a login banner, is not one.
+    # one); text before the first record, such as a login banner, is not one,
+    # and neither is a record whose first line login output was glued to.
     blocks = re.split(r"(?m)^(?=[ \t]*JobId=)", out)
     records = [_scontrol_record(b) for b in blocks if re.match(r"[ \t]*JobId=", b)]
     return _pick(records, job_id)
@@ -447,13 +448,18 @@ _SACCT_JOB_ID = re.compile(r"\d+(?:_(?:\d+|\[[^\]]*\]))?")
 
 
 def _sacct_rows(out: str, rc: int, width: int) -> list[list[str]]:
-    """Rows of *width* fields with a job id; anything else is not a row."""
+    """Rows of *width* fields starting with a job id; anything else is not a row.
+
+    The job id comes first so that login output glued to the first line (a
+    profile that printed without a final newline) spoils the field that is
+    checked, and the row is dropped instead of yielding a wrong path.
+    """
     if rc != 0:
         return []
     rows = []
     for line in out.split("\n"):
         row = [f.strip() for f in line.split("|")]
-        if len(row) == width and _SACCT_JOB_ID.fullmatch(row[-2]):
+        if len(row) == width and _SACCT_JOB_ID.fullmatch(row[0]):
             rows.append(row)
     return rows
 
@@ -461,15 +467,17 @@ def _sacct_rows(out: str, rc: int, width: int) -> list[list[str]]:
 def _from_sacct(job_id: str, run_cmd: RunCmd) -> _JobFacts | None:
     base = ["sacct", "-j", job_id, "-X", "-n", "-P", "-o"]
     out, rc = _run(
-        run_cmd, [*base, "StdOut,StdErr,WorkDir,JobName,User,JobID,JobIDRaw"]
+        run_cmd, [*base, "JobID,JobIDRaw,StdOut,StdErr,WorkDir,JobName,User"]
     )
     rows = _sacct_rows(out, rc, 7)
     if not rows:
         # Older Slurm: sacct has no StdOut / StdErr fields.
-        out, rc = _run(run_cmd, [*base, "WorkDir,JobName,User,JobID,JobIDRaw"])
-        rows = [["", "", *row] for row in _sacct_rows(out, rc, 5)]
+        out, rc = _run(run_cmd, [*base, "JobID,JobIDRaw,WorkDir,JobName,User"])
+        rows = [
+            [jid, raw, "", "", *rest] for jid, raw, *rest in _sacct_rows(out, rc, 5)
+        ]
     records: list[_Record] = []
-    for stdout, stderr, workdir, name, user, jid, raw in rows:
+    for jid, raw, stdout, stderr, workdir, name, user in rows:
         task = array_task(jid)
         facts = _JobFacts(
             stdout=_clean(stdout),
@@ -568,7 +576,9 @@ def _find_newest(
     prefix = root if root == "/" else root + "/"
     found: list[str] = []
     for line in lines or ():
-        if not line.startswith(prefix) or _has_control(line):
+        # U+FFFD: a name that is not UTF-8, decoded with errors="replace",
+        # which no later read could open under the name received.
+        if not line.startswith(prefix) or _has_control(line) or "\ufffd" in line:
             continue
         parts = line[len(prefix) :].split("/")
         if len(parts) > depth or any(p in {"", ".", ".."} for p in parts):
@@ -610,6 +620,10 @@ def _pattern_names(ids: Sequence[str]) -> list[str]:
 
 def _basename(path: str) -> str:
     return path.rsplit("/", 1)[-1]
+
+
+def _dirname(path: str) -> str:
+    return path.rsplit("/", 1)[0]
 
 
 def _is_stderr_name(path: str) -> bool:
@@ -709,8 +723,9 @@ def resolve_log_paths(
     character, under the directory searched (a symlinked search root is
     followed, nothing below it is); reads check that again (see
     :func:`read_log`'s ``owned``). In the pattern search a file named after
-    *job_name* wins for its stream (stdout or stderr); a stream without one
-    takes the first match. Raises :class:`LogNotFoundError` listing every
+    *job_name* wins for its stream (stdout or stderr), and the other stream
+    then comes only from that file's directory; without one each stream takes
+    the first match. Raises :class:`LogNotFoundError` listing every
     source consulted, at once when a source reports the job as a pending
     array task.
     """
@@ -773,9 +788,13 @@ def resolve_log_paths(
             if seen and (not named or any(_basename(f) in named for f in seen)):
                 break
         if seen:
-            own_out, own_err = _split_streams(
-                [f for f in seen if _basename(f) in named]
-            )
+            own = [f for f in seen if _basename(f) in named]
+            if own:
+                # The other stream only from the named file's own directory:
+                # a slurm-<id>.err elsewhere may be another job with that id.
+                home = _dirname(own[0])
+                seen = [f for f in seen if _dirname(f) == home]
+            own_out, own_err = _split_streams(own)
             first_out, first_err = _split_streams(seen)
             return LogLocation(
                 own_out or first_out, own_err or first_err, "pattern", workdir
@@ -928,16 +947,26 @@ def _read_local(
             if size == 0:
                 return LogRead("", 0, False, 0)
             if tail_lines is not None:
-                f.seek(max(0, size - max_bytes))
                 # Bounded to the measured size: bytes appended since belong
                 # to the next call (next_offset is ``size``).
-                text = f.read(min(max_bytes, size)).decode("utf-8", "replace")
+                want = min(max_bytes, size)
+                f.seek(size - want)
+                data = f.read(want)
+                reset = False
+                if len(data) < want:
+                    # Cut while it was read (rewritten): the new file's end.
+                    size = os.fstat(f.fileno()).st_size
+                    want = min(max_bytes, size)
+                    f.seek(size - want)
+                    data = f.read(want)
+                    reset = True
+                text = data.decode("utf-8", "replace")
                 cut = size > max_bytes
                 lines = _split_lines(text)
                 if len(lines) > tail_lines:
                     text = "".join(lines[-tail_lines:])
                     cut = True
-                return LogRead(text, size, cut, size)
+                return LogRead(text, size - want + len(data), cut, size, reset)
             reset = offset > size
             if reset:
                 offset = 0  # the file was rewritten: start over, as tail -f does
@@ -981,13 +1010,20 @@ def read_log(
     ``offset=next_offset`` continues from the end. Otherwise bytes from
     *offset* onward are returned; when the file is shorter than *offset* it
     was rewritten (a requeued job), so it is read from the start and
-    ``reset`` is true, as when it became shorter while it was read.
-    ``truncated`` is true when more data remains (forward read) or was
-    dropped (tail read). Offsets and caps above 2**62 count as 2**62.
+    ``reset`` is true. A file that became shorter than the window while it
+    was read (forward or tail) is read once more, also with ``reset`` true,
+    so ``next_offset`` never points past what was read. A rewrite is seen
+    only by that size, as with ``tail -f``: one that grew past the window
+    again before it was measured is not. ``truncated`` is true when more
+    data remains (forward read) or was dropped (tail read). Offsets and caps
+    above 2**62 count as 2**62.
 
     ``owned=True`` (a path a search found, which someone may have replaced
     since) reads only a regular file of the user running the read; a symlink
-    or another user's file raises :class:`LogUnreadableError`.
+    or another user's file raises :class:`LogUnreadableError`. Over SSH the
+    check runs just before the file is opened by path; a swap in that gap
+    needs write access to the log's directory, which already allows
+    redirecting the paths Slurm reports (read unchecked).
 
     ``local=True`` reads the file in this process with ``O_NOFOLLOW`` (a
     symlink as the final component is refused, with no gap between check and
@@ -1019,25 +1055,27 @@ def read_log(
             run_cmd, path, tail=tail, offset=offset, max_bytes=max_bytes, owned=owned
         )
 
+    # A tail read is a window over the measured bytes only; ``tail -c N``
+    # alone would also return bytes appended after the size was taken.
+    tail = tail_lines is not None
+    w = window(tail=tail, offset=0 if tail else offset)
+    reset = w.reset
+    if w.cut:
+        # Rewritten while it was read: what arrived may be short or mixed,
+        # and the old size must not become the next offset. The new file is
+        # read again (a forward read from its start).
+        w, reset = window(tail=tail, offset=0), True
+        if w.cut:
+            return LogRead("", 0, True, w.size_after, True)
+
     if tail_lines is not None:
-        # A window over the measured bytes only; ``tail -c N`` alone would
-        # also return bytes appended after the size was taken.
-        w = window(tail=True, offset=0)
         content, truncated = w.content, w.size > max_bytes
         lines = _split_lines(content)
         if len(lines) > tail_lines:
             content = "".join(lines[-tail_lines:])
             truncated = True
-        return LogRead(content, w.size, truncated, w.size)
+        return LogRead(content, w.size, truncated, w.size, reset)
 
-    w = window(tail=False, offset=offset)
-    reset = w.reset
-    if w.cut:
-        # Rewritten while it was read: what arrived may be short or mixed,
-        # so the new file is read from the start.
-        w, reset = window(tail=False, offset=0), True
-        if w.cut:
-            return LogRead("", 0, True, w.size_after, True)
     next_offset = w.start + w.length
     return LogRead(w.content, next_offset, next_offset < w.size, w.size, reset)
 
@@ -1066,6 +1104,7 @@ def read_tail_lines(
     if lines <= 0:
         raise ValueError("lines must be positive")
     window = min(_TAIL_WINDOW, cap)
+    reset = False  # a window read found the file rewritten
     while True:
         r = read_log(
             path,
@@ -1075,15 +1114,16 @@ def read_tail_lines(
             local=local,
             owned=owned,
         )
+        reset = reset or r.reset
         got = _split_lines(r.content)
         if len(got) > lines:
-            return LogRead("".join(got[-lines:]), r.next_offset, True, r.size)
+            return LogRead("".join(got[-lines:]), r.next_offset, True, r.size, reset)
         if r.size is None or r.size <= window:
-            return LogRead(r.content, r.next_offset, False, r.size)
+            return LogRead(r.content, r.next_offset, False, r.size, reset)
         if window >= cap:
             # The window starts inside a line; keep it only if it is all there is.
             kept = got[1:] if len(got) > 1 else got
-            return LogRead("".join(kept), r.next_offset, True, r.size)
+            return LogRead("".join(kept), r.next_offset, True, r.size, reset)
         window = min(window * 16, cap)
 
 
