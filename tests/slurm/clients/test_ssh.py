@@ -280,6 +280,18 @@ class TestCancelMany:
             adapter.cancel_many([], name="train")
         assert commands == [UID_COMMAND]
 
+    def test_several_remote_clusters_are_refused(self):
+        """The remote shell found SLURM_CLUSTERS listing several clusters (after
+        the login profile) and stopped before scancel."""
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        adapter, commands = self._adapter(
+            ("srunx-scancel-refused=SLURM_CLUSTERS\n", "", 0)
+        )
+        with pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"):
+            adapter.cancel_many(["1", "2"])
+        assert commands == [remote_scancel_command(["scancel", "-v", "1", "2"])]
+
     def test_ssh_failure_is_a_transport_error(self):
         import paramiko
 
@@ -326,3 +338,84 @@ def test_direct_hostname_client_accepts_timeouts():
     assert client._client.connection.connect_timeout == 2.5
     assert client._client.connection.command_timeout == 30
     assert client.connection_spec.connect_timeout == 2.5
+
+
+class TestSingleCancel:
+    """#283: ``cancel`` / ``cancel_job`` run the same ``scancel -v`` as
+    ``cancel_many`` and raise unless scancel confirmed the cancel."""
+
+    @staticmethod
+    def _adapter(stdout: str, stderr: str, code: int = 0):
+        """A real adapter whose remote SLURM shell gives one fixed answer."""
+        import threading
+        from types import SimpleNamespace
+
+        commands: list[str] = []
+
+        def execute(cmd: str, *_a, **_k):
+            commands.append(cmd)
+            return stdout, stderr, code
+
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._io_lock = threading.RLock()
+        adapter._profile_name = "dgx"
+        adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+        adapter._client = SimpleNamespace(  # type: ignore[assignment]
+            slurm=SimpleNamespace(slurm_path=None, execute_slurm_command=execute)
+        )
+        return adapter, commands
+
+    @pytest.mark.parametrize("method", ["cancel", "cancel_job"])
+    def test_confirmed_cancel_uses_the_cleaned_verbose_command(self, method):
+        adapter, commands = self._adapter(EXIT_0, "scancel: Terminating job 123_4\n")
+        getattr(adapter, method)("123_4")
+        assert commands == [remote_scancel_command(["scancel", "-v", "123_4"])]
+
+    @pytest.mark.parametrize("method", ["cancel", "cancel_job"])
+    @pytest.mark.parametrize(
+        ("reason", "exit_code", "error"),
+        [
+            ("Invalid job id specified", 0, "JobNotFoundError"),
+            ("Job/step already completing or completed", 0, "JobAlreadyTerminalError"),
+            ("Access/permission denied", 210, "JobCancelRefusedError"),
+        ],
+    )
+    def test_scancel_refusals_raise(self, method, reason, exit_code, error):
+        from srunx.common import exceptions
+
+        stderr = (
+            "scancel: Terminating job 5\n"
+            f"scancel: error: Kill job error on job id 5: {reason}\n"
+        )
+        adapter, _ = self._adapter(f"srunx-scancel-exit={exit_code}\n", stderr)
+        with pytest.raises(getattr(exceptions, error)):
+            getattr(adapter, method)("5")
+
+    @pytest.mark.parametrize(
+        ("stdout", "stderr", "code"),
+        [
+            ("", "scancel: Terminating job 5\n", 255),  # shell died: no marker
+            (EXIT_0, "", 0),  # scancel said nothing about the id
+        ],
+    )
+    def test_unconfirmed_cancel_is_not_success(self, stdout, stderr, code):
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        adapter, _ = self._adapter(stdout, stderr, code)
+        with pytest.raises(SchedulerUnavailableError):
+            adapter.cancel("5")
+
+    @pytest.mark.parametrize("method", ["cancel", "cancel_job"])
+    def test_several_remote_clusters_are_a_refusal(self, method):
+        from srunx.common.exceptions import AmbiguousClustersError
+
+        adapter, _ = self._adapter("srunx-scancel-refused=SLURM_CLUSTERS\n", "")
+        with pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"):
+            getattr(adapter, method)("5")
+
+    @pytest.mark.parametrize("bad", ["0", "4294967294", "5_[3-1]"])
+    def test_ids_scancel_cannot_take_are_rejected_before_any_command(self, bad):
+        adapter, commands = self._adapter(EXIT_0, "")
+        with pytest.raises(ValueError):
+            adapter.cancel(bad)
+        assert commands == []

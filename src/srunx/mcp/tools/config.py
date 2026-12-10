@@ -15,7 +15,10 @@ def get_config(
     """Get the effective job defaults for a cluster (and optionally a project).
 
     Every value is reported with the config file it came from (``built-in``
-    when no file sets it).
+    when no file sets it). Configured ``env_vars`` are reported by name only
+    (``env_var_names``), as ``show_cluster`` does: they may hold API keys, so
+    their values never leave the machine through MCP (``srunx config show``
+    prints them for the user).
 
     Args:
         cluster: Cluster whose cluster-specific defaults apply. Omit to see
@@ -37,7 +40,7 @@ def get_config(
             environment={
                 "conda": config.environment.conda,
                 "venv": config.environment.venv,
-                "env_vars": config.environment.env_vars,
+                "env_var_names": sorted(config.environment.env_vars),
             },
             log_dir=config.log_dir,
             work_dir=config.work_dir,

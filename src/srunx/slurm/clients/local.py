@@ -35,8 +35,10 @@ from srunx.slurm.parsing import GPU_TRES_RE
 from srunx.slurm.scancel import (
     ScancelResult,
     classify_scancel,
+    raise_unless_cancelled,
     scancel_argv,
     scancel_env,
+    validate_scancel_job_id,
 )
 from srunx.utils import get_job_status, job_status_msg
 
@@ -483,35 +485,22 @@ class LocalClient:
         )
 
     def cancel(self, job_id: str) -> None:
-        """Cancel a SLURM job.
+        """Cancel a SLURM job: :meth:`cancel_many` for one id.
 
         Args:
             job_id: SLURM job ID to cancel.
 
         Raises:
-            JobNotFoundError: ``scancel`` does not know the job id.
-            subprocess.CalledProcessError: If job cancellation fails otherwise
-                (``stderr`` carries scancel's reason).
+            ValueError: scancel cannot take the id (checked before it runs).
+            JobNotFoundError, JobAlreadyTerminalError, JobCancelRefusedError,
+            SchedulerUnavailableError: scancel did not confirm the cancel
+                (see :func:`srunx.slurm.scancel.raise_unless_cancelled`).
         """
+        job_id = validate_scancel_job_id(job_id)
         logger.info(f"Cancelling job {job_id}")
-
-        try:
-            subprocess.run(
-                ["scancel", normalize_job_id(job_id)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            logger.info(f"Successfully cancelled job {job_id}")
-        except subprocess.CalledProcessError as e:
-            from srunx.common.exceptions import JobNotFoundError
-            from srunx.slurm.parsing import is_invalid_job_id_error
-
-            reason = (e.stderr or "").strip()
-            logger.error(f"Failed to cancel job {job_id}: {e} {reason}")
-            if is_invalid_job_id_error(e.stderr):
-                raise JobNotFoundError(f"Job {job_id} not found") from e
-            raise
+        # Callers report a failure (an ended job is routine in a run cancel).
+        raise_unless_cancelled(self.cancel_many([job_id]).outcomes[0])
+        logger.info(f"Successfully cancelled job {job_id}")
 
     def cancel_many(
         self,
@@ -523,14 +512,17 @@ class LocalClient:
         """Cancel *job_ids* (and/or this user's jobs matching the filters).
 
         One ``scancel -v``; filters carry ``--user=<this process's uid>``.
-        ``SLURM_CLUSTERS`` and ``SCANCEL_*`` are not passed on (see
-        :data:`srunx.slurm.scancel.SCANCEL_ENV_VARS`).
+        ``SCANCEL_*`` are not passed on; one ``SLURM_CLUSTERS`` cluster is
+        (see :func:`srunx.slurm.scancel.scancel_env`).
         Never raises for scancel's answer: each id's outcome is in the result.
-        Raises ``ValueError`` for a malformed id or state before running anything.
+        Raises ``ValueError`` for a malformed id or state, and
+        :class:`~srunx.common.exceptions.AmbiguousClustersError` when
+        ``SLURM_CLUSTERS`` names several clusters, before running anything.
         """
         has_filter = name is not None or state is not None
         user = str(os.getuid()) if has_filter else None
         argv = scancel_argv(job_ids, name=name, state=state, user=user)
+        env = scancel_env(os.environ)
         ids = list(job_ids)
         logger.info(f"Running {' '.join(argv)}")
         try:
@@ -539,7 +531,7 @@ class LocalClient:
                 capture_output=True,
                 text=True,
                 check=False,
-                env=scancel_env(os.environ),
+                env=env,
             )
             returncode, stderr = proc.returncode, proc.stderr or ""
             # A negative return code is death by signal: scancel may have
@@ -661,7 +653,9 @@ class LocalClient:
         A task id (``123_4``) is answered only by its own row; a range row
         (``123_[1-5]``) never stands in for it. An array's parent id is
         answered by aggregating its task / range rows (see
-        :mod:`srunx.slurm.array_state`).
+        :mod:`srunx.slurm.array_state`). Both commands run with
+        ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
+        array that still cannot be read makes the parent ``UNKNOWN``.
 
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
@@ -676,17 +670,20 @@ class LocalClient:
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.parsing import (
+            FULL_ARRAY_ENV,
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
             is_invalid_job_id_error,
-            sacct_status_snapshot,
-            squeue_status_snapshot,
+            parse_sacct_status_rows,
+            parse_squeue_status_rows,
         )
 
         if not job_ids:
             return {}
 
         ids = [normalize_job_id(j) for j in job_ids]
+        query_env = {**os.environ, **FULL_ARRAY_ENV}
+        unreadable: set[str] = set()
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
         squeue_cmd = [
@@ -701,7 +698,7 @@ class LocalClient:
         squeue_res: subprocess.CompletedProcess[str] | None
         try:
             squeue_res = subprocess.run(
-                squeue_cmd, capture_output=True, text=True, check=False
+                squeue_cmd, capture_output=True, text=True, check=False, env=query_env
             )
         except FileNotFoundError as exc:
             squeue_res = None
@@ -715,14 +712,9 @@ class LocalClient:
 
         squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
-            for line in squeue_res.stdout.strip().splitlines():
-                parts = line.split("|")
-                if len(parts) < 5:
-                    continue
-                jid = try_parse_job_id(parts[0].strip())
-                if jid is None:
-                    continue
-                squeue_rows.append((jid, squeue_status_snapshot(jid, parts)))
+            squeue_rows = parse_squeue_status_rows(
+                squeue_res.stdout, unreadable=unreadable
+            )
 
         accounting_down: list[str] = []
 
@@ -740,7 +732,11 @@ class LocalClient:
             ]
             try:
                 sacct_res = subprocess.run(
-                    sacct_cmd, capture_output=True, text=True, check=False
+                    sacct_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=query_env,
                 )
             except FileNotFoundError:
                 accounting_down.append("sacct not found")
@@ -751,21 +747,7 @@ class LocalClient:
                     f"{(sacct_res.stderr or '').strip()}"
                 )
                 return None
-
-            rows: list[tuple[str, JobSnapshot]] = []
-            for line in sacct_res.stdout.strip().splitlines():
-                parts = line.split("|")
-                if len(parts) < 6:
-                    continue
-                # Skip sub-steps like "12345.batch"
-                raw_id = parts[0].strip()
-                if "." in raw_id:
-                    continue
-                jid = try_parse_job_id(raw_id)
-                if jid is None:
-                    continue
-                rows.append((jid, sacct_status_snapshot(jid, parts)))
-            return rows
+            return parse_sacct_status_rows(sacct_res.stdout, unreadable=unreadable)
 
         recorded = recorded_array_ids(
             [j for j in ids if array_task(j) is None], scheduler_key="local"
@@ -775,6 +757,7 @@ class LocalClient:
             squeue_rows,
             fetch_accounting=fetch_accounting,
             recorded_arrays=recorded,
+            unreadable=unreadable,
         )
         # Neither source could be asked: "no rows" would be a guess.
         if strict and squeue_failure is not None and accounting_down:

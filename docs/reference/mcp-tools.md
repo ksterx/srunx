@@ -124,13 +124,14 @@ Get the status of a specific SLURM job.
 
 ### cancel_job
 
-Cancel a running or pending SLURM job.
+Cancel a running or pending SLURM job. Runs `scancel -v` (the same call as
+`srunx scancel`) and succeeds only when scancel confirmed the cancel.
 
 **Parameters:**
 
 | Name        | Type        | Required | Default | Description                                                                  |
 |-------------|-------------|----------|---------|------------------------------------------------------------------------------|
-| `job_id`    | str         | Yes      |         | SLURM job ID to cancel                                                       |
+| `job_id`    | str         | Yes      |         | SLURM job ID to cancel: `123`, array task `123_4` or range `123_[1-3]`       |
 | `cluster` | str | Yes |  | Cluster name (see `list_clusters`). Required — MCP never picks a cluster implicitly |
 
 **Return value:**
@@ -142,6 +143,22 @@ Cancel a running or pending SLURM job.
   "message": "Job cancelled"
 }
 ```
+
+**Error responses:**
+
+Errors are returned with `{"success": false, "error": "...", "error_code": "..."}`:
+
+- `usage_error` — an id scancel cannot take (job id 1..4294967293, task ids
+  0..4000000, no leading zeros, `[a-b,c]` ranges only), checked before the
+  cluster is contacted
+- `not_found` — scancel does not know the id (`Invalid job id specified`)
+- `already_terminal` — the job is already completing or completed
+- `submit_failed` — scancel refused (e.g. another user's job), or
+  `SLURM_CLUSTERS` names several clusters where scancel would run, so srunx
+  did not run it
+- `unavailable` — nothing confirmed the cancel (scancel did not finish, the
+  controller was not reached, or the cluster could not be contacted); the job
+  may still be running and the call can be retried
 
 ### get_job_logs
 
@@ -457,7 +474,9 @@ hidden directories, `node_modules`, `.venv`, and `__pycache__`.
 ### get_workflow
 
 Read and parse a workflow YAML file, returning its full structure including
-resource and environment configuration for each job.
+resource and environment configuration for each job. Environment variables
+are reported by name only (`env_var_names`), since a job without its own
+inherits the configured ones; the YAML itself is in `raw_yaml`.
 
 **Parameters:**
 
@@ -493,7 +512,7 @@ resource and environment configuration for each job.
       "environment": {
         "conda": "ml_env",
         "venv": null,
-        "env_vars": {}
+        "env_var_names": []
       }
     }
   ],
@@ -662,7 +681,8 @@ the count stays exact, and the list is never silently shortened.
 
 Get the effective job defaults for a cluster (and optionally a project). Every
 value is reported with the config file it came from (`built-in` when no file
-sets it).
+sets it). Configured `env_vars` are reported by name only (`env_var_names`),
+because they may hold API keys; `srunx config show` prints their values.
 
 **Parameters:**
 
@@ -691,7 +711,7 @@ sets it).
   "environment": {
     "conda": null,
     "venv": null,
-    "env_vars": {}
+    "env_var_names": ["WANDB_API_KEY"]
   },
   "log_dir": "logs",
   "work_dir": null,

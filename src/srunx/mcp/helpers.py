@@ -124,6 +124,8 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
     Anything unrecognised is ``internal_error``.
     """
     from srunx.common.exceptions import (
+        JobAlreadyTerminalError,
+        JobCancelRefusedError,
         JobNotFoundError,
         SbatchIndeterminateError,
         SbatchSubmitError,
@@ -196,7 +198,13 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return unavailable(message, message)
     if isinstance(
         exc,
-        (SbatchSubmissionError, SbatchSubmitError, SubmissionError, TransportError),
+        (
+            SbatchSubmissionError,
+            SbatchSubmitError,
+            SubmissionError,
+            TransportError,
+            JobCancelRefusedError,
+        ),
     ):
         return err(message, code="submit_failed")
     if isinstance(exc, LogNotFoundError):
@@ -207,6 +215,8 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return err(message, code="not_found")
     if isinstance(exc, RunAlreadyTerminalError):
         return err(message, code="already_terminal", status=exc.status)
+    if isinstance(exc, JobAlreadyTerminalError):
+        return err(message, code="already_terminal")
     if isinstance(exc, RunTargetMismatchError):
         return err(
             message,

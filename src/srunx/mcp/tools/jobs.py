@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from srunx.common.config import SrunxConfig, load_settings
+from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
 from srunx.domain import Job
 from srunx.domain.jobs import validate_env_var_key
@@ -27,6 +28,7 @@ from srunx.mcp.helpers import (
     mount_busy,
     ok,
     require_approved,
+    unavailable,
     validate_job_id,
 )
 from srunx.mcp.tools.notifications import attach_by_endpoint_name, resolve_endpoint
@@ -46,6 +48,7 @@ from srunx.slurm.queue_filters import (
     filter_by_job_ids,
     filter_queue_jobs,
 )
+from srunx.slurm.scancel import validate_scancel_job_id
 from srunx.slurm.waits import MAX_WAIT_SECONDS, wait_for_terminal
 from srunx.sync import approval
 from srunx.transport import slurm_runner_for
@@ -548,21 +551,28 @@ async def wait_for_job(
 def cancel_job(job_id: str, cluster: str | None = None) -> dict[str, Any]:
     """Cancel a running or pending SLURM job.
 
+    Runs ``scancel -v`` and succeeds only when scancel confirmed the cancel.
+    Errors: ``not_found`` (scancel does not know the id), ``already_terminal``
+    (already completing or completed), ``submit_failed`` (scancel refused,
+    e.g. another user's job, or the cluster's ``SLURM_CLUSTERS`` lists
+    several clusters so the job's cluster is unknown), ``unavailable`` (nothing confirmed, e.g. the
+    cluster could not be reached; the job may still run), ``usage_error``
+    (an id scancel cannot take, checked before the cluster is contacted).
+
     Args:
-        job_id: SLURM job ID to cancel
+        job_id: SLURM job ID to cancel: ``123``, array task ``123_4`` or
+            range ``123_[1-3]``.
         cluster: Cluster name (required; see ``list_clusters``).
     """
     try:
         job_id = validate_job_id(job_id)
+        validate_scancel_job_id(job_id)
         with mcp_transport(cluster) as rt:
             rt.job_ops.cancel(job_id)
             return ok(job_id=job_id, message="Job cancelled")
-    except subprocess.CalledProcessError as e:
-        # scancel answered and refused: the same code the SSH path gives
-        # (its refusal is a TransportError), not ``unavailable``.
-        reason = (e.stderr or "").strip().splitlines()
-        detail = reason[0] if reason else f"exit {e.returncode}"
-        return err(f"scancel refused job {job_id}: {detail}", code="submit_failed")
+    except TransportError as e:
+        # Nothing reached scancel or its answer was lost: retrying is safe.
+        return unavailable(f"Could not cancel job {job_id}", str(e))
     except Exception as e:
         return error_from_exception(e)
 

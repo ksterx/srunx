@@ -392,38 +392,100 @@ class TestArrayJobIds:
         with pytest.raises(ValueError):
             LocalClient().queue_by_ids(["12a"])
 
-    def test_cancel_passes_array_task_id_to_scancel(self) -> None:
-        with patch("srunx.slurm.clients.local.subprocess.run") as run:
-            LocalClient().cancel("123_4")
-        run.assert_called_once_with(
-            ["scancel", "123_4"], check=True, capture_output=True, text=True
-        )
-
-    def test_cancel_unknown_job_raises_job_not_found(self) -> None:
-        import subprocess
-
-        from srunx.common.exceptions import JobNotFoundError
-
-        exc = subprocess.CalledProcessError(
-            1, ["scancel", "99999"], stderr="scancel: error: Invalid job id specified\n"
-        )
+    def test_cancel_runs_verbose_scancel_on_the_inherited_cluster(self) -> None:
+        """#283: the single-id cancel is the same ``scancel -v`` as cancel_many;
+        one inherited ``SLURM_CLUSTERS`` cluster (where sbatch put the job) is
+        kept, ``SCANCEL_*`` options are not."""
         with (
-            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
-            pytest.raises(JobNotFoundError),
+            patch.dict(
+                os.environ,
+                {"SLURM_CLUSTERS": "gpu", "SCANCEL_STATE": "PD", "SRUNX_KEEP": "1"},
+            ),
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", stderr="scancel: Terminating job 123_4\n"),
+            ) as run,
         ):
-            LocalClient().cancel("99999")
+            LocalClient().cancel("123_4")
+        run.assert_called_once()
+        assert run.call_args.args[0] == ["scancel", "-v", "123_4"]
+        env = run.call_args.kwargs["env"]
+        assert env["SLURM_CLUSTERS"] == "gpu"
+        assert "SCANCEL_STATE" not in env
+        assert env["SRUNX_KEEP"] == "1"
 
-    def test_cancel_other_refusal_keeps_called_process_error(self) -> None:
-        import subprocess
+    @pytest.mark.parametrize("method", ["cancel", "cancel_many"])
+    def test_several_inherited_clusters_are_refused_before_scancel(
+        self, method: str
+    ) -> None:
+        """scancel would act on every listed cluster, and the job's is unknown."""
+        from srunx.common.exceptions import AmbiguousClustersError
 
-        exc = subprocess.CalledProcessError(
-            1, ["scancel", "5"], stderr="scancel: error: Access/permission denied\n"
+        arg = "5" if method == "cancel" else ["5"]
+        with (
+            patch.dict(os.environ, {"SLURM_CLUSTERS": "gpu,cpu"}),
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            pytest.raises(AmbiguousClustersError, match="SLURM_CLUSTERS"),
+        ):
+            getattr(LocalClient(), method)(arg)
+        run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("reason", "returncode", "error"),
+        [
+            ("Invalid job id specified", 0, "JobNotFoundError"),
+            ("Job/step already completing or completed", 0, "JobAlreadyTerminalError"),
+            ("Access/permission denied", 210, "JobCancelRefusedError"),
+        ],
+    )
+    def test_cancel_reports_scancel_refusals(
+        self, reason: str, returncode: int, error: str
+    ) -> None:
+        """scancel exits 0 for unknown / finished ids under the default signal,
+        so only the ``-v`` error line tells they were not cancelled."""
+        from srunx.common import exceptions
+
+        stderr = (
+            "scancel: Terminating job 5\n"
+            f"scancel: error: Kill job error on job id 5: {reason}\n"
         )
         with (
-            patch("srunx.slurm.clients.local.subprocess.run", side_effect=exc),
-            pytest.raises(subprocess.CalledProcessError),
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", returncode=returncode, stderr=stderr),
+            ),
+            pytest.raises(getattr(exceptions, error)),
         ):
             LocalClient().cancel("5")
+
+    @pytest.mark.parametrize(
+        ("returncode", "stderr"),
+        [(-9, "scancel: Terminating job 5\n"), (0, "")],
+    )
+    def test_unconfirmed_cancel_is_not_success(
+        self, returncode: int, stderr: str
+    ) -> None:
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        with (
+            patch(
+                "srunx.slurm.clients.local.subprocess.run",
+                return_value=_completed("", returncode=returncode, stderr=stderr),
+            ),
+            pytest.raises(SchedulerUnavailableError),
+        ):
+            LocalClient().cancel("5")
+
+    @pytest.mark.parametrize("bad", ["0", "007", "4294967294", "5_[3-1]", "5_[1-5%2]"])
+    def test_cancel_rejects_ids_scancel_cannot_take_before_running(
+        self, bad: str
+    ) -> None:
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run") as run,
+            pytest.raises(ValueError),
+        ):
+            LocalClient().cancel(bad)
+        run.assert_not_called()
 
     def test_cancel_many_runs_one_verbose_scancel_for_every_id(self) -> None:
         from srunx.slurm.scancel import CancelOutcome
@@ -466,11 +528,11 @@ class TestArrayJobIds:
         assert result.outcomes == []
         assert result.returncode == 0
 
-    def test_cancel_many_drops_inherited_cluster_and_scancel_variables(self) -> None:
+    def test_cancel_many_keeps_one_cluster_and_drops_scancel_variables(self) -> None:
         with (
             patch.dict(
                 os.environ,
-                {"SLURM_CLUSTERS": "a,b", "SCANCEL_NAME": "x", "SRUNX_KEEP": "1"},
+                {"SLURM_CLUSTERS": "gpu", "SCANCEL_NAME": "x", "SRUNX_KEEP": "1"},
             ),
             patch(
                 "srunx.slurm.clients.local.subprocess.run",
@@ -479,7 +541,7 @@ class TestArrayJobIds:
         ):
             LocalClient().cancel_many(["1"])
         env = run.call_args.kwargs["env"]
-        assert "SLURM_CLUSTERS" not in env
+        assert env["SLURM_CLUSTERS"] == "gpu"
         assert "SCANCEL_NAME" not in env
         assert env["SRUNX_KEEP"] == "1"
 
@@ -612,6 +674,48 @@ class TestArrayParentState:
     def test_non_array_id_keeps_exact_result(self) -> None:
         with self._patch(squeue="123|RUNNING|2026-01-01T00:00:00|0:10|n1\n"):
             assert LocalClient().queue_by_ids(["123"])["123"].status == "RUNNING"
+
+    def test_cut_range_row_makes_parent_unknown(self) -> None:
+        """#284: a 64-byte-cut range row must not leave the parent COMPLETED."""
+        with self._patch(
+            squeue=f"{SQUEUE_CUT}|PENDING|N/A|0:00|\n",
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_cut_range_row_in_accounting_only_makes_parent_unknown(self) -> None:
+        with self._patch(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n"
+            f"{SACCT_CUT}|PENDING|N/A|N/A|0:00|\n",
+        ):
+            assert LocalClient().queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_squeue_and_sacct_print_full_array_expressions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SLURM_BITSTR_LEN", raising=False)
+        envs: dict[str, object] = {}
+
+        def fake(cmd: list[str], **kw: object) -> MagicMock:
+            envs[cmd[0]] = kw.get("env")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            LocalClient().queue_by_ids(["123"])
+
+        assert set(envs) == {"squeue", "sacct"}
+        for env in envs.values():
+            assert isinstance(env, dict)
+            assert env["SLURM_BITSTR_LEN"] == "0"
+            assert env["PATH"] == os.environ["PATH"]
+        assert "SLURM_BITSTR_LEN" not in os.environ
+
+
+# Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
+# unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).
+SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
+SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
 
 
 class TestLocalStatusArrayParent:

@@ -20,6 +20,8 @@ import yaml  # type: ignore
 
 from srunx.callbacks import Callback
 from srunx.common.exceptions import (
+    JobAlreadyTerminalError,
+    JobNotFoundError,
     SbatchIndeterminateError,
     WorkflowValidationError,
 )
@@ -553,8 +555,14 @@ class WorkflowRunner:
                 for job_id in job_ids:
                     try:
                         cancel(job_id)
-                    except Exception as exc:  # noqa: BLE001 — often already finished
-                        logger.debug("cancel of job {} failed: {!r}", job_id, exc)
+                    except (JobAlreadyTerminalError, JobNotFoundError) as exc:
+                        logger.debug("job {} had already ended: {!r}", job_id, exc)
+                    except Exception as exc:  # noqa: BLE001 — the rest still go
+                        logger.warning(
+                            "cancel of job {} failed, it may still run: {!r}",
+                            job_id,
+                            exc,
+                        )
         except Exception as exc:  # noqa: BLE001 — never mask the cancel
             logger.warning("could not cancel submitted jobs {}: {!r}", job_ids, exc)
 

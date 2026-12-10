@@ -11,6 +11,7 @@ duplicating private helpers.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -34,7 +35,11 @@ def _validate_identifier(value: str, name: str) -> None:
 
 
 def _run_slurm_cmd(
-    client: SlurmSSHClient, cmd: str, *, timeout: float | None = None
+    client: SlurmSSHClient,
+    cmd: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
 ) -> str:
     """Execute a SLURM command on the remote host.
 
@@ -42,6 +47,10 @@ def _run_slurm_cmd(
     ``client._client.slurm.execute_slurm_command`` (which handles SLURM
     path resolution, environment setup, and login-shell wrapping).
     ``timeout`` overrides the cluster's command timeout for this call.
+
+    ``env`` is exported in that environment setup rather than prefixed to
+    *cmd*: the SLURM path rewrite only applies to a command that starts
+    with the bare binary name.
 
     Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
     when the cluster refuses the command to this user (e.g. ``sinfo`` is
@@ -52,9 +61,15 @@ def _run_slurm_cmd(
     """
     with client._io_lock:  # noqa: SLF001
         client._ensure_connected()
-        stdout, stderr, exit_code = client._client.slurm.execute_slurm_command(  # noqa: SLF001
-            cmd, timeout=timeout
-        )
+        slurm = client._client.slurm  # noqa: SLF001
+        if env:
+            stdout, stderr, exit_code = slurm.execute_slurm_command(
+                cmd, job_env_vars=dict(env), timeout=timeout
+            )
+        else:
+            stdout, stderr, exit_code = slurm.execute_slurm_command(
+                cmd, timeout=timeout
+            )
     if exit_code != 0:
         command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
         # A site wrapper may print its refusal on stdout.

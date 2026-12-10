@@ -35,8 +35,9 @@ srunx-specific commands that don't map to a SLURM binary:
 - `uv run srunx squeue --format json` - JSON always includes every field regardless of show flags
 - `srunx sbatch` exports `$SRUNX_CODE_DIR` (SSH: remote root of the mount holding the script, else the project's primary mount; local cluster: project root; `--snapshot`: the snapshot dir; unset without a project) so scripts can use the same paths across clusters and snapshots; per-cluster paths go in `[clusters.<c>.defaults.environment.env_vars]`
 - `uv run srunx scancel <job_id>` - Cancel a job (without `--cluster`, the job's cluster is looked up in srunx history; 0 or >1 matches is an error — same for `tail`; the banner then says `via job history`)
-- `uv run srunx scancel <id> <id> ...` - Cancel several jobs, including array forms (`123` = whole array, `123_4`, `123_[1-3]`; every id is checked before any cluster is contacted: job id 1..4294967293 and task ids 0..4000000, since Slurm stores them as uint32 and a larger number wraps to another job's id; no leading zeros; ranges of comma-separated ids / `start-end` with start <= end; squeue-only range forms like `[1-9:2]` / `[1-5%2]`, `0`, `4294967419` or `123_[3-1]` exit 2 and cancel nothing). The ids go to one native `scancel -v` per cluster; without `--cluster` each id is looked up in history (an array task or range also matches its recorded parent `123`) and the ids are cancelled per cluster, and an id with 0 or >1 history matches cancels nothing (exit 2, every such id named). `-v` matters: without it scancel hides unknown / already-finished ids and exits 0. scancel runs without `SLURM_CLUSTERS` (it would widen the target to other clusters) and every `SCANCEL_*` variable (they add filters or prompts), removed by prefix locally and over SSH (a bash `compgen -e` loop after srunx's environment setup). Each id is printed as cancelled (a `Terminating job <id>` line and no error) / not found / not cancelled (scancel's error, e.g. already finished) / may not be cancelled (scancel confirmed nothing); exit 1 unless every id was confirmed. The exit status is not used to judge success (scancel exits with the low 8 bits of a Slurm errno, e.g. 210 for `Access/permission denied`, while the other ids were cancelled). Instead srunx checks that scancel finished: locally a negative return code (killed by a signal), over SSH a missing `srunx-scancel-exit=<n>` marker the remote shell prints after scancel returns, means nothing is confirmed, because `Terminating` is logged before the kill request (a scancel killed while its shell survives still looks finished). Parsing in `src/srunx/slurm/scancel.py`
+- `uv run srunx scancel <id> <id> ...` - Cancel several jobs, including array forms (`123` = whole array, `123_4`, `123_[1-3]`; every id is checked before any cluster is contacted: job id 1..4294967293 and task ids 0..4000000, since Slurm stores them as uint32 and a larger number wraps to another job's id; no leading zeros; ranges of comma-separated ids / `start-end` with start <= end; squeue-only range forms like `[1-9:2]` / `[1-5%2]`, `0`, `4294967419` or `123_[3-1]` exit 2 and cancel nothing). The ids go to one native `scancel -v` per cluster; without `--cluster` each id is looked up in history (an array task or range also matches its recorded parent `123`) and the ids are cancelled per cluster, and an id with 0 or >1 history matches cancels nothing (exit 2, every such id named). `-v` matters: without it scancel hides unknown / already-finished ids and exits 0. scancel runs without any `SCANCEL_*` variable (they add filters or prompts; none selects clusters), removed by prefix locally and over SSH (a bash `compgen -e` loop after srunx's environment setup, login profile included). An inherited `SLURM_CLUSTERS` naming one cluster is kept, because sbatch / squeue / sacct honour it too and the job is there; an empty one is dropped; one naming several clusters (a comma) or `all` stops the cancel before scancel runs (`AmbiguousClustersError`: scancel would act on each listed cluster and the job's cluster is unknown). Over SSH the check runs in the remote shell after the profile, which prints `srunx-scancel-refused=SLURM_CLUSTERS` instead of running scancel; `srunx scancel` then prints one line for that cluster's ids (exit 1). Each id is printed as cancelled (a `Terminating job <id>` line and no error) / not found / not cancelled (scancel's error, e.g. already finished) / may not be cancelled (scancel confirmed nothing); exit 1 unless every id was confirmed. The exit status is not used to judge success (scancel exits with the low 8 bits of a Slurm errno, e.g. 210 for `Access/permission denied`, while the other ids were cancelled). Instead srunx checks that scancel finished: locally a negative return code (killed by a signal), over SSH a missing `srunx-scancel-exit=<n>` marker the remote shell prints after scancel returns, means nothing is confirmed, because `Terminating` is logged before the kill request (a scancel killed while its shell survives still looks finished). Parsing in `src/srunx/slurm/scancel.py`
 - `uv run srunx scancel --cluster <c> --name <name>` / `-n`, `--state PENDING|RUNNING|SUSPENDED` / `-t` - Cancel **your own** matching jobs on `<c>`: an explicit `--cluster` is required ($SRUNX_CLUSTER / project / `default_cluster` are not used), and srunx always adds `--user=<uid>` (`id -u` on the cluster, read from one `srunx-uid=<n>` marker line so login-profile output cannot mix in, failing closed; native scancel only limits filters with `--me`/`--user`, and `--me` needs Slurm 22.05). Prints the job ids and array ranges scancel reported terminating (a range such as `123_[0-99]` counts once, so the number is not a task count), or that nothing matched. A `--name` with a control character exits 2: scancel echoes the name into its stderr, so a newline could forge a `Terminating job` line. Not combinable with ids (exit 2): scancel skips non-matching ids silently. MCP `cancel_job` stays single-id
+- Single-id cancels outside the CLI (`cancel()` of the local and SSH clients, the SSH `cancel_job` alias; used by MCP `cancel_job`, Web `DELETE /api/jobs/{id}`, workflow / sweep cancel and the runner's cancel) are `cancel_many([id])`: the same `scancel -v`, id check before any call, environment handling (`SLURM_CLUSTERS` rule above; several clusters raise `AmbiguousClustersError`, a `JobCancelRefusedError`) and marker. They return only when scancel confirmed the cancel and otherwise raise (`srunx.slurm.scancel.raise_unless_cancelled`): `JobNotFoundError` (unknown id), `JobAlreadyTerminalError` (every error says already completing or completed), `JobCancelRefusedError` (other refusal), `SchedulerUnavailableError` (nothing confirmed, or the error says the controller was not reached: `Unable to contact slurm controller`, `Socket timed out`, `Slurm backup controller in standby mode`, `Zero Bytes were transmitted or received`). Web maps them to 404 / 422 / 502 / 502 (an id scancel cannot take is 400). A workflow / sweep cancel counts an already completing / completed job neither as cancelled nor as a warning, and an unknown id the same only when the job's last recorded status is terminal (the controller forgets finished jobs after `MinJobAge`); an unknown id still recorded as running is a warning naming the job (scancel may be asking another cluster). The runner's own cancel of its submitted jobs logs a warning for any failure other than those two
 - Argument errors of `scancel` exit 2 with one `Error: ...` line (Click's own parse errors, e.g. an unknown option, still use Typer's box)
 - `tail` finds logs of finished jobs via `sacct` (`StdOut`/`StdErr` when the Slurm version has them, otherwise a file named after the job ID under `WorkDir`)
 - `uv run srunx sinfo` - Partition / state / nodelist listing (same columns as native SLURM `sinfo`)
@@ -121,6 +122,13 @@ spelling, same meaning, everywhere:
   while any is active, otherwise the most severe accounting state, `UNKNOWN`
   (non-terminal) when accounting is unavailable. Range rows never decide a
   single task's state; ids the parsers do not model (`123+0`) are skipped.
+  The `queue_by_ids` lookups (local and SSH; ActiveWatchPoller, `status`,
+  MCP) run `squeue` / `sacct` with `SLURM_BITSTR_LEN=0`, as the `history`
+  refresh does, because otherwise both cut array expressions at 64 bytes; over
+  SSH the variable is exported in the environment setup so the command still
+  runs the discovered SLURM binary. A row of a requested array that still
+  cannot be read (`<id>_...`) makes the parent `UNKNOWN`, never an aggregate
+  of the readable rows.
 
 ##### Script defaults (`#SBATCH` vs config)
 `srunx sbatch script.sh` parses the script's `#SBATCH` directives (the set in
@@ -471,7 +479,12 @@ same job, sync, snapshot and workflow operations as the CLI.
   strings.
 - **Tools.** Jobs: `submit_job` (sbatch parity incl. `script_path`, `sbatch_args`,
   `snapshot`, `dry_run`; plans through `runtime/sbatch`), `list_jobs`,
-  `get_job_status`, `cancel_job`, `get_job_logs`, `wait_for_job`, `job_history`
+  `get_job_status`, `cancel_job` (`scancel -v`, success only when scancel
+  confirmed the cancel: `not_found` unknown id, `already_terminal` already
+  completing or completed, `submit_failed` refused (also `SLURM_CLUSTERS`
+  naming several clusters), `unavailable` nothing
+  confirmed or the cluster unreachable, `usage_error` an id scancel cannot
+  take, before any cluster call), `get_job_logs`, `wait_for_job`, `job_history`
   (srunx SQLite; refreshes non-terminal rows from the given `cluster` only, as
   `srunx history` does, unless `refresh=false`; unlearnable states are
   `UNKNOWN` plus `warnings`, not an error), `sacct` (cluster accounting). Cluster: `sinfo`,
@@ -487,8 +500,10 @@ same job, sync, snapshot and workflow operations as the CLI.
 - **Not exposed over MCP:** endpoint creation, cluster add / update / remove,
   config set / unset / delete, secrets. No tool output contains secrets file
   values, webhook URLs or key file contents
-  (`tests/integration/test_mcp_secret_exposure.py`). `get_config` still
-  reports configured `env_vars` values, as `srunx config show` does.
+  (`tests/integration/test_mcp_secret_exposure.py`). Configured `env_vars`
+  appear by name only (`env_var_names` in `get_config`, `show_cluster` and
+  `get_workflow`'s jobs);
+  `srunx config show` still prints their values for the user.
 - **Never blocks the event loop.** Cluster-touching tools are `async def`
   (`wait_for_job`, `wait_for_gpus`, `run_workflow`) or registered with
   `@blocking_tool()`, which runs the body in an anyio worker thread (with a
@@ -528,7 +543,10 @@ context (`submit_in_context`), so they see the same active config.
   run's recorded target first (`target_mismatch` changes nothing), then sets
   the cancel event and runs the shared cancel service
   (`runtime/workflow/cancel.py`; Web uses it too): scancel of the run's jobs,
-  `cancelled` status, watches closed. A cancelled run ends `cancelled`, never
+  `cancelled` status, watches closed. `cancelled_job_ids` lists the jobs
+  scancel confirmed, `warnings` the ones it did not; a job that had already
+  ended is in neither (an unknown id only when its last recorded status is
+  terminal). A cancelled run ends `cancelled`, never
   `failed`. Cancel is checked before each submission and retry (event and DB
   status, so a Web / other-process cancel is seen), inside the job monitor
   loops, and in sweep cells. A worker that stops on cancel scancels every job
@@ -707,7 +725,7 @@ src/srunx/
 │   ├── accounting.py  # sacct wrapper rows
 │   ├── logs.py        # resolve_log_paths + log reading (scontrol → squeue → sacct → WorkDir)
 │   ├── waits.py       # wait_for_terminal (shared by MCP wait tools)
-│   ├── scancel.py     # Multi-id `scancel -v` argv (owner-limited filters) + per-id outcome classification (cancel_many)
+│   ├── scancel.py     # Multi-id `scancel -v` argv (owner-limited filters) + per-id outcome classification (cancel_many) + raise_unless_cancelled (single-id cancel)
 │   ├── queue_filters.py, partitions.py
 │   └── states.py      # SLURM state normalisation
 │

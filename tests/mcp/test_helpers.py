@@ -311,6 +311,16 @@ class TestErrorFromException:
 
         assert self._map(JobNotFoundError("j"))["error_code"] == "not_found"
 
+    def test_job_cancel_verdicts(self):
+        from srunx.common.exceptions import (
+            JobAlreadyTerminalError,
+            JobCancelRefusedError,
+        )
+
+        r = self._map(JobAlreadyTerminalError("done"))
+        assert r["error_code"] == "already_terminal"
+        assert self._map(JobCancelRefusedError("no"))["error_code"] == "submit_failed"
+
     def test_snapshot_errors(self):
         from srunx.snapshot.errors import SnapshotError, SnapshotValidationError
 

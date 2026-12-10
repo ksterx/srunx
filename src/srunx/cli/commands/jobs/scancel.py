@@ -7,7 +7,8 @@ cluster in history stops the whole command (exit 2) before anything is
 cancelled. Each id is reported as cancelled (scancel confirmed it), not found,
 not cancelled (scancel refused it) or "may not be cancelled" (scancel confirmed
 nothing, e.g. it did not finish), and the exit code is 1 when any id was not
-confirmed cancelled.
+confirmed cancelled. When ``SLURM_CLUSTERS`` names several clusters where
+scancel would run, scancel is not run for that cluster's ids (one line).
 
 ``--name`` / ``--state`` need an explicit ``--cluster`` and only reach the
 caller's own jobs there (``--user=<uid>`` is always added; native scancel
@@ -29,6 +30,7 @@ from srunx.cli._helpers.transport import (
     resolve_transport,
 )
 from srunx.cli._helpers.transport_options import ClusterOpt, QuietOpt
+from srunx.common.exceptions import AmbiguousClustersError
 from srunx.slurm.scancel import (
     CancelOutcome,
     ScancelResult,
@@ -72,7 +74,7 @@ def _cancel_group(
             cluster=cluster, source_override=source, quiet=quiet
         ) as rt:
             return _cancel_many(rt, job_ids).outcomes
-    except (typer.Exit, typer.BadParameter):
+    except (typer.Exit, typer.BadParameter, AmbiguousClustersError):
         raise
     except Exception as exc:  # noqa: BLE001 — one cluster failing must not hide the others' results
         return [CancelOutcome(j, "unknown", str(exc)) for j in job_ids]
@@ -100,6 +102,9 @@ def _cancel_by_filter(
             result = _cancel_many(rt, [], name=name, state=state)
     except (typer.Exit, typer.BadParameter):
         raise
+    except AmbiguousClustersError as exc:  # scancel never ran
+        typer.secho(f"Error: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1) from None
     except Exception as exc:  # noqa: BLE001 — reported as one line, exit 1
         typer.secho(f"Error running scancel: {exc}", err=True, fg=typer.colors.RED)
         raise typer.Exit(code=1) from None
@@ -218,7 +223,17 @@ def scancel(
     console = Console()
     failed = False
     for target, source, group_ids in groups:
-        for outcome in _cancel_group(target, source, group_ids, quiet):
+        try:
+            outcomes = _cancel_group(target, source, group_ids, quiet)
+        except AmbiguousClustersError as exc:  # scancel never ran: one line
+            typer.secho(
+                f"Jobs {', '.join(group_ids)} not cancelled on {target}: {exc}",
+                err=True,
+                fg=typer.colors.RED,
+            )
+            failed = True
+            continue
+        for outcome in outcomes:
             _report(outcome, console)
             failed |= outcome.status != "cancelled"
     if failed:
