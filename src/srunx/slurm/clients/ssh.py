@@ -87,7 +87,9 @@ from srunx.slurm.logs import (
     read_job_logs,
 )
 from srunx.slurm.scancel import (
+    SCANCEL_ENV_PREFIXES,
     UID_COMMAND,
+    CancelOutcome,
     ScancelResult,
     classify_scancel,
     parse_scancel_exit,
@@ -106,6 +108,7 @@ from srunx.ssh.core.config import (
     ProxySettings,
     connection_params,
 )
+from srunx.ssh.core.slurm import failed_unset_variable
 from srunx.ssh.core.ssh_config import KeyFilename
 
 if TYPE_CHECKING:
@@ -754,7 +757,9 @@ class SlurmSSHClient:
         cluster's command timeout (see :attr:`long_command_timeout`).
         Variables named with one of ``unset_env_prefixes`` are unset after the
         login files, before *cmd*; one that cannot be unset (read-only) ends
-        the command with exit 1 before *cmd* runs.
+        the command with exit 1 before *cmd* runs. The environment setup, that
+        loop and *cmd* are joined with ``&&``, so a failed setup step stops
+        *cmd* too.
 
         Raises:
             TransportError: The command could not be run (connection lost,
@@ -766,9 +771,11 @@ class SlurmSSHClient:
             slurm = self._client.slurm
             # execute_slurm_command only rewrites a command that *starts with* a
             # SLURM binary; a chained command gets the discovered directory on
-            # PATH instead.
+            # PATH instead. ``&&`` keeps *cmd* in the setup's chain (#300);
+            # ``|| true`` keeps a read-only PATH from stopping it, as before.
             if slurm.slurm_path:
-                cmd = f'export PATH={shlex.quote(slurm.slurm_path)}:"$PATH"; {cmd}'
+                path = shlex.quote(slurm.slurm_path)
+                cmd = f'{{ export PATH={path}:"$PATH" || true; }} && {cmd}'
             options: dict[str, Any] = {}
             if unset_env_prefixes:
                 options["unset_env_prefixes"] = tuple(unset_env_prefixes)
@@ -969,15 +976,19 @@ class SlurmSSHClient:
     ) -> ScancelResult:
         """Cancel *job_ids* (and/or the remote user's jobs matching the filters).
 
-        One remote ``scancel -v`` with ``SCANCEL_*`` unset, followed by a
-        completion marker (:func:`~srunx.slurm.scancel.remote_scancel_command`);
-        filters carry ``--user=<uid>`` where the uid is read with ``id -u``
-        first (a failure there cancels nothing and raises
-        :class:`RemoteCommandError`). One remote ``SLURM_CLUSTERS`` cluster is
-        kept; when it names several, the remote shell does not run scancel and
-        :class:`AmbiguousClustersError` is raised. scancel's answer never
-        raises: each id's outcome is in the result. SSH-layer failures raise
-        :class:`TransportError` subclasses, like :meth:`cancel`.
+        One remote ``scancel -v`` with ``SCANCEL_*`` unset by the shared
+        unset loop, followed by a completion marker
+        (:func:`~srunx.slurm.scancel.remote_scancel_command`); setup, loop and
+        scancel are joined with ``&&``, so a failed setup step or a read-only
+        ``SCANCEL_*`` variable stops scancel and every id is ``unknown`` (the
+        latter also sets ``not_run``, naming the variable). Filters carry
+        ``--user=<uid>`` where the uid is read with ``id -u`` first (a failure
+        there cancels nothing and raises :class:`RemoteCommandError`). One
+        remote ``SLURM_CLUSTERS`` cluster is kept; when it names several, the
+        remote shell does not run scancel and :class:`AmbiguousClustersError`
+        is raised. scancel's answer never raises: each id's outcome is in the
+        result. SSH-layer failures raise :class:`TransportError` subclasses,
+        like :meth:`cancel`.
         """
         import paramiko
 
@@ -1003,7 +1014,9 @@ class SlurmSSHClient:
                         f"Could not read the remote uid: {exc}"
                     ) from exc
             argv = scancel_argv(ids, name=name, state=state, user=user)
-            stdout, stderr, code = self.run_slurm_command(remote_scancel_command(argv))
+            stdout, stderr, code = self.run_slurm_command(
+                remote_scancel_command(argv), unset_env_prefixes=SCANCEL_ENV_PREFIXES
+            )
         except paramiko.AuthenticationException as exc:
             raise TransportAuthError(f"SSH authentication failed: {exc}") from exc
         except TimeoutError as exc:
@@ -1013,8 +1026,19 @@ class SlurmSSHClient:
         if parse_scancel_refusal(stdout) == "SLURM_CLUSTERS":
             raise AmbiguousClustersError()
         # The marker is printed only once scancel has returned; without it the
-        # remote side may have stopped between "Terminating" and the kill.
+        # remote side may have stopped between "Terminating" and the kill, or
+        # before scancel started.
         scancel_exit = parse_scancel_exit(stdout)
+        if scancel_exit is None and (variable := failed_unset_variable(stderr)):
+            not_run = (
+                f"scancel did not run: {variable} is read-only in the cluster's "
+                "login environment, so srunx cannot unset it; remove the "
+                "readonly setting from the login files"
+            )
+            unknown = [CancelOutcome(j, "unknown", not_run) for j in ids]
+            return ScancelResult(
+                unknown, code, stderr, completed=False, not_run=not_run
+            )
         completed = scancel_exit is not None
         returncode = scancel_exit if scancel_exit is not None else code
         outcomes = classify_scancel(ids, returncode, stderr, completed=completed)

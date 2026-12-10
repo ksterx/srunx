@@ -192,16 +192,22 @@ from srunx.slurm.scancel import UID_COMMAND, remote_scancel_command  # noqa: E40
 EXIT_0 = "srunx-scancel-exit=0\n"
 
 
+READ_ONLY = "srunx-unset-failed=SCANCEL_STATE\n"
+
+
 class TestCancelMany:
     @staticmethod
-    def _adapter(*answers):
-        """An adapter whose ``run_slurm_command`` gives *answers* in turn."""
+    def _adapter(*answers, options: list[dict] | None = None):
+        """An adapter whose ``run_slurm_command`` gives *answers* in turn
+        (the keyword arguments of each call go to *options*)."""
         commands: list[str] = []
         queue = list(answers)
         adapter = object.__new__(SlurmSSHClient)
 
-        def run(cmd: str):
+        def run(cmd: str, **kwargs):
             commands.append(cmd)
+            if options is not None:
+                options.append(kwargs)
             answer = queue.pop(0)
             if isinstance(answer, BaseException):
                 raise answer
@@ -233,8 +239,9 @@ class TestCancelMany:
 
     def test_filters_are_limited_to_the_remote_uid(self):
         # A login profile may print to stdout around the marker line.
+        options: list[dict] = []
         adapter, commands = self._adapter(
-            ("Welcome\nsrunx-uid=1001\n", "", 0), (EXIT_0, "", 0)
+            ("Welcome\nsrunx-uid=1001\n", "", 0), (EXIT_0, "", 0), options=options
         )
         adapter.cancel_many([], name="my job", state="R")
         assert commands == [
@@ -243,6 +250,46 @@ class TestCancelMany:
                 ["scancel", "-v", "--name=my job", "--state=R", "--user=1001"]
             ),
         ]
+        # Only scancel needs its own variables removed.
+        assert options == [{}, {"unset_env_prefixes": ("SCANCEL_",)}]
+
+    def test_scancel_runs_after_the_shared_unset_loop(self):
+        """#300: SCANCEL_* go through the same fail-closed loop as srunx's
+        own queries (joined to the setup and to scancel with ``&&``)."""
+        options: list[dict] = []
+        adapter, _ = self._adapter((EXIT_0, "", 0), options=options)
+        adapter.cancel_many(["1"])
+        assert options == [{"unset_env_prefixes": ("SCANCEL_",)}]
+
+    def test_read_only_variable_leaves_every_id_unconfirmed(self):
+        """#300: the loop stopped the shell before scancel; nothing is
+        confirmed and the variable is named."""
+        adapter, _ = self._adapter(("", READ_ONLY, 1))
+        result = adapter.cancel_many(["1", "2_[1-3]"])
+        assert result.completed is False
+        assert [o.status for o in result.outcomes] == ["unknown", "unknown"]
+        for outcome in result.outcomes:
+            assert "scancel did not run" in outcome.detail
+            assert "SCANCEL_STATE is read-only" in outcome.detail
+        assert result.not_run == result.outcomes[0].detail
+
+    def test_read_only_variable_stops_a_filter_cancel(self):
+        adapter, commands = self._adapter(
+            ("srunx-uid=1001\n", "", 0), ("", READ_ONLY, 1)
+        )
+        result = adapter.cancel_many([], name="train")
+        assert len(commands) == 2
+        assert result.outcomes == []
+        assert result.completed is False
+        assert result.not_run is not None and "SCANCEL_STATE" in result.not_run
+
+    def test_failed_setup_confirms_nothing(self):
+        """A setup step failed: the shell printed neither marker."""
+        adapter, _ = self._adapter(("", "", 1))
+        result = adapter.cancel_many(["1"])
+        assert result.completed is False
+        assert result.not_run is None
+        assert [o.status for o in result.outcomes] == ["unknown"]
 
     def test_errno_exit_keeps_confirmed_ids(self):
         from srunx.slurm.scancel import CancelOutcome
@@ -404,6 +451,18 @@ class TestSingleCancel:
         adapter, _ = self._adapter(stdout, stderr, code)
         with pytest.raises(SchedulerUnavailableError):
             adapter.cancel("5")
+
+    @pytest.mark.parametrize("method", ["cancel", "cancel_job"])
+    def test_read_only_scancel_variable_is_unavailable(self, method):
+        """#300: scancel did not run, as for any unconfirmed cancel."""
+        from srunx.common.exceptions import SchedulerUnavailableError
+
+        adapter, commands = self._adapter("", READ_ONLY, 1)
+        with pytest.raises(SchedulerUnavailableError) as info:
+            getattr(adapter, method)("5")
+        assert "Job 5 may not be cancelled" in str(info.value)
+        assert "SCANCEL_STATE" in str(info.value)
+        assert len(commands) == 1
 
     @pytest.mark.parametrize("method", ["cancel", "cancel_job"])
     def test_several_remote_clusters_are_a_refusal(self, method):

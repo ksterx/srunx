@@ -74,6 +74,13 @@ def unset_env_command(prefixes: Sequence[str]) -> str:
     )
 
 
+def failed_unset_variable(stderr: str) -> str | None:
+    """The variable the loop of :func:`unset_env_command` could not unset,
+    from its :data:`UNSET_FAILED_MARKER` line on *stderr*; ``None`` if none."""
+    match = _UNSET_FAILED_RE.search(stderr)
+    return match.group(1) if match else None
+
+
 # Redacts `export KEY='value'` values in log output so job --env secrets never
 # reach a debug sink. Sourced-secret-file lines carry no inline values.
 _EXPORT_REDACT_RE = re.compile(r"(export\s+[A-Za-z_][A-Za-z0-9_]*=')(?:[^']|'\\'')*'")
@@ -925,8 +932,8 @@ class SlurmRemoteClient:
         stdout, stderr, exit_code = self.execute_slurm_command(
             command, unset_env_prefixes=QUERY_ENV_PREFIXES
         )
-        if exit_code != 0 and (failed := _UNSET_FAILED_RE.search(stderr)):
-            raise QueryEnvironmentError(failed.group(1))
+        if exit_code != 0 and (variable := failed_unset_variable(stderr)):
+            raise QueryEnvironmentError(variable)
         return stdout, stderr, exit_code
 
     def monitor_job(
