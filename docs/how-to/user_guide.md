@@ -598,25 +598,34 @@ cancel it with `srunx scancel --cluster <cluster> <id>` before you run the
 workflow again. Without `--cluster` these commands ask your default cluster,
 not the one the workflow ran on.
 
+While a workflow (or `srunx sbatch --wait` on a local cluster) waits for a
+job, srunx asks `squeue` about it first, and only the cluster it submitted to
+(`squeue --local`). Slurm can requeue a job under the same id, for example
+after `PREEMPTED` or `NODE_FAIL`, while `sacct` still shows the run that
+ended. So srunx takes the end state from `sacct` (or `scontrol`) only for a job
+that `squeue` no longer lists. While `squeue` lists the job, or for an array
+any of its tasks, srunx keeps waiting. When `squeue` does not answer, srunx
+keeps waiting too, whatever `sacct` says, and warns at most every 5 minutes; on
+an SSH cluster `SRUNX_SSH_MONITOR_TIMEOUT` limits that wait. If `squeue` does
+not accept `--local` (Slurm before 17.11), srunx asks it again without the
+option.
+
 A job that ends in a failure state srunx has no status of its own for
 (`NODE_FAIL`, `OUT_OF_MEMORY`, `PREEMPTED`, `BOOT_FAIL`, `DEADLINE`) counts as
-failed and is retried like any failed job. Slurm can requeue a `PREEMPTED`,
-`NODE_FAIL` or `BOOT_FAIL` job under the same id, so for these srunx first asks
-`squeue` whether the job (or, for an array, any of its tasks) is queued again;
-if it is, srunx keeps waiting for it instead of submitting a second copy. srunx
-treats the job as ended only when `squeue` lists every row as ended, or no
-longer holds the job (`Invalid job id`; for an array task such as `123_4`,
-also no row at all). When `squeue` does not answer, returns no row for a plain
-job id, or `SLURM_CLUSTERS` names several clusters (or `all`) so its rows may
-belong to another cluster's job, srunx keeps waiting too, and warns at most
-every 5 minutes; `SRUNX_SSH_MONITOR_TIMEOUT` limits that wait.
+failed and is retried like any failed job. If `squeue` answers but no command
+knows the job for 5 minutes, srunx records its state as unknown and does not
+retry it.
 
 srunx removes inherited `SQUEUE_*` and `SACCT_*` variables before it asks for
 a job's state, because they filter what `squeue` and `sacct` print. If your
-login files make one of them read-only, srunx cannot ask at all: the workflow
-then stops watching the job right away and fails it without resubmitting it,
-with an error that names the job id, the cluster and the variable. Remove the
-`readonly` setting from your login files.
+login files make one of them read-only, srunx cannot ask at all. If
+`SLURM_CLUSTERS` names several clusters (or `all`), `squeue` prints the rows
+of each without saying which cluster a row comes from, so srunx cannot tell
+whether the job is still queued. In both cases the workflow stops watching the
+job right away and fails it without resubmitting it, with an error that names
+the job id, the cluster and the variable. Remove the `readonly` setting from
+your login files, or set `SLURM_CLUSTERS` to the one cluster the job runs on
+(or unset it).
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.

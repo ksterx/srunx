@@ -23,25 +23,24 @@ class TestSlurmProtocolCompliance:
         """``Slurm()`` must be a runtime-checkable JobOperations."""
         assert isinstance(Slurm(), JobOperations)
 
-    def test_status_delegates_to_retrieve(self) -> None:
-        """``status`` is a thin alias for ``retrieve`` on the happy path."""
-        from srunx.domain import BaseJob
+    def test_status_asks_queue_by_ids(self) -> None:
+        """``status`` asks ``queue_by_ids`` (squeue first, #304), strictly."""
+        from srunx.slurm.protocols import JobSnapshot
 
         s = Slurm()
-        job = BaseJob(name="j", job_id="12345")
-        with patch.object(s, "retrieve", return_value=job) as m:
-            assert s.status("12345") is job
-            m.assert_called_once_with("12345")
+        snap = JobSnapshot(status="RUNNING", name="j", nodelist="n1")
+        with patch.object(s, "queue_by_ids", return_value={"12345": snap}) as m:
+            job = s.status("12345")
+        m.assert_called_once_with(["12345"], strict=True)
+        assert (job.job_id, job.name, job.nodelist) == ("12345", "j", "n1")
+        assert job._status.value == "RUNNING"
 
     def test_status_wraps_unknown_id_into_job_not_found(self) -> None:
-        """``retrieve`` raises ValueError on missing jobs; status converts it."""
+        """A job neither squeue nor sacct knows is ``JobNotFoundError``."""
         from srunx.common.exceptions import JobNotFoundError
 
         s = Slurm()
-        with (
-            patch.object(s, "retrieve", side_effect=ValueError("no such job")),
-            patch.object(s, "queue_by_ids", return_value={}),
-        ):
+        with patch.object(s, "queue_by_ids", return_value={}):
             with pytest.raises(JobNotFoundError):
                 s.status("99999")
 
@@ -110,7 +109,6 @@ class TestSlurmSSHClientProtocolCompliance:
         for legacy_method in (
             "submit_job",
             "cancel_job",
-            "get_job_status",
             "list_jobs",
             "get_job_output",
         ):

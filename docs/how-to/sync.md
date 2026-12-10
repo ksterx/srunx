@@ -377,9 +377,9 @@ python train.py
         job_name="training",
     )
 
-    # 3. Monitor job
-    if job:
-        client.slurm.monitor_job(job)
+    # 3. Wait for the job to end before pulling, for example from a shell:
+    #    srunx watch jobs --cluster <name> <job id>
+    print(f"Submitted job {job.job_id}")
 
     # 4. Pull results back
     client._rsync_client.pull(

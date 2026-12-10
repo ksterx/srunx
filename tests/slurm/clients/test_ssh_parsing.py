@@ -1393,3 +1393,453 @@ class TestStatusFields:
         assert job["exit_code"] == "3:0"
         assert job["completed_at"].isoformat() == "2026-01-02T04:00:00"
         assert job["started_at"].isoformat() == "2026-01-02T03:00:00"
+
+
+# ── The monitors' own-cluster query (#299) ────────
+
+
+class TestScontrolProbeOfAnArray:
+    """#299: ``scontrol show job <id>`` of an array prints one record per
+    task; the first ``JobState=`` is a task's state, not the array's."""
+
+    @staticmethod
+    def _states(
+        monkeypatch: pytest.MonkeyPatch, job_id: str, scontrol: str
+    ) -> dict[str, str]:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
+            if cmd.startswith("scontrol"):
+                return scontrol
+            return ""
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: set(),
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._profile_name = "dgx"  # type: ignore[attr-defined]
+        return {j: s.status for j, s in adapter.queue_by_ids([job_id]).items()}
+
+    @pytest.mark.parametrize(
+        "scontrol",
+        [
+            "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED ExitCode=1:0\n\n"
+            "JobId=125 ArrayJobId=123 ArrayTaskId=1 JobState=RUNNING ExitCode=0:0\n",
+            "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED ExitCode=1:0\n",
+        ],
+        ids=["two-tasks", "one-task-left"],
+    )
+    def test_array_record_is_unknown(
+        self, monkeypatch: pytest.MonkeyPatch, scontrol: str
+    ) -> None:
+        assert self._states(monkeypatch, "123", scontrol) == {"123": "UNKNOWN"}
+
+    def test_several_records_are_unknown(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        scontrol = "JobId=7 JobState=FAILED\n\nJobId=8 JobState=RUNNING\n"
+        assert self._states(monkeypatch, "7", scontrol) == {"7": "UNKNOWN"}
+
+    def test_a_task_record_answers_for_its_task(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scontrol = (
+            "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobState=FAILED ExitCode=1:0\n"
+        )
+        assert self._states(monkeypatch, "123_4", scontrol) == {"123_4": "FAILED"}
+
+    def test_a_plain_job_record_still_answers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scontrol = "JobId=7 JobName=x JobState=COMPLETED ExitCode=0:0\n"
+        assert self._states(monkeypatch, "7", scontrol) == {"7": "COMPLETED"}
+
+
+class TestOwnClusterStatesInBash:
+    """``query_states(own_cluster=True)``, the workflow monitors' query, end
+    to end: the real command lines run in bash after a login profile, against
+    fake ``squeue`` / ``sacct`` / ``scontrol`` binaries (#291, #299)."""
+
+    @pytest.fixture
+    def cluster(self, tmp_path, monkeypatch: pytest.MonkeyPatch, real_subprocess):
+        import shutil
+        import subprocess
+        from types import SimpleNamespace
+
+        from srunx.ssh.core.slurm import SlurmRemoteClient
+
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash not installed")
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".bashrc").write_text("")
+        slurm_bin = tmp_path / "slurm-bin"
+        slurm_bin.mkdir()
+        log = tmp_path / "calls.log"
+        sent: list[str] = []
+
+        def run_in_bash(cmd: str, **_kw: object) -> tuple[str, str, int]:
+            sent.append(cmd)
+            wrapper = shlex.split(cmd)
+            assert wrapper[:3] == ["bash", "-l", "-c"]
+            done = subprocess.run(
+                [bash, "-c", wrapper[3]],
+                env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                capture_output=True,
+                text=True,
+            )
+            return done.stdout, done.stderr, done.returncode
+
+        conn = MagicMock()
+        conn.execute_command.side_effect = run_in_bash
+        remote = SlurmRemoteClient(conn, MagicMock())
+        remote._slurm_path = str(slurm_bin)
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: set(),
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._io_lock = threading.RLock()  # type: ignore[attr-defined]
+        adapter._profile_name = "dgx"  # type: ignore[attr-defined]
+        adapter._ensure_connected = lambda: None  # type: ignore[method-assign]
+        adapter._client = SimpleNamespace(slurm=remote)  # type: ignore[assignment]
+
+        def script(name: str, body: str) -> None:
+            path = slurm_bin / name
+            path.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n{body}\n')
+            path.chmod(0o755)
+
+        def setup(
+            *,
+            profile: str = "",
+            squeue: str = "",
+            squeue_err: str = "",
+            squeue_rc: int = 0,
+            sacct: str = "",
+            scontrol: str | None = None,
+        ) -> SlurmSSHClient:
+            (home / ".bashrc").write_text(profile)
+            err = f"printf '%s\\n' '{squeue_err}' >&2" if squeue_err else ""
+            script("squeue", f"printf '%s' '{squeue}'\n{err}\nexit {squeue_rc}")
+            script("sacct", f"printf '%s' '{sacct}'")
+            if scontrol is None:
+                script("scontrol", "exit 1")
+            else:
+                script("scontrol", f"printf '%s' '{scontrol}'")
+            return adapter
+
+        setup.script = script  # type: ignore[attr-defined]
+        setup.sent = sent  # type: ignore[attr-defined]
+        setup.calls = lambda: (  # type: ignore[attr-defined]
+            log.read_text().splitlines() if log.exists() else []
+        )
+        return setup
+
+    RUNNING_7 = "7|RUNNING|1767225600|0:10|n1|None|train\n"
+    INVALID = "slurm_load_jobs error: Invalid job id specified"
+
+    def test_running_job_is_answered_by_squeue(self, cluster) -> None:
+        answer = cluster(squeue=self.RUNNING_7).query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "RUNNING"
+        assert answer.from_accounting == frozenset()
+
+    @pytest.mark.parametrize("banner", ["Welcome to dgx", "motd: "])
+    def test_banner_without_final_newline_does_not_hide_the_row(
+        self, cluster, banner: str
+    ) -> None:
+        adapter = cluster(profile=f"printf '{banner}'\n", squeue=self.RUNNING_7)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "RUNNING"
+
+    def test_requeued_job_keeps_polling(self, cluster) -> None:
+        """sacct (no -D) still shows the preempted run; the controller lists
+        the job pending again under the same id."""
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(
+            squeue="7|PENDING|0|0:00||BeginTime|train\n",
+            sacct="7|PREEMPTED|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.states["7"].status == "PENDING"
+        assert EndWatch("7").judge(answer) not in END_STATES
+
+    def test_job_gone_from_the_queue_ends_with_the_accounting_state(
+        self, cluster
+    ) -> None:
+        """For one id, ``Invalid job id`` is squeue's answer: not queued."""
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(
+            squeue_err=self.INVALID,
+            squeue_rc=1,
+            sacct="7|NODE_FAIL|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.from_accounting == {"7"}
+        assert EndWatch("7").judge(answer) == "NODE_FAIL"
+
+    def test_invalid_job_id_for_several_ids_is_no_answer(self, cluster) -> None:
+        adapter = cluster(squeue_err=self.INVALID, squeue_rc=1)
+
+        answer = adapter.query_states(["7", "8"], own_cluster=True)
+
+        assert not answer.squeue_answered
+
+    def test_array_with_a_failed_first_task_and_a_running_one_keeps_polling(
+        self, cluster
+    ) -> None:
+        """#299: sacct's first row (task 0) FAILED used to end the array."""
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(
+            squeue="123_1|RUNNING|1767225600|0:10|n1|None|arr\n",
+            sacct="123_0|FAILED|N/A|N/A|0:10|n1|1:0|arr\n"
+            "123_1|RUNNING|N/A|N/A|0:10|n1|0:0|arr\n",
+        )
+
+        answer = adapter.query_states(["123"], own_cluster=True)
+
+        assert answer.states["123"].status == "RUNNING"
+        assert EndWatch("123").judge(answer) not in END_STATES
+
+    def test_purged_task_failure_is_not_lost(self, cluster) -> None:
+        """#291 review: a task purged from slurmctld (MinJobAge) while its
+        siblings ran; once none is queued, sacct's rows decide, most severe
+        first."""
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(
+            sacct="123_0|NODE_FAIL|N/A|N/A|0:10|n1|0:0|arr\n"
+            "123_1|COMPLETED|N/A|N/A|0:10|n1|0:0|arr\n",
+        )
+
+        answer = adapter.query_states(["123"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert EndWatch("123").judge(answer) == "NODE_FAIL"
+
+    def test_squeue_variables_of_the_profile_are_removed(self, cluster) -> None:
+        """A profile's SQUEUE_STATES would hide the job's row (this fake
+        squeue prints none while it is set)."""
+        adapter = cluster(profile="export SQUEUE_STATES=PENDING\n")
+        cluster.script(
+            "squeue", f"[ -n \"$SQUEUE_STATES\" ] && exit 0\nprintf '{self.RUNNING_7}'"
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.states["7"].status == "RUNNING"
+
+    @pytest.mark.parametrize("variable", ["SQUEUE_STATES", "SACCT_FORMAT"])
+    def test_read_only_query_variable_is_an_environment_error(
+        self, cluster, variable: str
+    ) -> None:
+        """#291 review: before, every query failed and the job was NOT_FOUND."""
+        from srunx.common.exceptions import QueryEnvironmentError
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(
+            profile=f"export {variable}=x\nreadonly {variable}\n",
+            squeue=self.RUNNING_7,
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert isinstance(answer.squeue_error, QueryEnvironmentError)
+        assert answer.squeue_error.variable == variable
+        with pytest.raises(QueryEnvironmentError):
+            EndWatch("7").judge(answer)
+
+    @pytest.mark.parametrize("clusters", ["a,b", "all", "ALL", "gpu,"])
+    def test_several_clusters_cannot_answer(self, cluster, clusters: str) -> None:
+        """``--noheader`` hides squeue's ``CLUSTER:`` lines, so with
+        ``SLURM_CLUSTERS`` naming several clusters a row may be another
+        cluster's job with this id (scancel refuses this case too)."""
+        from srunx.common.exceptions import AmbiguousQueryClustersError
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(
+            profile=f"export SLURM_CLUSTERS={clusters}\n",
+            squeue=self.RUNNING_7,
+            squeue_err=self.INVALID,
+            squeue_rc=1,
+            sacct="7|PREEMPTED|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert isinstance(answer.squeue_error, AmbiguousQueryClustersError)
+        with pytest.raises(AmbiguousQueryClustersError, match="SLURM_CLUSTERS"):
+            EndWatch("7").judge(answer)
+
+    def test_one_cluster_in_slurm_clusters_is_fine(self, cluster) -> None:
+        adapter = cluster(profile="export SLURM_CLUSTERS=gpu\n", squeue=self.RUNNING_7)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "RUNNING"
+
+    def test_no_answer_marker_is_no_answer(self, cluster) -> None:
+        """The shell stopped in a login file, before the queries."""
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(profile="exit 0\n", squeue=self.RUNNING_7)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert answer.squeue_error is not None
+        assert EndWatch("7").judge(answer) is None
+
+    def test_squeue_that_did_not_finish_is_no_answer(self, cluster) -> None:
+        """Its rows came, the line with its exit status did not (the shell
+        was killed): nothing says the rows were all of them."""
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(sacct="7|COMPLETED|N/A|N/A|0:10|n1|0:0|train\n")
+        cluster.script("squeue", f"printf '{self.RUNNING_7}'\nkill -9 $PPID")
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert EndWatch("7").judge(answer) not in END_STATES
+
+    def test_squeue_failure_is_no_answer(self, cluster) -> None:
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(
+            squeue_err="slurm_load_jobs error: Unable to contact slurm controller",
+            squeue_rc=1,
+            sacct="7|PREEMPTED|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert "Unable to contact slurm controller" in str(answer.squeue_error)
+        assert EndWatch("7").judge(answer) not in END_STATES
+
+    @pytest.mark.parametrize(
+        "rejection",
+        [
+            "squeue: unrecognized option '--local'",
+            "squeue: unrecognized option `--local'",
+            "squeue: unrecognized option: local",
+        ],
+        ids=["glibc", "old-glibc", "musl"],
+    )
+    def test_squeue_without_local_is_asked_once_more_without_it(
+        self, cluster, rejection: str, tmp_path
+    ) -> None:
+        """Slurm before 17.11 has no ``--local`` (and no federation): getopt
+        stops squeue before it asks the controller. Rerun once without the
+        option, and remember that for the next polls."""
+        adapter = cluster()
+        rejection_file = tmp_path / "rejection.txt"
+        rejection_file.write_text(
+            f'{rejection}\nTry "squeue --help" for more information\n'
+        )
+        cluster.script(
+            "squeue",
+            'for a in "$@"; do [ "$a" = --local ] && {\n'
+            f"  cat '{rejection_file}' >&2\n"
+            "  exit 1\n"
+            "}; done\n"
+            f"printf '{self.RUNNING_7}'",
+        )
+
+        first = adapter.query_states(["7"], own_cluster=True)
+        second = adapter.query_states(["7"], own_cluster=True)
+
+        assert first.states["7"].status == "RUNNING"
+        assert second.states["7"].status == "RUNNING"
+        squeue_calls = [c for c in cluster.calls() if c.startswith("squeue ")]
+        assert ["--local" in c for c in squeue_calls] == [True, False, False]
+
+    def test_login_file_rejection_of_another_option_is_no_rerun(self, cluster) -> None:
+        """A login file running squeue with another unknown option prints a
+        rejection; squeue's own ``Invalid job id`` (one id) still answers."""
+        adapter = cluster(
+            profile="echo \"squeue: unrecognized option '--foo'\" >&2\n",
+            squeue_err=self.INVALID,
+            squeue_rc=1,
+            sacct="7|NODE_FAIL|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert answer.squeue_answered
+        assert answer.states["7"].status == "NODE_FAIL"
+        assert len([c for c in cluster.calls() if c.startswith("squeue ")]) == 1
+
+    def test_another_option_rejection_is_not_retried(self, cluster) -> None:
+        adapter = cluster(
+            squeue_err="squeue: unrecognized option '--locale'",
+            squeue_rc=1,
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert len([c for c in cluster.calls() if c.startswith("squeue ")]) == 1
+
+    def test_unscoped_query_asks_squeue_without_local(self, cluster) -> None:
+        """The poller's query is unchanged: no ``--local``, no exit line."""
+        adapter = cluster(squeue=self.RUNNING_7)
+
+        assert adapter.query_states(["7"]).states["7"].status == "RUNNING"
+        (squeue_call,) = [c for c in cluster.calls() if c.startswith("squeue ")]
+        assert "--local" not in squeue_call
+        assert not any("srunx-squeue-exit" in c for c in cluster.sent)
+
+    def test_array_scontrol_record_keeps_polling(self, cluster) -> None:
+        from srunx.slurm.monitor import END_STATES, EndWatch
+
+        adapter = cluster(
+            squeue_err=self.INVALID,
+            squeue_rc=1,
+            scontrol="JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED\n\n"
+            "JobId=125 ArrayJobId=123 ArrayTaskId=1 JobState=RUNNING\n",
+        )
+
+        answer = adapter.query_states(["123"], own_cluster=True)
+
+        assert answer.states["123"].status == "UNKNOWN"
+        assert EndWatch("123").judge(answer) not in END_STATES
+
+    def test_commands_are_one_csh_safe_line_starting_with_the_binary(
+        self, cluster
+    ) -> None:
+        """csh login shells expand ``!`` even inside single quotes, and
+        ``execute_slurm_command`` rewrites only a leading SLURM binary name."""
+        adapter = cluster(squeue=self.RUNNING_7)
+
+        adapter.query_states(["7"], own_cluster=True)
+
+        assert cluster.sent
+        for cmd in cluster.sent:
+            assert "\n" not in cmd
+            assert re.search(r"!\S", cmd) is None
+        squeue_cmd = next(c for c in cluster.sent if "squeue --local" in c)
+        inner = shlex.split(squeue_cmd)[3]
+        assert re.search(
+            r"printf '\\n%s\\n' [0-9a-f]{16} && \S+/slurm-bin/squeue --local --jobs 7 ",
+            inner,
+        )
+        assert inner.endswith(
+            "; printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
+            '"$?" "${SLURM_CLUSTERS-}"'
+        )

@@ -23,11 +23,8 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from srunx.common.logging import get_logger
-from srunx.slurm.clients.ssh import (
-    SlurmSSHClient,
-    SlurmSSHClientSpec,
-    poll_until_terminal,
-)
+from srunx.slurm.clients.ssh import SlurmSSHClient, SlurmSSHClientSpec
+from srunx.slurm.monitor import EndWatch, poll_until_terminal
 from srunx.slurm.protocols import WorkflowJobExecutor
 
 if TYPE_CHECKING:
@@ -35,6 +32,7 @@ if TYPE_CHECKING:
     from srunx.domain import RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
     from srunx.runtime.workflow.control import RunControl
+    from srunx.slurm.protocols import QueueAnswer
 
 logger = get_logger(__name__)
 
@@ -89,27 +87,34 @@ class SSHWorkflowJobExecutor:
         # The callbacks and the terminal bookkeeping below do no SSH I/O,
         # so they may use ``client`` after it went back to the pool.
         client._announce_submitted(submitted.job)
+        watch = EndWatch(submitted.job_id)
+
+        def poll(job_id: str) -> str | None:
+            answer = self._poll_status(job_id)
+            return None if answer is None else watch.judge(answer)
+
         terminal_status = poll_until_terminal(
             submitted.job_id,
-            self._poll_status,
+            poll,
             control=control,
             cluster=client._profile_name,
         )
         return client._finish_run(submitted, terminal_status)
 
-    def _poll_status(self, job_id: str) -> str | None:
-        """One status poll; ``None`` when no client became free in time.
+    def _poll_status(self, job_id: str) -> QueueAnswer | None:
+        """One status poll (the monitors' own-cluster query, #299); ``None``
+        when no client became free in time.
 
         The job is already on the cluster, so failing it because the pool
         was busy would let the runner retry (resubmit) a running job. An SSH
         error (``TransportError``) is no answer too, but
-        :func:`poll_until_terminal` handles it; a closed pool still raises,
-        which ends the monitor as a ``JobOutcomeUnknownError`` (never
-        resubmitted, #291).
+        :func:`~srunx.slurm.monitor.poll_until_terminal` handles it; a
+        closed pool still raises, which ends the monitor as a
+        ``JobOutcomeUnknownError`` (never resubmitted, #291).
         """
         try:
             with self._pool._checkout() as client:
-                return client.get_job_status(job_id)
+                return client.query_states([job_id], own_cluster=True)
         except PoolLeaseTimeoutError as exc:
             logger.warning("Skipped a status poll of job {}: {}", job_id, exc)
             return None

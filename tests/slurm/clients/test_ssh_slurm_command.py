@@ -186,10 +186,20 @@ class TestRunControlInExecutor:
         inner = MagicMock()
         inner.slurm.submit_sbatch_job.return_value = MagicMock(job_id="55")
         client._client = inner
-        if callable(status):
-            client.get_job_status = status  # type: ignore[method-assign]
-        else:
-            client.get_job_status = MagicMock(return_value=status)  # type: ignore[method-assign]
+
+        def query_states(job_ids: list[str], *, own_cluster: bool = False):
+            from srunx.slurm.protocols import JobSnapshot, QueueAnswer
+
+            (job_id,) = job_ids
+            state = status(job_id) if callable(status) else str(status)
+            return QueueAnswer(
+                states={job_id: JobSnapshot(status=state)},
+                squeue_answered=True,
+                squeue_error=None,
+                from_accounting=frozenset(),
+            )
+
+        client.query_states = query_states  # type: ignore[method-assign]
         return client, inner.slurm.submit_sbatch_job
 
     @staticmethod

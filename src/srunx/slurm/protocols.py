@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -39,6 +40,39 @@ class JobSnapshot(BaseModel):
     # True for an aggregate range row such as ``123_[1-5]``; such a row never
     # decides the terminal state of a single task id.
     is_array_range: bool = False
+
+
+@dataclass(frozen=True)
+class QueueAnswer:
+    """What one batched job-state query learned, and from which command.
+
+    ``states`` is exactly what ``queue_by_ids`` returns. The other fields
+    say how far it can be trusted (#299): only ``squeue`` (the controller)
+    can say a job is gone from the queue, so a caller deciding that a job
+    ended needs ``squeue_answered``, and an answer in ``from_accounting``
+    (``sacct``'s rows) without it may be a requeued job's finished run.
+    """
+
+    states: dict[str, JobSnapshot]
+    squeue_answered: bool
+    """``squeue`` finished and listed every queued job asked for: exit 0, or
+    ``Invalid job id`` when asked for one id (over SSH also the answer
+    marker before its rows and, for an own-cluster query, the line with its
+    exit status after them)."""
+    squeue_error: Exception | None
+    """Why ``squeue`` did not answer (``None`` when it did). A
+    :class:`~srunx.common.exceptions.QueryEnvironmentError` (read-only
+    ``SQUEUE_*`` / ``SACCT_*`` variable, ``SLURM_CLUSTERS`` naming several
+    clusters) is kept as such: no query can answer in that environment."""
+    from_accounting: frozenset[str]
+    """Ids whose answer came from ``sacct``'s rows (an array parent folded
+    from them too), not from ``squeue`` or ``scontrol``."""
+    behind: frozenset[str] = field(default_factory=frozenset)
+    """Ids ``squeue`` does not list while ``sacct`` still calls them
+    unfinished (#297): shown ``UNKNOWN``, accounting has not recorded the
+    end yet."""
+    accounting_error: str | None = None
+    """Why ``sacct`` could not answer, when it was asked and did not."""
 
 
 class LogChunk(BaseModel):

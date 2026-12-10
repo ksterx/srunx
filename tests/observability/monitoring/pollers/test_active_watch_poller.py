@@ -654,3 +654,129 @@ class TestStringJobIds:
             for e in EventRepository(conn).list_recent(limit=10)
             if e.kind == "job.status_changed"
         ]
+
+
+class StubQueueAnswerClient(StubSlurmClient):
+    """A client with ``query_states``: the poller reads which answers are
+    ``sacct``'s and whether ``squeue`` answered (#299)."""
+
+    def __init__(
+        self,
+        responses: dict[int | str, JobSnapshot],
+        *,
+        squeue_answered: bool,
+        from_accounting: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(responses)
+        self.squeue_answered = squeue_answered
+        self.from_accounting = frozenset(from_accounting)
+
+    def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
+        raise AssertionError("the poller must ask query_states")
+
+    def query_states(self, job_ids: list[str]):
+        from srunx.slurm.protocols import QueueAnswer
+
+        self.calls.append(list(job_ids))
+        states = {jid: self.responses[jid] for jid in job_ids if jid in self.responses}
+        return QueueAnswer(
+            states=states,
+            squeue_answered=self.squeue_answered,
+            squeue_error=None if self.squeue_answered else RuntimeError("down"),
+            from_accounting=self.from_accounting,
+        )
+
+
+class TestSqueueUnanswered:
+    """#299: in a cycle where ``squeue`` did not answer, ``sacct``'s answers
+    are skipped, terminal ones too: a requeued job's accounting record can
+    still show the finished run."""
+
+    def _setup(self, conn: sqlite3.Connection, job_id: str, status: str) -> int:
+        _seed_job(conn, job_id, status=status)
+        watch_id = _seed_open_job_watch(conn, job_id)
+        _seed_pending_transition(conn, job_id, status)
+        return watch_id
+
+    @pytest.mark.parametrize("state", ["PREEMPTED", "COMPLETED", "PENDING"])
+    def test_accounting_answer_is_skipped(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path], state: str
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "7", "RUNNING")
+        stub = StubQueueAnswerClient(
+            {"7": JobSnapshot(status=state)},
+            squeue_answered=False,
+            from_accounting=("7",),
+        )
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is None
+        history = JobStateTransitionRepository(conn).history_for_job(
+            "7", scheduler_key="local"
+        )
+        assert [t.to_status for t in history] == ["RUNNING"]
+        job_row = JobRepository(conn).get("7", scheduler_key="local")
+        assert job_row is not None and job_row.status == "RUNNING"
+
+    def test_scontrol_answer_still_counts(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        """Only ``sacct``'s answers are skipped; ``scontrol`` asks the
+        controller itself."""
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "7", "RUNNING")
+        stub = StubQueueAnswerClient(
+            {"7": JobSnapshot(status="COMPLETED")}, squeue_answered=False
+        )
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+
+    def test_accounting_end_counts_when_squeue_answered(
+        self, tmp_srunx_db: tuple[sqlite3.Connection, Path]
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "7", "RUNNING")
+        stub = StubQueueAnswerClient(
+            {"7": JobSnapshot(status="PREEMPTED")},
+            squeue_answered=True,
+            from_accounting=("7",),
+        )
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+        job_row = JobRepository(conn).get("7", scheduler_key="local")
+        assert job_row is not None and job_row.status == "PREEMPTED"
+
+    def test_warns_once_per_cluster(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        from srunx.observability.monitoring.pollers import active_watch_poller
+
+        logger = MagicMock()
+        monkeypatch.setattr(active_watch_poller, "logger", logger)
+        conn, db_path = tmp_srunx_db
+        self._setup(conn, "7", "RUNNING")
+        self._setup(conn, "8", "RUNNING")
+        stub = StubQueueAnswerClient(
+            {"7": JobSnapshot(status="FAILED"), "8": JobSnapshot(status="FAILED")},
+            squeue_answered=False,
+            from_accounting=("7", "8"),
+        )
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        warnings = [
+            c.args[0].format(*c.args[1:])
+            for c in logger.warning.call_args_list
+            if "squeue" in c.args[0]
+        ]
+        assert len(warnings) == 1
+        assert "7" in warnings[0] and "8" in warnings[0]

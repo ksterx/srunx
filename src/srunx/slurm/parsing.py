@@ -150,3 +150,45 @@ def is_invalid_job_id_error(stderr: str | None) -> bool:
     That is an answer ("not in the queue"), not a failure to ask.
     """
     return bool(stderr) and "invalid job id" in str(stderr).lower()
+
+
+# The workflow monitors' squeue (#299) asks only the cluster srunx talks to
+# (``--local``: in a federation a sibling cluster must not answer for the
+# job). Over SSH its exit status and the shell's ``SLURM_CLUSTERS`` come
+# back on a line printed after it, so its rows count only when squeue
+# finished (the line is the last one) and the cluster it asked is known.
+SQUEUE_EXIT_MARKER = "srunx-squeue-exit"
+SQUEUE_TRAILER = (
+    f"; printf '\\n{SQUEUE_EXIT_MARKER}=%s srunx-clusters=%s\\n' "
+    '"$?" "${SLURM_CLUSTERS-}"'
+)
+_SQUEUE_TRAILER_RE = re.compile(rf"^{SQUEUE_EXIT_MARKER}=(\d+) srunx-clusters=(.*)$")
+# getopt refusing ``--local`` (Slurm older than 17.11): squeue stopped
+# before asking the controller. glibc prints ``'--local'`` (older releases
+# a backtick for the first quote), musl ``: local``. Only this option, so a
+# login file's rejection of another option never counts.
+_LOCAL_REJECTED_RE = re.compile(
+    r"unrecognized option(?: [`']--local'|: local)$", re.MULTILINE
+)
+
+
+def split_squeue_trailer(stdout: str) -> tuple[str, int, str] | None:
+    """``(rows, squeue's exit status, SLURM_CLUSTERS)`` from the output of a
+    command ending in :data:`SQUEUE_TRAILER`; ``None`` when its last
+    non-empty line is not that line (the shell stopped before it)."""
+    lines = stdout.rstrip("\n").split("\n")
+    match = _SQUEUE_TRAILER_RE.match(lines[-1]) if lines else None
+    if match is None:
+        return None
+    return "\n".join(lines[:-1]), int(match.group(1)), match.group(2)
+
+
+def names_several_clusters(value: str) -> bool:
+    """``SLURM_CLUSTERS`` naming several clusters (a ``,``) or ``all``: the
+    rule scancel uses (see :mod:`srunx.slurm.scancel`)."""
+    return "," in value or value.strip().lower() == "all"
+
+
+def squeue_rejected_local(stderr: str) -> bool:
+    """squeue's getopt rejected ``--local`` (see :data:`_LOCAL_REJECTED_RE`)."""
+    return _LOCAL_REJECTED_RE.search(stderr) is not None

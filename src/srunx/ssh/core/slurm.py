@@ -8,21 +8,18 @@ from __future__ import annotations
 
 import re
 import shlex
-import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from srunx.common.exceptions import (
-    QueryEnvironmentError,
     SbatchIndeterminateError,
     SbatchRejectedError,
     SbatchSubmitError,
 )
 from srunx.common.logging import get_logger
 from srunx.common.sbatch_answer import judge_sbatch_answer
-from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 
 if TYPE_CHECKING:
     from loguru._logger import Logger
@@ -33,7 +30,7 @@ if TYPE_CHECKING:
 # Imported at module level so the facade can reference it
 from .client_types import SlurmJob  # noqa: F401  re-exported for convenience
 from .secret_store import RemoteSecretStore
-from .utils import query_slurm_job_state, quote_shell_path
+from .utils import quote_shell_path
 
 _logger = get_logger(__name__)
 
@@ -73,6 +70,13 @@ def unset_env_command(prefixes: Sequence[str]) -> str:
         f'unset "$v" || {{ echo "{UNSET_FAILED_MARKER}=$v" >&2; exit 1; }} ;; '
         "esac; done"
     )
+
+
+def failed_unset_variable(stderr: str) -> str | None:
+    """The variable the loop of :func:`unset_env_command` could not unset,
+    from its :data:`UNSET_FAILED_MARKER` line on *stderr*; ``None`` if none."""
+    match = _UNSET_FAILED_RE.search(stderr)
+    return match.group(1) if match else None
 
 
 # Redacts `export KEY='value'` values in log output so job --env secrets never
@@ -910,59 +914,8 @@ class SlurmRemoteClient:
         return job
 
     # ------------------------------------------------------------------
-    # Job status / monitoring
+    # Job files
     # ------------------------------------------------------------------
-
-    def get_job_status(self, job_id: str) -> str:
-        """Get job status using SLURM commands (sacct -> squeue -> scontrol).
-
-        Every step runs without inherited ``SQUEUE_*`` / ``SACCT_*``
-        variables: a login profile's ``SQUEUE_STATES`` would hide the job's
-        rows, and the requeue check would then call it ended (#291).
-
-        Raises:
-            QueryEnvironmentError: One of them is read-only in the login
-                environment, so no step could run.
-        """
-        return query_slurm_job_state(job_id, self._run_state_query, self.logger)
-
-    def _run_state_query(self, command: str) -> tuple[str, str, int]:
-        """One step of :meth:`get_job_status`, without ``SQUEUE_*`` /
-        ``SACCT_*``.
-
-        Raises:
-            QueryEnvironmentError: One of them is read-only, so the step did
-                not run; that is not "job not found".
-        """
-        stdout, stderr, exit_code = self.execute_slurm_command(
-            command, unset_env_prefixes=QUERY_ENV_PREFIXES
-        )
-        if exit_code != 0 and (failed := _UNSET_FAILED_RE.search(stderr)):
-            raise QueryEnvironmentError(failed.group(1))
-        return stdout, stderr, exit_code
-
-    def monitor_job(
-        self, job: SlurmJob, poll_interval: int = 10, timeout: int | None = None
-    ) -> SlurmJob:
-        """Monitor a job until completion."""
-        start_time = time.time()
-        while True:
-            current_time = time.time()
-            elapsed_time = current_time - start_time
-            job.status = self.get_job_status(job.job_id)
-            if job.status in [
-                "COMPLETED",
-                "FAILED",
-                "CANCELLED",
-                "TIMEOUT",
-                "NOT_FOUND",
-            ]:
-                break
-            if timeout and elapsed_time > timeout:
-                job.status = "TIMEOUT"
-                break
-            time.sleep(poll_interval)
-        return job
 
     def cleanup_job_files(self, job: SlurmJob) -> None:
         """Cleanup temporary files for a job if it was a local script."""

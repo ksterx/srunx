@@ -39,7 +39,9 @@ from srunx.slurm.logs import (
     job_log_details,
     read_job_logs,
 )
+from srunx.slurm.monitor import EndWatch, end_status, poll_until_terminal
 from srunx.slurm.parsing import GPU_TRES_RE
+from srunx.slurm.protocols import QueueAnswer
 from srunx.slurm.scancel import (
     ScancelResult,
     classify_scancel,
@@ -223,6 +225,10 @@ def _run_sbatch(argv: list[str], env: dict[str, str] | None, label: str) -> str:
 class LocalClient:
     """Client for interacting with the local SLURM workload manager."""
 
+    # Set once squeue rejected ``--local`` (Slurm before 17.11): the
+    # monitor's query then asks it without the option.
+    _squeue_without_local: bool = False
+
     def __init__(
         self,
         default_template: str | None = None,
@@ -394,44 +400,24 @@ class LocalClient:
     def status(self, job_id: str) -> BaseJob:
         """Return a :class:`BaseJob` snapshot of ``job_id``'s state.
 
-        Thin alias for :meth:`retrieve` that satisfies
-        :class:`~srunx.slurm.protocols.JobOperations`. Raises
-        :class:`~srunx.common.exceptions.JobNotFoundError` when ``sacct`` has no row
-        for ``job_id`` (the underlying ``get_job_status`` uses
-        ``ValueError`` for that condition, which we rewrap here to match
-        the Protocol contract).
+        Asked through :meth:`queue_by_ids`, as the SSH client does: ``squeue``
+        first, ``sacct`` only for a job ``squeue`` does not list, so a lagging
+        accounting DB cannot report a running job as pending or a finished
+        one as running (it is ``UNKNOWN`` then, #297 / #304), and an array
+        parent is answered from its tasks. The snapshot is static: its
+        ``.status`` never refreshes itself from ``sacct``.
 
-        Note: raw ``subprocess.FileNotFoundError`` / ``CalledProcessError``
-        from the ``sacct`` invocation are intentionally *not* wrapped
-        into transport-level exceptions here. The existing CLI test
-        suite asserts on the subprocess error types, and rewrapping
-        them would force a much larger behavioural change than this
-        Protocol-alignment method needs. A future unification pass
-        (with the CLI tests migrated in lockstep) can tighten this
-        contract.
+        Raises:
+            JobNotFoundError: Neither ``squeue`` nor ``sacct`` knows the job.
+            SchedulerUnavailableError: Neither command could be run.
         """
         from srunx.common.exceptions import JobNotFoundError
 
         job_id = normalize_job_id(job_id)
-        failure: Exception | None = None
-        try:
-            job = self.retrieve(job_id)
-            # ``get_job_status`` reads only the first ``sacct`` row. For an
-            # array parent that row is a task (``123_1``), so the parent id
-            # is answered by the same aggregation the SSH client uses.
-            if job.job_id == job_id or array_task(job_id) is not None:
-                return job
-        except (ValueError, subprocess.CalledProcessError, FileNotFoundError) as exc:
-            failure = exc
-
-        snap = self.queue_by_ids([job_id]).get(job_id)
-        if snap is not None:
-            return self._snapshot_to_job(job_id, snap)
-        if failure is None:
-            return job
-        if isinstance(failure, ValueError):
-            raise JobNotFoundError(f"Job {job_id} not found") from failure
-        raise failure
+        snap = self.queue_by_ids([job_id], strict=True).get(job_id)
+        if snap is None:
+            raise JobNotFoundError(f"Job {job_id} not found")
+        return self._snapshot_to_job(job_id, snap)
 
     @staticmethod
     def _snapshot_to_job(job_id: str, snap: JobSnapshot) -> BaseJob:
@@ -440,7 +426,13 @@ class LocalClient:
             status = JobStatus(snap.status)
         except ValueError:
             status = JobStatus.UNKNOWN
-        job = BaseJob(name=f"job_{job_id}", job_id=job_id, nodelist=snap.nodelist)
+        # Only pass the name when SLURM told us: the BaseJob default stands in
+        # otherwise (never a made-up ``job_<id>``).
+        job = BaseJob(
+            **({"name": snap.name} if snap.name else {}),
+            job_id=job_id,
+            nodelist=snap.nodelist,
+        )
         job.status = status
         # Park the lazy-refresh clock so ``.status`` never re-queries.
         job._last_refresh = time.time() + 10**9
@@ -680,9 +672,43 @@ class LocalClient:
     ) -> dict[str, JobSnapshot]:
         """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
+        The ``states`` of :meth:`query_states`.
+
+        Args:
+            job_ids: SLURM job IDs to query. An empty list yields ``{}``.
+            strict: Raise :class:`~srunx.common.exceptions.SchedulerUnavailableError`
+                when neither ``squeue`` nor ``sacct`` could be run, instead of
+                reporting "no rows". Off by default (pollers rely on that).
+
+        Returns:
+            Dict keyed by the requested ids. Missing jobs are absent.
+        """
+        from srunx.common.exceptions import SchedulerUnavailableError
+        from srunx.slurm.parsing import is_invalid_job_id_error
+
+        answer = self.query_states(job_ids)
+        error = answer.squeue_error
+        # Neither source could be asked: "no rows" would be a guess.
+        if (
+            strict
+            and error is not None
+            and not is_invalid_job_id_error(str(error))
+            and answer.accounting_error is not None
+        ):
+            raise SchedulerUnavailableError(
+                "the scheduler could not be queried",
+                detail=f"{error}; {answer.accounting_error}",
+            )
+        return answer.states
+
+    def query_states(
+        self, job_ids: list[str], *, own_cluster: bool = False
+    ) -> QueueAnswer:
+        """The states of *job_ids*, and which command answered (#299).
+
         Active jobs are read from ``squeue``. Jobs that have already left
         the queue are looked up via ``sacct``. Jobs found in neither source
-        are omitted from the returned dict.
+        are omitted from ``states``.
 
         A task id (``123_4``) is answered only by its own row; a range row
         (``123_[1-5]``) never stands in for it. An array's parent id is
@@ -696,29 +722,42 @@ class LocalClient:
         unfinished, accounting has not recorded the end yet, and the job is
         answered ``UNKNOWN`` (#297).
 
-        Args:
-            job_ids: SLURM job IDs to query. An empty list yields ``{}``.
-            strict: Raise :class:`~srunx.common.exceptions.SchedulerUnavailableError`
-                when neither ``squeue`` nor ``sacct`` could be run, instead of
-                reporting "no rows". Off by default (pollers rely on that).
-
-        Returns:
-            Dict keyed by the requested ids. Missing jobs are absent.
+        ``own_cluster=True`` is the workflow monitor's query: ``squeue
+        --local`` (asked once more without the option, and from then on,
+        where squeue rejects it: Slurm before 17.11). With ``SLURM_CLUSTERS``
+        naming several clusters nothing is run and ``squeue_error`` is an
+        :class:`~srunx.common.exceptions.AmbiguousQueryClustersError`:
+        squeue's rows could be another cluster's job.
         """
-        from srunx.common.exceptions import SchedulerUnavailableError
+        from srunx.common.exceptions import AmbiguousQueryClustersError
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.parsing import (
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
             is_invalid_job_id_error,
+            names_several_clusters,
             parse_sacct_status_rows,
             parse_squeue_status_rows,
             query_env,
+            squeue_rejected_local,
         )
 
         if not job_ids:
-            return {}
+            return QueueAnswer(
+                states={},
+                squeue_answered=True,
+                squeue_error=None,
+                from_accounting=frozenset(),
+            )
+        clusters = os.environ.get("SLURM_CLUSTERS")
+        if own_cluster and clusters and names_several_clusters(clusters):
+            return QueueAnswer(
+                states={},
+                squeue_answered=False,
+                squeue_error=AmbiguousQueryClustersError(clusters),
+                from_accounting=frozenset(),
+            )
 
         ids = [normalize_job_id(j) for j in job_ids]
         # Full array expressions; no inherited SQUEUE_* / SACCT_* filters.
@@ -726,29 +765,45 @@ class LocalClient:
         unreadable: set[str] = set()
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
-        squeue_cmd = [
-            "squeue",
-            "--jobs",
-            ",".join(ids),
-            "--format",
-            SQUEUE_STATUS_FORMAT,
-            "--noheader",
-        ]
+        local = own_cluster and not self._squeue_without_local
         squeue_failure: str | None = None
-        squeue_res: subprocess.CompletedProcess[str] | None
-        try:
-            squeue_res = subprocess.run(
-                squeue_cmd, capture_output=True, text=True, check=False, env=env
-            )
-        except FileNotFoundError as exc:
-            squeue_res = None
-            squeue_failure = f"squeue not found: {exc}"
-        if squeue_res is not None and squeue_res.returncode != 0:
-            if not is_invalid_job_id_error(squeue_res.stderr):
-                squeue_failure = (
-                    f"squeue exit {squeue_res.returncode}: "
-                    f"{(squeue_res.stderr or '').strip()}"
+        squeue_res: subprocess.CompletedProcess[str] | None = None
+        while True:
+            squeue_cmd = [
+                "squeue",
+                *(["--local"] if local else []),
+                "--jobs",
+                ",".join(ids),
+                "--format",
+                SQUEUE_STATUS_FORMAT,
+                "--noheader",
+            ]
+            try:
+                squeue_res = subprocess.run(
+                    squeue_cmd, capture_output=True, text=True, check=False, env=env
                 )
+            except FileNotFoundError as exc:
+                squeue_res = None
+                squeue_failure = f"squeue not found: {exc}"
+            if (
+                local
+                and squeue_res is not None
+                and squeue_res.returncode != 0
+                and squeue_rejected_local(squeue_res.stderr or "")
+            ):
+                logger.warning(
+                    "squeue does not accept --local (Slurm before 17.11); "
+                    "asking it without the option"
+                )
+                self._squeue_without_local = True
+                local = False
+                continue
+            break
+        if squeue_res is not None and squeue_res.returncode != 0:
+            squeue_failure = (
+                f"squeue exit {squeue_res.returncode}: "
+                f"{(squeue_res.stderr or '').strip()}"
+            )
 
         squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
@@ -763,11 +818,13 @@ class LocalClient:
         )
 
         accounting_down: list[str] = []
+        asked_accounting: set[str] = set()
 
         def fetch_accounting(
             missing: list[str],
         ) -> list[tuple[str, JobSnapshot]] | None:
             # sacct fallback: terminal jobs. ``None`` = accounting unavailable.
+            asked_accounting.update(missing)
             sacct_cmd = [
                 "sacct",
                 "--jobs",
@@ -798,21 +855,27 @@ class LocalClient:
         recorded = recorded_array_ids(
             [j for j in ids if array_task(j) is None], scheduler_key="local"
         )
+        behind: set[str] | None = set() if squeue_answered else None
         result = resolve_queue_by_ids(
             ids,
             squeue_rows,
             fetch_accounting=fetch_accounting,
             recorded_arrays=recorded,
             unreadable=unreadable,
-            behind=set() if squeue_answered else None,
+            behind=behind,
         )
-        # Neither source could be asked: "no rows" would be a guess.
-        if strict and squeue_failure is not None and accounting_down:
-            detail = f"{squeue_failure}; {accounting_down[0]}"
-            raise SchedulerUnavailableError(
-                "the scheduler could not be queried", detail=detail
-            )
-        return result
+        return QueueAnswer(
+            states=result,
+            squeue_answered=squeue_answered,
+            squeue_error=(
+                None
+                if squeue_answered
+                else RuntimeError(squeue_failure or "squeue did not answer")
+            ),
+            from_accounting=frozenset(j for j in asked_accounting if j in result),
+            behind=frozenset(behind or ()),
+            accounting_error=accounting_down[0] if accounting_down else None,
+        )
 
     def monitor(
         self,
@@ -821,7 +884,15 @@ class LocalClient:
         sink: JobLifecycleSink | None = None,
         control: RunControl | None = None,
     ) -> JobType:
-        """Wait for a job to complete.
+        """Wait for a job to end.
+
+        Each poll is :meth:`query_states` for this cluster only, judged by
+        :class:`~srunx.slurm.monitor.EndWatch` (#299): an accounting end
+        state counts only once ``squeue`` answered, so a requeued job is not
+        reported failed, and every SLURM end state ends the wait (#294;
+        ``NODE_FAIL`` / ``OUT_OF_MEMORY`` / ``PREEMPTED`` / ``BOOT_FAIL`` /
+        ``DEADLINE`` are ``FAILED``). A job no command knows for 5 minutes
+        while ``squeue`` answers is ``UNKNOWN``.
 
         Args:
             job_obj_or_id: Job object or job ID.
@@ -833,49 +904,50 @@ class LocalClient:
                 :class:`~srunx.runtime.workflow.control.WorkflowCancelled`.
 
         Returns:
-            Completed job object.
+            The job, ``COMPLETED`` (or ``UNKNOWN``).
 
         Raises:
-            RuntimeError: If job fails.
+            RuntimeError: If the job failed, was cancelled or timed out.
+            JobOutcomeUnknownError: The monitor cannot learn the job's state
+                (``SLURM_CLUSTERS`` names several clusters); the job may
+                still run.
         """
         if isinstance(job_obj_or_id, int | str):
-            job = self.retrieve(job_obj_or_id)
+            job: JobType = self.status(str(job_obj_or_id))
         else:
             job = job_obj_or_id
+        if job.job_id is None:
+            raise ValueError(f"Job {job.name} has no job id to monitor")
+        job_id = job.job_id
 
-        msg = f"👀 {'MONITORING':<12} Job {job.name:<12} (ID: {job.job_id})"
+        msg = f"👀 {'MONITORING':<12} Job {job.name:<12} (ID: {job_id})"
         logger.info(msg)
+        # The polls below set the status; ``.status`` must not refresh it
+        # from ``sacct`` on its own.
+        job._last_refresh = time.time() + 10**9
+        watch = EndWatch(job_id)
+        previous: str | None = None
 
-        previous_status = None
+        def poll(jid: str) -> str | None:
+            nonlocal previous
+            state = watch.judge(self.query_states([jid], own_cluster=True))
+            if state is not None and state != previous:
+                logger.debug(f"Job(name={job.name}, id={jid}) is {state}")
+                previous = state
+                if state in (JobStatus.PENDING.value, JobStatus.RUNNING.value):
+                    job.status = JobStatus(state)
+            return state
 
-        while True:
-            job.refresh()
-
-            # Log status changes
-            if job.status != previous_status:
-                status_str = job.status.value if job.status else "Unknown"
-                logger.debug(f"Job(name={job.name}, id={job.job_id}) is {status_str}")
-                previous_status = job.status
-
-            match job.status:
-                case JobStatus.COMPLETED:
-                    logger.info(job_status_msg(job))
-                    self._emit_terminal(job, sink)
-                    return job
-                case JobStatus.FAILED:
-                    self._emit_terminal(job, sink)
-                    raise RuntimeError(self._build_error_msg(job))
-                case JobStatus.CANCELLED | JobStatus.TIMEOUT:
-                    self._emit_terminal(job, sink)
-                    raise RuntimeError(self._build_error_msg(job))
-            if control is None:
-                time.sleep(poll_interval)
-            elif control.wait(poll_interval):
-                from srunx.runtime.workflow.control import WorkflowCancelled
-
-                raise WorkflowCancelled(
-                    f"stopped monitoring job {job.job_id}: the run was cancelled"
-                )
+        end = poll_until_terminal(
+            job_id, poll, poll_interval=poll_interval, timeout=None, control=control
+        )
+        job.status = end_status(end, job_id=job_id, job_name=job.name)
+        if job.status == JobStatus.COMPLETED:
+            logger.info(job_status_msg(job))
+        self._emit_terminal(job, sink)
+        if job.status in (JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.TIMEOUT):
+            raise RuntimeError(self._build_error_msg(job))
+        return job
 
     def _emit_terminal(self, job: BaseJob, extra_sink: JobLifecycleSink | None) -> None:
         """Fire on_terminal on the instance sink (+ optional per-call sink)."""
