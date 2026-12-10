@@ -26,7 +26,7 @@ from __future__ import annotations
 import contextlib
 import getpass
 import os
-import select
+import selectors
 import shlex
 import threading
 import time
@@ -412,30 +412,34 @@ class SSHConnection:
 
         Raises ``TimeoutError`` after *limit* seconds without data on either
         stream. ``fileno()`` is readable while either stream has data and
-        after EOF, so the wait between chunks is a ``select``, not a poll.
+        after EOF, so the wait between chunks is a selector wait, not a poll.
+        A selector rather than ``select.select``, which rejects descriptors
+        of 1024 and above (a long-running Web server with a raised
+        ``ulimit -n`` gets those).
         """
         stdout, stderr = bytearray(), bytearray()
-        ready = channel.fileno()
         deadline = time.monotonic() + limit
-        while True:
-            # Read EOF first: data that came before it is buffered by now.
-            at_eof = bool(channel.eof_received) or channel.closed
-            got = False
-            while channel.recv_ready():
-                stdout += channel.recv(_READ_CHUNK)
-                got = True
-            while channel.recv_stderr_ready():
-                stderr += channel.recv_stderr(_READ_CHUNK)
-                got = True
-            if at_eof:
-                return bytes(stdout), bytes(stderr)
-            if got:
-                deadline = time.monotonic() + limit
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("no output")
-            select.select([ready], [], [], remaining)
+        with selectors.DefaultSelector() as selector:
+            selector.register(channel.fileno(), selectors.EVENT_READ)
+            while True:
+                # Read EOF first: data that came before it is buffered by now.
+                at_eof = bool(channel.eof_received) or channel.closed
+                got = False
+                while channel.recv_ready():
+                    stdout += channel.recv(_READ_CHUNK)
+                    got = True
+                while channel.recv_stderr_ready():
+                    stderr += channel.recv_stderr(_READ_CHUNK)
+                    got = True
+                if at_eof:
+                    return bytes(stdout), bytes(stderr)
+                if got:
+                    deadline = time.monotonic() + limit
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("no output")
+                selector.select(remaining)
 
     def sftp(self) -> paramiko.SFTPClient:
         """The SFTP session, opened on first use.

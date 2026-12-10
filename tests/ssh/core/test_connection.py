@@ -1,5 +1,6 @@
 """Tests for srunx.ssh.core.connection.SSHConnection."""
 
+import os
 import socket
 import threading
 import time
@@ -488,6 +489,60 @@ class TestCommandTimeout:
         )
         conn = SSHConnection(hostname="h", username="u", command_timeout=900)
         assert conn.long_command_timeout == 900
+
+
+class _PipeChannel:
+    """A channel whose ``fileno()`` is a given descriptor and that never has
+    data; :meth:`SSHConnection._read_until_eof` returns once EOF is set."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self.eof_received = False
+        self.closed = False
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def recv_ready(self) -> bool:
+        return False
+
+    def recv_stderr_ready(self) -> bool:
+        return False
+
+
+class TestReadUntilEof:
+    def test_waits_on_a_descriptor_above_fd_setsize(self) -> None:
+        """``select.select`` rejects descriptors >= 1024, which a long-running
+        Web server with a raised ``ulimit -n`` hands out."""
+        resource = pytest.importorskip("resource")
+        high = 1500
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= high:
+            pytest.skip("the descriptor limit is too low for this test")
+        raise_soft = soft != resource.RLIM_INFINITY and soft <= high
+        if raise_soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (high + 1, hard))
+        r, w = os.pipe()
+        try:
+            os.dup2(r, high)
+            channel = _PipeChannel(high)
+
+            def finish() -> None:
+                time.sleep(0.05)  # let the reader start waiting first
+                channel.eof_received = True
+                os.write(w, b"x")
+
+            writer = threading.Thread(target=finish)
+            writer.start()
+            try:
+                assert SSHConnection._read_until_eof(channel, 5) == (b"", b"")  # type: ignore[arg-type]
+            finally:
+                writer.join()
+        finally:
+            for fd in (high, r, w):
+                os.close(fd)
+            if raise_soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.mark.filterwarnings("ignore:Unknown ssh-rsa host key")
