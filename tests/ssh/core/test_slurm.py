@@ -84,21 +84,49 @@ class TestGetJobStatus:
         client.slurm.execute_slurm_command = Mock(return_value=("", "Job not found", 1))
         assert client.slurm.get_job_status("99999") == "NOT_FOUND"
 
-    def test_requeue_check_runs_the_discovered_squeue(self, client):
-        """#291: the controller check starts with the SQUEUE_* cleanup, so
-        ``execute_slurm_command`` cannot rewrite ``squeue`` to its path."""
-        client.slurm._slurm_path = "/opt/slurm/bin"
-        calls: list[str] = []
+    def test_every_query_step_drops_squeue_and_sacct_variables(self, client):
+        """#291 review: a login profile's SQUEUE_STATES / SACCT_* would filter
+        the rows of every step (sacct, the requeue check, the fallbacks)."""
+        from srunx.common.slurm_env import QUERY_ENV_PREFIXES
+
+        calls: list[tuple[str, dict]] = []
 
         def execute(cmd, *a, **kw):
-            calls.append(cmd)
+            calls.append((cmd, kw))
             if cmd.startswith("sacct"):
                 return "12345 PREEMPTED", "", 0
-            return "PENDING\n", "", 0
+            return "srunx-state=PENDING\n", "", 0
 
         client.slurm.execute_slurm_command = execute
         assert client.slurm.get_job_status("12345") == "PENDING"
-        assert "/opt/slurm/bin/squeue -h -j 12345 -t all -o %T" in calls[1]
+        assert [c for c, _ in calls][1].startswith("squeue ")
+        assert all(
+            kw.get("unset_env_prefixes") == QUERY_ENV_PREFIXES for _, kw in calls
+        )
+
+    def test_requeue_check_runs_the_discovered_squeue(self, client):
+        """The confirmation goes through the one binary lookup of
+        ``execute_slurm_command``, after the shared unset loop."""
+        client.slurm._slurm_path = "/opt/slurm/bin"
+        sent: list[str] = []
+
+        def capture(cmd: str, **_kw):
+            sent.append(cmd)
+            if "sacct" in cmd:
+                return "12345 PREEMPTED\n", "", 0
+            return "srunx-state=PENDING\n", "", 0
+
+        client.slurm._conn.execute_command = capture
+        assert client.slurm.get_job_status("12345") == "PENDING"
+        loop = (
+            "for v in $(compgen -e); do case $v in SQUEUE_*|SACCT_*) "
+            'unset "$v" || exit 1;; esac; done'
+        )
+        sacct, squeue = (shlex.split(c)[3] for c in sent)
+        assert f"{loop} && /opt/slurm/bin/sacct -j 12345 " in sacct
+        assert (
+            f"{loop} && /opt/slurm/bin/squeue -h -j 12345 -t all -o 'srunx-state=%T'"
+        ) in squeue
 
 
 class TestMonitorJob:

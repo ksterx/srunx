@@ -10,8 +10,10 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import paramiko
@@ -127,12 +129,30 @@ _JOB_ID_RE = re.compile(r"[0-9]+([._][A-Za-z0-9_-]+)?")
 # next run's record exists, sacct (without -D) still shows this state.
 _REQUEUEABLE_END_STATES = frozenset({"PREEMPTED", "NODE_FAIL", "BOOT_FAIL"})
 
-# Drops every inherited ``SQUEUE_*`` variable before squeue runs (the login
-# profile included): SQUEUE_STATES, SQUEUE_USERS, SQUEUE_CLUSTERS and the
-# like add filters that could hide the job, as SCANCEL_* do for scancel (#283).
-_SQUEUE_ENV_CLEANUP = (
-    'for v in $(compgen -e); do case $v in SQUEUE_*) unset "$v";; esac; done; '
+# Every SLURM end state, most severe first: the order of
+# ``srunx.slurm.array_state.SEVERITY``, which ssh/ may not import (a test
+# keeps the two equal). Used to fold the rows of an array's own id.
+_END_STATES_BY_SEVERITY: tuple[str, ...] = (
+    "FAILED",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "TIMEOUT",
+    "PREEMPTED",
+    "CANCELLED",
+    "COMPLETED",
 )
+
+# squeue prints each row as ``srunx-state=<STATE>``, so a login profile's
+# output on stdout is never read as a state.
+_STATE_ROW_RE = re.compile(r"srunx-state=([A-Z_]+)")
+
+# A job whose end the controller cannot confirm keeps its monitor polling;
+# that is logged at most this often per job (seconds).
+_UNCONFIRMED_WARN_INTERVAL = 300.0
+_unconfirmed_warned_at: dict[str, float] = {}
+_unconfirmed_lock = threading.Lock()
 
 
 def quote_shell_path(path: str) -> str:
@@ -211,39 +231,77 @@ def _confirm_requeueable_end(
     job_id: str,
     ended: str,
     execute: Callable[[str], tuple[str, str, int]],
-    slurm_path: str | None,
+    logger: Any,
 ) -> str:
     """Ask the controller whether a job sacct shows as *ended* has ended.
 
-    ``squeue -t all`` (without ``SQUEUE_*``, no pipe, so its exit code
-    counts): a row is the controller's state (``PENDING`` / ``REQUEUED`` /
-    ``RUNNING`` for a requeued job, the end state itself while slurmctld
-    still holds the ended job); no row, or ``Invalid job id``, means the job
-    is gone and *ended* stands; anything else is ``"ERROR"``, never an end.
+    ``squeue -t all`` (no pipe, so its exit code counts). Its rows are the
+    controller's state: any row still active (``PENDING`` / ``REQUEUED`` /
+    ``RUNNING`` after a requeue, also one task of an array) is returned, so
+    the monitor keeps polling; with every row ended, the most severe end
+    state. Exit 0 without a row, or ``Invalid job id``, means the job is
+    gone and *ended* stands. Anything else is ``"ERROR"``, never an end:
+    a failure, or rows from several clusters (``SLURM_CLUSTERS`` naming more
+    than one), where the rows may be another cluster's job with this id.
     """
-    squeue = f"{shlex.quote(slurm_path)}/squeue" if slurm_path else "squeue"
-    stdout, stderr, exit_code = execute(
-        f"{_SQUEUE_ENV_CLEANUP}{squeue} -h -j {job_id} -t all -o %T"
-    )
-    rows = [
-        line.strip()
-        for line in stdout.splitlines()
-        # ``-M`` / ``SLURM_CLUSTERS`` adds a ``CLUSTER: <name>`` line.
-        if line.strip() and not line.strip().startswith("CLUSTER:")
-    ]
+    try:
+        stdout, stderr, exit_code = execute(
+            f"squeue -h -j {job_id} -t all -o 'srunx-state=%T'"
+        )
+    except Exception as exc:
+        _warn_unconfirmed(job_id, ended, str(exc) or type(exc).__name__, logger)
+        return "ERROR"
+
+    lines = [line.strip() for line in stdout.splitlines()]
+    if sum(line.startswith("CLUSTER:") for line in lines) > 1:
+        _warn_unconfirmed(
+            job_id, ended, "rows from several clusters (SLURM_CLUSTERS)", logger
+        )
+        return "ERROR"
+    states = [m.group(1) for line in lines if (m := _STATE_ROW_RE.fullmatch(line))]
     if exit_code == 0:
-        return rows[0] if rows else ended
-    if "invalid job id" in f"{stdout}\n{stderr}".lower():
+        if not states:
+            return ended
+        active = [s for s in states if s not in _END_STATES_BY_SEVERITY]
+        if active:
+            return active[0]
+        return min(states, key=_END_STATES_BY_SEVERITY.index)
+    if "invalid job id" in stderr.lower():
         return ended
+    detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
+    _warn_unconfirmed(job_id, ended, f"exit {exit_code}: {detail}", logger)
     return "ERROR"
+
+
+def _warn_unconfirmed(job_id: str, ended: str, reason: str, logger: Any) -> None:
+    """Warn that *job_id*'s end is unconfirmed, at most once per
+    :data:`_UNCONFIRMED_WARN_INTERVAL` per job (polls run in many threads)."""
+    now = monotonic()
+    with _unconfirmed_lock:
+        last = _unconfirmed_warned_at.get(job_id)
+        if last is not None and now - last < _UNCONFIRMED_WARN_INTERVAL:
+            return
+        for stale in [
+            key
+            for key, at in _unconfirmed_warned_at.items()
+            if now - at >= _UNCONFIRMED_WARN_INTERVAL
+        ]:
+            del _unconfirmed_warned_at[stale]
+        _unconfirmed_warned_at[job_id] = now
+    logger.warning(
+        "Cannot confirm job {} has ended (sacct: {}; squeue: {}); still "
+        "monitoring, the job is not resubmitted. "
+        "SRUNX_SSH_MONITOR_TIMEOUT bounds the wait",
+        job_id,
+        ended,
+        reason,
+    )
 
 
 def query_slurm_job_state(
     job_id: str,
     execute: Callable[[str], tuple[str, str, int]],
     logger: Any,
-    *,
-    slurm_path: str | None = None,
 ) -> str:
     """Three-stage SLURM job state query: sacct -> squeue -> scontrol.
 
@@ -251,15 +309,16 @@ def query_slurm_job_state(
     sentinels ``"NOT_FOUND"`` / ``"ERROR"``. The ``execute`` callable must
     run a SLURM command with a fully prepared environment and return the
     ``(stdout, stderr, exit_code)`` tuple — typically
-    :meth:`SlurmRemoteClient.execute_slurm_command`. ``slurm_path`` is the
-    discovered SLURM directory, for the one command ``execute`` cannot
-    rewrite (it does not start with the binary).
+    :meth:`SlurmRemoteClient.execute_slurm_command` without inherited
+    ``SQUEUE_*`` / ``SACCT_*`` variables (they filter the rows).
 
     A sacct state Slurm may requeue the job from (``PREEMPTED``,
     ``NODE_FAIL``, ``BOOT_FAIL``) is confirmed with the controller first
     (:func:`_confirm_requeueable_end`): a requeued job runs again under the
     same id, so reporting its old run's end would let the workflow runner
-    submit it a second time (#291).
+    submit it a second time (#291). While the controller cannot confirm it,
+    the answer is ``"ERROR"`` and a warning is logged at most once every 5
+    minutes per job.
 
     The scontrol tier is load-bearing on pyxis / slurmdbd-unreachable
     clusters: sacct returns empty for finished jobs and once a job
@@ -284,7 +343,7 @@ def query_slurm_job_state(
         if exit_code == 0 and stdout.strip():
             status = stdout.strip().split()[1].split("+")[0]
             if status in _REQUEUEABLE_END_STATES:
-                return _confirm_requeueable_end(job_id, status, execute, slurm_path)
+                return _confirm_requeueable_end(job_id, status, execute, logger)
             return status
 
         squeue_cmd = f"squeue -j {job_id} -h -o %T | head -1"

@@ -103,7 +103,7 @@ echo "Hello from SLURM!"
         # Mock status progression
         status_sequence = ["PENDING", "RUNNING", "COMPLETED"]
 
-        def mock_execute_slurm_command(cmd):
+        def mock_execute_slurm_command(cmd, **_kwargs):
             if not hasattr(mock_execute_slurm_command, "call_count"):
                 mock_execute_slurm_command.call_count = 0
 

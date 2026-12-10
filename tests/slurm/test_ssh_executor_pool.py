@@ -692,8 +692,12 @@ class TestMonitorFailureIsNotResubmitted:
                     sacct_states.pop(0) if len(sacct_states) > 1 else sacct_states[0]
                 )
                 return f"100          {state} \n", "", 0
-            if "squeue" in cmd:
-                return "PENDING\n", "", 0  # requeued: slurmctld runs it again
+            if cmd.startswith("squeue") and "-t all" in cmd:
+                # Requeued: slurmctld runs it again. Printed in the format
+                # asked for, as squeue does.
+                fmt = re.search(r"-o '([^']*)'", cmd)
+                assert fmt is not None, cmd
+                return fmt.group(1).replace("%T", "PENDING") + "\n", "", 0
             return "", "", 1
 
         monkeypatch.setattr(

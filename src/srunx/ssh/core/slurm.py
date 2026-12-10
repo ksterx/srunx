@@ -20,6 +20,7 @@ from srunx.common.exceptions import (
     SbatchSubmitError,
 )
 from srunx.common.logging import get_logger
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 
 if TYPE_CHECKING:
     from loguru._logger import Logger
@@ -935,12 +936,18 @@ class SlurmRemoteClient:
     # ------------------------------------------------------------------
 
     def get_job_status(self, job_id: str) -> str:
-        """Get job status using SLURM commands (sacct -> squeue -> scontrol)."""
+        """Get job status using SLURM commands (sacct -> squeue -> scontrol).
+
+        Every step runs without inherited ``SQUEUE_*`` / ``SACCT_*``
+        variables: a login profile's ``SQUEUE_STATES`` would hide the job's
+        rows, and the requeue check would then call it ended (#291).
+        """
         return query_slurm_job_state(
             job_id,
-            self.execute_slurm_command,
+            lambda cmd: self.execute_slurm_command(
+                cmd, unset_env_prefixes=QUERY_ENV_PREFIXES
+            ),
             self.logger,
-            slurm_path=self._slurm_path,
         )
 
     def monitor_job(
