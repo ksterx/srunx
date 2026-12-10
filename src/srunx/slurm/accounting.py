@@ -367,10 +367,10 @@ def state_query_argv(command: str, args: Sequence[str]) -> list[str]:
 
     Limited to :data:`STATE_QUERY_TIMEOUT` seconds (exit 124) where
     ``timeout`` exists. Inherited ``SQUEUE_*`` / ``SACCT_*`` variables
-    (:data:`~srunx.slurm.parsing.QUERY_ENV_PREFIXES`) are removed first, so
+    (:data:`~srunx.common.slurm_env.QUERY_ENV_PREFIXES`) are removed first, so
     a login profile cannot filter the rows. ``SLURM_TIME_FORMAT=%s`` prints times as epoch
     seconds, so they do not depend on the cluster's time zone, and
-    :data:`~srunx.slurm.parsing.FULL_ARRAY_ENV` prints array task
+    :data:`~srunx.common.slurm_env.FULL_ARRAY_ENV` prints array task
     expressions (``123_[5-9,...]``) in full; a cut expression no longer
     parses.
     """

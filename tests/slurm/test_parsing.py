@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from srunx.common import slurm_env
+from srunx.slurm import parsing
 from srunx.slurm.parsing import (
-    FULL_ARRAY_ENV,
     parse_sacct_status_rows,
     parse_squeue_status_rows,
 )
@@ -16,8 +17,11 @@ SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
 SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
 
 
-def test_full_array_env_prints_whole_task_expressions() -> None:
-    assert dict(FULL_ARRAY_ENV) == {"SLURM_BITSTR_LEN": "0"}
+def test_query_environment_is_re_exported_from_common() -> None:
+    """Defined in the common layer so ``srunx.ssh`` can use it too."""
+    assert parsing.FULL_ARRAY_ENV is slurm_env.FULL_ARRAY_ENV
+    assert parsing.QUERY_ENV_PREFIXES is slurm_env.QUERY_ENV_PREFIXES
+    assert parsing.query_env is slurm_env.query_env
 
 
 class TestParseSqueueStatusRows:

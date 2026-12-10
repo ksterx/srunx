@@ -20,7 +20,7 @@ and only the ids that needed ``sacct`` are :attr:`JobStates.unavailable`.
 Both answers go through :func:`srunx.slurm.array_state.resolve_queue_by_ids`,
 the resolver the clients' ``queue_by_ids`` uses, so array parents, task ids
 and range rows follow one set of rules, and both commands run with
-:data:`srunx.slurm.parsing.FULL_ARRAY_ENV`, without inherited ``SQUEUE_*`` /
+:data:`srunx.common.slurm_env.FULL_ARRAY_ENV`, without inherited ``SQUEUE_*`` /
 ``SACCT_*`` variables, and with the ``squeue`` row parser the clients use.
 Each command handles up to 500 ids and is limited by ``timeout`` where the
 machine has it (:func:`srunx.slurm.accounting.state_query_argv`).

@@ -127,7 +127,7 @@ spelling, same meaning, everywhere:
   refresh does, because otherwise both cut array expressions at 64 bytes; over
   SSH the variable is exported in the environment setup so the command still
   runs the discovered SLURM binary. They also run without inherited `SQUEUE_*` /
-  `SACCT_*` variables (`QUERY_ENV_PREFIXES` in `src/srunx/slurm/parsing.py`:
+  `SACCT_*` variables (`QUERY_ENV_PREFIXES` in `src/srunx/common/slurm_env.py`:
   `SQUEUE_STATES` / `SQUEUE_ARRAY` / `SACCT_FEDERATION` ... would filter or
   reshape the rows), dropped locally from the subprocess environment and over
   SSH by a bash `compgen -e` loop after the environment setup, login profile
