@@ -635,12 +635,14 @@ def get_job_logs(
     By default the last ``tail_lines`` lines of each stream are returned.
     To follow a log, pass the returned ``next_offset`` back as ``offset``
     (stdout) / ``stderr_offset`` (stderr); an offset above 0 reads forward
-    from that byte, up to ``max_bytes``. An offset of 0 always starts a new
-    read: the last ``tail_lines`` lines, or with ``tail_lines=None`` the log
-    from its start. To read a log from its start or keep following it, pass
-    ``tail_lines=None`` on every call whose offset is 0, in particular after
-    an answer with ``next_offset`` 0 (``restarted: true`` or ``empty:
-    true``); with the default the lines written in between can be skipped.
+    from that byte, up to ``max_bytes``. When both offsets are 0 a new read
+    starts: the last ``tail_lines`` lines of each stream, or with
+    ``tail_lines=None`` each log from its start. A stream at offset 0 while
+    the other offset is above 0 is read from its start. To read a log from
+    its start or keep following it, pass ``tail_lines=None`` on every call
+    whose offsets are both 0, in particular after answers with
+    ``next_offset`` 0 (``restarted: true`` or ``empty: true``); with the
+    default the lines written in between can be skipped.
     ``truncated`` tells you more data exists (forward read) or older data
     was left out (tail read). A log shorter than its offset, or one that
     became shorter while it was read, was rewritten (e.g. a requeued job):
@@ -656,7 +658,7 @@ def get_job_logs(
         job_name: Optional job name, used by the filename-pattern fallback
         cluster: Cluster name (required; see ``list_clusters``).
         stream: ``stdout``, ``stderr`` or ``both``
-        tail_lines: Lines to return from the end when the offset is 0
+        tail_lines: Lines to return from the end when both offsets are 0
             (default 200); ``None`` reads from the start
         max_bytes: Byte cap per stream, applied on the cluster (default 65536)
         offset: Byte offset for stdout (resume from a previous ``next_offset``)
@@ -681,6 +683,11 @@ def get_job_logs(
             wanted = ("stdout", "stderr") if stream == "both" else (stream,)
             paths = {"stdout": loc.stdout, "stderr": loc.stderr}
             offsets = {"stdout": offset, "stderr": stderr_offset}
+            # A tail read only when both offsets are 0, as in the shared
+            # reader: a stream still at 0 while the other is followed is
+            # read from its start, or lines written since the last call
+            # beyond ``tail_lines`` would be skipped.
+            tail = tail_lines if offset == 0 and stderr_offset == 0 else None
             if stream != "both" and paths[stream] is None:
                 other = "stderr" if stream == "stdout" else "stdout"
                 raise LogNotFoundError(
@@ -714,7 +721,7 @@ def get_job_logs(
                     run,
                     offset=offsets[name],
                     max_bytes=max_bytes,
-                    tail_lines=tail_lines if offsets[name] == 0 else None,
+                    tail_lines=tail,
                     local=rt.transport_type == "local",
                     owned=loc.searched,
                 )

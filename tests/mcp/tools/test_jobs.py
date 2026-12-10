@@ -1266,6 +1266,27 @@ class TestGetJobLogsBounded:
         assert r["stdout"]["content"] == "bcdef"
         assert r["stderr"]["content"] == "xyz"
 
+    def test_follow_reads_a_stream_still_at_zero_forward(self, tmp_path):
+        """While stdout is followed (offset above 0), stderr at offset 0 is read
+        from its start, not as a new tail read: a tail would skip the stderr
+        lines beyond ``tail_lines`` written since the last call. As in the
+        shared reader, ``tail_lines`` applies only when both offsets are 0."""
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("abcdef")
+        lines = "".join(f"e{i}\n" for i in range(300))
+        err.write_text(lines)
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(_scontrol(out, err))):
+            r = get_job_logs(job_id="55", cluster="prod", offset=3)
+            first = get_job_logs(job_id="55", cluster="prod")
+            only_err = get_job_logs(job_id="55", cluster="prod", stream="stderr")
+        assert r["stdout"]["content"] == "def"
+        assert r["stderr"]["content"] == lines
+        assert r["stderr"]["next_offset"] == len(lines)
+        # Both offsets 0 (a first call, or one stream asked for): a tail read.
+        tail = "".join(f"e{i}\n" for i in range(100, 300))
+        assert first["stderr"]["content"] == tail
+        assert only_err["stderr"]["content"] == tail
+
     def test_empty_file_flagged(self, tmp_path):
         out, err = tmp_path / "o.out", tmp_path / "o.err"
         out.write_text("")
