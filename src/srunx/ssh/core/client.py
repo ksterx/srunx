@@ -1,10 +1,9 @@
-"""Thin facade composing the four SSH/SLURM components.
+"""Thin facade composing the three SSH/SLURM components.
 
-:class:`SSHSlurmClient` constructs and owns four focused subobjects —
+:class:`SSHSlurmClient` constructs and owns three focused subobjects —
 :class:`SSHConnection` (``self.connection``),
-:class:`RemoteFileManager` (``self.files``),
-:class:`SlurmRemoteClient` (``self.slurm``), and
-:class:`RemoteLogReader` (``self.logs``) — and exposes:
+:class:`RemoteFileManager` (``self.files``), and
+:class:`SlurmRemoteClient` (``self.slurm``) — and exposes:
 
 * lifecycle methods (``connect`` / ``disconnect`` / ``__enter__`` / ``__exit__``
   / ``test_connection``) that compose across components,
@@ -36,7 +35,6 @@ from srunx.sync import RsyncClient
 from .client_types import SlurmJob
 from .connection import SSHConnection
 from .file_manager import RemoteFileManager
-from .log_reader import RemoteLogReader
 from .slurm import SlurmRemoteClient
 
 if TYPE_CHECKING:
@@ -49,9 +47,11 @@ _logger = get_logger(__name__)
 
 
 class SSHSlurmClient:
-    """Composes :class:`SSHConnection`, :class:`RemoteFileManager`,
-    :class:`SlurmRemoteClient`, and :class:`RemoteLogReader` into a
-    single context-manageable handle.
+    """Composes :class:`SSHConnection`, :class:`RemoteFileManager` and
+    :class:`SlurmRemoteClient` into a single context-manageable handle.
+
+    Job logs are found and read by :mod:`srunx.slurm.logs`, through the
+    SLURM command runner of :class:`srunx.slurm.clients.ssh.SlurmSSHClient`.
 
     The facade adds:
 
@@ -118,7 +118,6 @@ class SSHSlurmClient:
         self.slurm = SlurmRemoteClient(
             self.connection, self.files, profile_name=profile_name
         )
-        self.logs = RemoteLogReader(self.connection, self.slurm)
 
         # RsyncClient for project sync (key-based auth only).
         self._rsync_client: RsyncClient | None = None
