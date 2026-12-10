@@ -190,6 +190,27 @@ class JobOutcomeUnknownError(RuntimeError):
         self.cluster = cluster
 
 
+class QueryEnvironmentError(RuntimeError):
+    """srunx could not prepare the environment of a SLURM state query.
+
+    Before ``squeue`` / ``sacct`` run, srunx unsets every inherited
+    ``SQUEUE_*`` / ``SACCT_*`` variable (they filter the rows). One that is
+    read-only in the cluster's login environment (``variable``) stops the
+    command before it runs, so its silence is no answer about the job, never
+    "job not found" (#291). Not a :class:`TransportError`: polling again
+    cannot help, so a job monitor ends with :class:`JobOutcomeUnknownError`.
+    """
+
+    def __init__(self, variable: str) -> None:
+        super().__init__(
+            f"cannot query SLURM job states: {variable} is read-only in the "
+            "cluster's login environment, so srunx cannot unset it before "
+            "squeue / sacct run (it would filter their rows); remove the "
+            "readonly setting from the login files"
+        )
+        self.variable = variable
+
+
 class JobAlreadyTerminalError(Exception):
     """A cancel found the job already completing or completed (scancel's
     ``Job/step already completing or completed``)."""

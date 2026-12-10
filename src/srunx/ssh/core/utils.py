@@ -18,6 +18,7 @@ from typing import Any
 
 import paramiko
 
+from srunx.common.exceptions import QueryEnvironmentError
 from srunx.common.logging import get_logger
 
 _logger = get_logger(__name__)
@@ -145,8 +146,21 @@ _END_STATES_BY_SEVERITY: tuple[str, ...] = (
 )
 
 # squeue prints each row as ``srunx-state=<STATE>``, so a login profile's
-# output on stdout is never read as a state.
-_STATE_ROW_RE = re.compile(r"srunx-state=([A-Z_]+)")
+# output on stdout is never read as a state. Searched at the end of a line:
+# a login file printing without a final newline glues its text to the first
+# row (``banner:srunx-state=PENDING``), which must still count.
+_STATE_ROW_RE = re.compile(r"srunx-state=([A-Z_]+)$")
+# The requeue check: squeue, then a marker line with squeue's exit status
+# and ``$SLURM_CLUSTERS`` (``-h`` hides squeue's ``CLUSTER:`` lines, so the
+# rows cannot tell which cluster they came from). The command still starts
+# with ``squeue``, so ``execute_slurm_command`` finds the binary; no ``!``
+# (csh login shells expand it even inside single quotes).
+_REQUEUE_CHECK = (
+    "squeue -h -j {job_id} -t all -o 'srunx-state=%T'; "
+    "printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
+    '"$?" "${{SLURM_CLUSTERS-}}"'
+)
+_SQUEUE_EXIT_RE = re.compile(r"srunx-squeue-exit=(\d+) srunx-clusters=(.*)$")
 
 # A job whose end the controller cannot confirm keeps its monitor polling;
 # that is logged at most this often per job (seconds).
@@ -235,41 +249,59 @@ def _confirm_requeueable_end(
 ) -> str:
     """Ask the controller whether a job sacct shows as *ended* has ended.
 
-    ``squeue -t all`` (no pipe, so its exit code counts). Its rows are the
-    controller's state: any row still active (``PENDING`` / ``REQUEUED`` /
-    ``RUNNING`` after a requeue, also one task of an array) is returned, so
-    the monitor keeps polling; with every row ended, the most severe end
-    state. Exit 0 without a row, or ``Invalid job id``, means the job is
-    gone and *ended* stands. Anything else is ``"ERROR"``, never an end:
-    a failure, or rows from several clusters (``SLURM_CLUSTERS`` naming more
-    than one), where the rows may be another cluster's job with this id.
+    ``squeue -t all`` (no pipe; its exit status comes back on a marker line,
+    :data:`_REQUEUE_CHECK`). Any row still active (``PENDING`` /
+    ``REQUEUED`` / ``RUNNING`` after a requeue, also one task of an array)
+    is returned whatever the exit status, so the monitor keeps polling. Only
+    ``Invalid job id`` with no row (squeue's answer for one id the
+    controller no longer holds) means the job is gone and *ended* stands;
+    with exit 0 and every row ended, the most severe end state. Everything
+    else is ``"ERROR"``, never an end: no marker (the command did not
+    finish), exit 0 without a row (the rows were lost or hidden), another
+    failure, or ``SLURM_CLUSTERS`` naming several clusters or ``all`` (the
+    rows may be another cluster's job with this id; scancel refuses this
+    case too). A :class:`QueryEnvironmentError` from *execute* propagates.
     """
     try:
-        stdout, stderr, exit_code = execute(
-            f"squeue -h -j {job_id} -t all -o 'srunx-state=%T'"
-        )
+        stdout, stderr, _ = execute(_REQUEUE_CHECK.format(job_id=job_id))
+    except QueryEnvironmentError:
+        raise
     except Exception as exc:
         _warn_unconfirmed(job_id, ended, str(exc) or type(exc).__name__, logger)
         return "ERROR"
 
-    lines = [line.strip() for line in stdout.splitlines()]
-    if sum(line.startswith("CLUSTER:") for line in lines) > 1:
+    lines = stdout.splitlines()
+    marker = next(
+        (m for line in reversed(lines) if (m := _SQUEUE_EXIT_RE.search(line))),
+        None,
+    )
+    if marker is None:
+        _warn_unconfirmed(job_id, ended, "the command did not finish", logger)
+        return "ERROR"
+    clusters = marker.group(2).strip()
+    if "," in clusters or clusters.lower() == "all":
         _warn_unconfirmed(
-            job_id, ended, "rows from several clusters (SLURM_CLUSTERS)", logger
+            job_id, ended, f"SLURM_CLUSTERS={clusters} names several clusters", logger
         )
         return "ERROR"
-    states = [m.group(1) for line in lines if (m := _STATE_ROW_RE.fullmatch(line))]
-    if exit_code == 0:
-        if not states:
-            return ended
-        active = [s for s in states if s not in _END_STATES_BY_SEVERITY]
-        if active:
-            return active[0]
+
+    states = [
+        m.group(1) for line in lines if (m := _STATE_ROW_RE.search(line.rstrip()))
+    ]
+    active = [s for s in states if s not in _END_STATES_BY_SEVERITY]
+    if active:
+        return active[0]
+    squeue_exit = int(marker.group(1))
+    if squeue_exit == 0 and states:
         return min(states, key=_END_STATES_BY_SEVERITY.index)
-    if "invalid job id" in stderr.lower():
+    if squeue_exit != 0 and not states and "invalid job id" in stderr.lower():
         return ended
-    detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
-    _warn_unconfirmed(job_id, ended, f"exit {exit_code}: {detail}", logger)
+    if squeue_exit == 0:
+        reason = "exit 0 without a row for the job"
+    else:
+        detail = stderr.strip().splitlines()[-1] if stderr.strip() else "no message"
+        reason = f"exit {squeue_exit}: {detail}"
+    _warn_unconfirmed(job_id, ended, reason, logger)
     return "ERROR"
 
 
@@ -320,6 +352,10 @@ def query_slurm_job_state(
     the answer is ``"ERROR"`` and a warning is logged at most once every 5
     minutes per job.
 
+    Raises :class:`~srunx.common.exceptions.QueryEnvironmentError` (from
+    *execute*) when the query environment could not be prepared: no step
+    ran, so no answer, not even ``"NOT_FOUND"``, would be true.
+
     The scontrol tier is load-bearing on pyxis / slurmdbd-unreachable
     clusters: sacct returns empty for finished jobs and once a job
     leaves the queue squeue returns empty too. scontrol keeps the
@@ -362,6 +398,9 @@ def query_slurm_job_state(
 
         return "NOT_FOUND"
 
+    except QueryEnvironmentError:
+        # No step ran: not "job not found", and polling again cannot help.
+        raise
     except Exception as e:
         logger.error(f"Failed to get job status for job {job_id}: {e}")
         return "ERROR"

@@ -1126,6 +1126,27 @@ class TestMonitorOutage:
         assert info.value.job_id == "7"
         assert isinstance(info.value.__cause__, ValueError)
 
+    def test_query_environment_failure_ends_the_monitor_naming_the_variable(
+        self,
+    ) -> None:
+        """#291 review: a read-only SQUEUE_* / SACCT_* variable stops every
+        status query; the job is not "not found" and is not resubmitted."""
+        from srunx.common.exceptions import (
+            JobOutcomeUnknownError,
+            QueryEnvironmentError,
+        )
+        from srunx.slurm.clients.ssh import poll_until_terminal
+
+        def status(_jid: str) -> str:
+            raise QueryEnvironmentError("SQUEUE_STATES")
+
+        with pytest.raises(JobOutcomeUnknownError) as info:
+            poll_until_terminal("7", status, poll_interval=0, cluster="gpu")
+        assert info.value.job_id == "7"
+        assert info.value.cluster == "gpu"
+        assert "SQUEUE_STATES" in str(info.value)
+        assert isinstance(info.value.__cause__, QueryEnvironmentError)
+
 
 class TestTerminalFailureStates:
     """#291 review: SLURM end states srunx has no JobStatus for.

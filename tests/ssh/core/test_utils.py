@@ -126,7 +126,8 @@ class TestQuerySlurmJobStateNames:
                     state = state[: width - 1] + "+"
                 return f"     123 {state:>{width}} \n", "", 0
             if "squeue" in cmd:
-                return "", "", 0  # the controller no longer holds the job
+                # the controller no longer holds the job
+                return _squeue_answer(stderr=_INVALID_ID, exit=1)
             return "", "", 1
 
         return execute, calls
@@ -148,6 +149,27 @@ class TestQuerySlurmJobStateNames:
         execute, _calls = self._sacct(row_state)
 
         assert query_slurm_job_state("123", execute, self._Log()) == expected
+
+
+def _squeue_answer(
+    *rows: str,
+    stdout_prefix: str = "",
+    stderr: str = "",
+    exit: int = 0,
+    clusters: str = "",
+    marker: bool = True,
+    rc: int = 0,
+) -> tuple[str, str, int]:
+    """What the remote shell returns for the requeue check: squeue's rows
+    (``srunx-state=<STATE>``), then the exit marker line the command prints
+    after squeue (squeue's exit status and ``$SLURM_CLUSTERS``)."""
+    stdout = stdout_prefix + "".join(f"srunx-state={s}\n" for s in rows)
+    if marker:
+        stdout += f"\nsrunx-squeue-exit={exit} srunx-clusters={clusters}\n"
+    return stdout, stderr, rc
+
+
+_INVALID_ID = "slurm_load_jobs error: Invalid job id specified\n"
 
 
 class TestQuerySlurmJobStateRequeue:
@@ -181,7 +203,7 @@ class TestQuerySlurmJobStateRequeue:
             if cmd.startswith("sacct"):
                 return f"{sacct_id}          {sacct_state} \n", "", 0
             if "squeue" in cmd:
-                if isinstance(squeue, Exception):
+                if isinstance(squeue, BaseException):
                     raise squeue
                 assert isinstance(squeue, tuple)
                 return squeue
@@ -189,99 +211,117 @@ class TestQuerySlurmJobStateRequeue:
 
         return execute, calls
 
-    @staticmethod
-    def _rows(*states: str) -> tuple[str, str, int]:
-        return "".join(f"srunx-state={s}\n" for s in states), "", 0
+    def _state(self, sacct_state: str, squeue: object, **kw: str) -> str:
+        execute, _calls = self._cluster(sacct_state, squeue, **kw)
+        return query_slurm_job_state("123", execute, self._Log())
 
     @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
     @pytest.mark.parametrize("current", ["PENDING", "REQUEUED", "RUNNING"])
     def test_requeued_job_keeps_the_controller_state(
         self, ended: str, current: str
     ) -> None:
-        execute, _calls = self._cluster(ended, self._rows(current))
-
-        assert query_slurm_job_state("123", execute, self._Log()) == current
+        assert self._state(ended, _squeue_answer(current)) == current
 
     @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
     def test_job_the_controller_still_holds_as_ended(self, ended: str) -> None:
-        execute, _calls = self._cluster(ended, self._rows(ended))
-
-        assert query_slurm_job_state("123", execute, self._Log()) == ended
+        assert self._state(ended, _squeue_answer(ended)) == ended
 
     def test_controller_end_state_wins_over_the_old_run(self) -> None:
         """The requeued run already finished: sacct still has the preempted
         run, the controller the new run's end."""
-        execute, _calls = self._cluster("PREEMPTED", self._rows("COMPLETED"))
-
-        assert query_slurm_job_state("123", execute, self._Log()) == "COMPLETED"
+        assert self._state("PREEMPTED", _squeue_answer("COMPLETED")) == "COMPLETED"
 
     @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
-    @pytest.mark.parametrize(
-        "squeue",
-        [
-            ("", "", 0),
-            ("", "slurm_load_jobs error: Invalid job id specified\n", 1),
-        ],
-        ids=["no-row", "invalid-job-id"],
-    )
-    def test_job_gone_from_the_controller_has_ended(
-        self, ended: str, squeue: tuple[str, str, int]
-    ) -> None:
-        execute, _calls = self._cluster(ended, squeue)
+    def test_job_gone_from_the_controller_has_ended(self, ended: str) -> None:
+        """For one id squeue answers ``Invalid job id`` (exit 1) once the
+        controller no longer holds the job (squeue.c ``_print_job``)."""
+        answer = _squeue_answer(stderr=_INVALID_ID, exit=1)
 
-        assert query_slurm_job_state("123", execute, self._Log()) == ended
+        assert self._state(ended, answer) == ended
+
+    def test_exit_0_without_a_row_is_not_an_end(self) -> None:
+        """Codex review: the rows were lost or hidden, not a gone job."""
+        assert self._state("PREEMPTED", _squeue_answer()) == "ERROR"
 
     @pytest.mark.parametrize(
         "squeue",
         [
-            ("", "slurm_load_jobs error: Unable to contact slurm controller\n", 1),
+            _squeue_answer(
+                stderr="slurm_load_jobs error: Unable to contact slurm controller\n",
+                exit=1,
+            ),
             ("", "", 255),
+            ("srunx-state=PENDING\n", "", 0),  # no exit marker: did not finish
             TimeoutError("SSH command timed out"),
         ],
-        ids=["controller-down", "ssh-failure", "timeout"],
+        ids=["controller-down", "ssh-failure", "no-exit-marker", "timeout"],
     )
     def test_unconfirmed_end_is_not_an_end(self, squeue: object) -> None:
         """ERROR is not terminal: the monitor keeps polling (and its timeout
         reports the outcome unknown); it never resubmits."""
-        execute, _calls = self._cluster("PREEMPTED", squeue)
+        assert self._state("PREEMPTED", squeue) == "ERROR"
 
-        assert query_slurm_job_state("123", execute, self._Log()) == "ERROR"
+    def test_active_row_wins_over_a_failed_exit(self) -> None:
+        """A RUNNING row is never dropped because squeue exited 1."""
+        answer = _squeue_answer("RUNNING", stderr=_INVALID_ID, exit=1)
+
+        assert self._state("PREEMPTED", answer) == "RUNNING"
+
+    def test_ended_rows_with_a_failed_exit_are_not_an_end(self) -> None:
+        answer = _squeue_answer(
+            "PREEMPTED", stderr="squeue: error: something broke\n", exit=1
+        )
+
+        assert self._state("PREEMPTED", answer) == "ERROR"
 
     def test_confirmation_command(self) -> None:
         """It starts with ``squeue`` so ``execute_slurm_command`` finds the
         binary, and the caller's environment setup drops SQUEUE_* / SACCT_*
-        (``SlurmRemoteClient.get_job_status``)."""
-        execute, calls = self._cluster("NODE_FAIL", self._rows("PENDING"))
+        (``SlurmRemoteClient.get_job_status``). squeue's exit status and
+        ``$SLURM_CLUSTERS`` come back on a marker line after the rows."""
+        execute, calls = self._cluster("NODE_FAIL", _squeue_answer("PENDING"))
 
         query_slurm_job_state("123", execute, self._Log())
 
         squeue_cmd = next(c for c in calls if "squeue" in c)
-        # No pipe: squeue's own exit code must stay visible.
-        assert squeue_cmd == "squeue -h -j 123 -t all -o 'srunx-state=%T'"
+        assert squeue_cmd == (
+            "squeue -h -j 123 -t all -o 'srunx-state=%T'; "
+            "printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
+            '"$?" "${SLURM_CLUSTERS-}"'
+        )
+        assert "head" not in squeue_cmd
+        # csh login shells expand ``!`` even inside single quotes.
+        assert "!" not in squeue_cmd
 
     @pytest.mark.parametrize(
-        "stdout",
+        "prefix",
         [
             "PENDING\n",
             "Welcome to the GPU cluster\n",
             "  srunx-state=PENDING  extra\n",
-            "motd srunx-state=PENDING\n",
         ],
     )
-    def test_login_profile_output_is_not_a_state(self, stdout: str) -> None:
-        """Only whole ``srunx-state=<STATE>`` lines are squeue's rows; a job
-        with none of them is gone from the controller."""
-        execute, _calls = self._cluster("PREEMPTED", (stdout, "", 0))
+    def test_login_profile_output_is_not_a_row(self, prefix: str) -> None:
+        """Only a line ending in ``srunx-state=<STATE>`` is a row. With no
+        row and exit 0 nothing is confirmed."""
+        answer = _squeue_answer(stdout_prefix=prefix)
 
-        assert query_slurm_job_state("123", execute, self._Log()) == "PREEMPTED"
+        assert self._state("PREEMPTED", answer) == "ERROR"
+
+    @pytest.mark.parametrize("banner", ["banner:", "motd "])
+    def test_banner_glued_to_the_first_row(self, banner: str) -> None:
+        """Codex review: a login file printing without a final newline glues
+        its text to squeue's first row; the row still counts."""
+        answer = _squeue_answer("PENDING", stdout_prefix=banner)
+
+        assert self._state("PREEMPTED", answer) == "PENDING"
 
     def test_profile_lines_around_the_rows_are_ignored(self) -> None:
-        execute, _calls = self._cluster(
-            "PREEMPTED",
-            ("Last login: today\nsrunx-state=PENDING\nbye\n", "", 0),
+        answer = _squeue_answer(
+            "PENDING", stdout_prefix="Last login: today\n", clusters=""
         )
 
-        assert query_slurm_job_state("123", execute, self._Log()) == "PENDING"
+        assert self._state("PREEMPTED", answer) == "PENDING"
 
     @pytest.mark.parametrize(
         ("rows", "expected"),
@@ -297,11 +337,9 @@ class TestQuerySlurmJobStateRequeue:
         """Codex review: for the array's own id squeue lists one row per
         task; a requeued task means the array has not ended, whatever the
         first row says."""
-        execute, _calls = self._cluster(
-            "NODE_FAIL", self._rows(*rows), sacct_id="123_0"
-        )
+        state = self._state("NODE_FAIL", _squeue_answer(*rows), sacct_id="123_0")
 
-        assert query_slurm_job_state("123", execute, self._Log()) == expected
+        assert state == expected
 
     @pytest.mark.parametrize(
         ("rows", "expected"),
@@ -315,33 +353,39 @@ class TestQuerySlurmJobStateRequeue:
         self, rows: tuple[str, ...], expected: str
     ) -> None:
         """Same order as the array parent state (``SEVERITY``)."""
-        execute, _calls = self._cluster(
-            "NODE_FAIL", self._rows(*rows), sacct_id="123_0"
+        state = self._state("NODE_FAIL", _squeue_answer(*rows), sacct_id="123_0")
+
+        assert state == expected
+
+    def test_one_cluster_in_slurm_clusters_is_fine(self) -> None:
+        answer = _squeue_answer("PENDING", clusters="gpu")
+
+        assert self._state("PREEMPTED", answer) == "PENDING"
+
+    @pytest.mark.parametrize("clusters", ["a,b", "all", "ALL", "All", "gpu,"])
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            # requeued and running on a, no such id on b
+            {"rows": ("RUNNING",), "stderr": _INVALID_ID, "exit": 1},
+            # finished on a, an unrelated job with the same id runs on b
+            {"rows": ("PREEMPTED", "RUNNING"), "stderr": "", "exit": 0},
+            {"rows": (), "stderr": _INVALID_ID, "exit": 1},
+        ],
+        ids=["running-and-invalid", "two-jobs", "invalid-only"],
+    )
+    def test_several_clusters_cannot_confirm(self, clusters: str, answer: dict) -> None:
+        """Codex review: ``-h`` hides squeue's ``CLUSTER:`` lines, so with
+        ``SLURM_CLUSTERS`` naming several clusters (or ``all``) the rows may
+        be another cluster's job with this id (scancel refuses this too)."""
+        squeue = _squeue_answer(
+            *answer["rows"],
+            stderr=answer["stderr"],
+            exit=answer["exit"],
+            clusters=clusters,
         )
 
-        assert query_slurm_job_state("123", execute, self._Log()) == expected
-
-    def test_one_cluster_header_is_fine(self) -> None:
-        execute, _calls = self._cluster(
-            "PREEMPTED", ("CLUSTER: gpu\nsrunx-state=PENDING\n", "", 0)
-        )
-
-        assert query_slurm_job_state("123", execute, self._Log()) == "PENDING"
-
-    def test_several_clusters_cannot_confirm(self) -> None:
-        """SLURM_CLUSTERS naming several clusters: the rows may belong to
-        another cluster's job with the same id (scancel refuses this too)."""
-        execute, _calls = self._cluster(
-            "PREEMPTED",
-            (
-                "CLUSTER: a\nsrunx-state=PREEMPTED\nCLUSTER: b\n"
-                "srunx-state=COMPLETED\n",
-                "",
-                0,
-            ),
-        )
-
-        assert query_slurm_job_state("123", execute, self._Log()) == "ERROR"
+        assert self._state("PREEMPTED", squeue) == "ERROR"
 
     @pytest.mark.parametrize("ended", ["OUT_OF_MEMORY", "DEADLINE", "FAILED"])
     def test_other_end_states_need_no_confirmation(self, ended: str) -> None:
@@ -357,6 +401,40 @@ class TestQuerySlurmJobStateRequeue:
 
         assert utils._END_STATES_BY_SEVERITY == SEVERITY
         assert frozenset(utils._END_STATES_BY_SEVERITY) == TERMINAL_STATES
+
+
+class TestQueryEnvironmentFailure:
+    """Reviewer: when the query environment cannot be prepared (a read-only
+    SQUEUE_* / SACCT_* variable) no step ran; that is neither "job not
+    found" nor a state, so the query raises instead of answering."""
+
+    class _Log:
+        def error(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def warning(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    def test_raised_from_the_sacct_step(self) -> None:
+        from srunx.common.exceptions import QueryEnvironmentError
+
+        def execute(cmd: str) -> tuple[str, str, int]:
+            raise QueryEnvironmentError("SQUEUE_STATES")
+
+        with pytest.raises(QueryEnvironmentError) as info:
+            query_slurm_job_state("123", execute, self._Log())
+        assert info.value.variable == "SQUEUE_STATES"
+
+    def test_raised_from_the_requeue_check(self) -> None:
+        from srunx.common.exceptions import QueryEnvironmentError
+
+        def execute(cmd: str) -> tuple[str, str, int]:
+            if cmd.startswith("sacct"):
+                return "123 PREEMPTED\n", "", 0
+            raise QueryEnvironmentError("SACCT_FEDERATION")
+
+        with pytest.raises(QueryEnvironmentError):
+            query_slurm_job_state("123", execute, self._Log())
 
 
 class TestUnconfirmedEndWarning:
@@ -397,7 +475,10 @@ class TestUnconfirmedEndWarning:
     def test_names_the_job_and_what_happens(self, clock: list[float]) -> None:
         log = self._Log()
         execute = self._execute(
-            ("", "slurm_load_jobs error: Unable to contact slurm controller\n", 1)
+            _squeue_answer(
+                stderr="slurm_load_jobs error: Unable to contact slurm controller\n",
+                exit=1,
+            )
         )
 
         assert query_slurm_job_state("123", execute, log) == "ERROR"
@@ -408,6 +489,15 @@ class TestUnconfirmedEndWarning:
         assert "Unable to contact slurm controller" in warning
         assert "not resubmitted" in warning
         assert "SRUNX_SSH_MONITOR_TIMEOUT" in warning
+
+    def test_names_several_clusters(self, clock: list[float]) -> None:
+        log = self._Log()
+        execute = self._execute(_squeue_answer("RUNNING", clusters="a,b"))
+
+        query_slurm_job_state("123", execute, log)
+
+        (warning,) = log.warnings
+        assert "SLURM_CLUSTERS=a,b" in warning
 
     def test_at_most_once_every_five_minutes_per_job(self, clock: list[float]) -> None:
         log = self._Log()
@@ -441,9 +531,9 @@ class TestUnconfirmedEndWarning:
     def test_answered_confirmation_does_not_warn(self, clock: list[float]) -> None:
         log = self._Log()
 
+        query_slurm_job_state("123", self._execute(_squeue_answer("PENDING")), log)
         query_slurm_job_state(
-            "123", self._execute(("srunx-state=PENDING\n", "", 0)), log
+            "123", self._execute(_squeue_answer(stderr=_INVALID_ID, exit=1)), log
         )
-        query_slurm_job_state("123", self._execute(("", "", 0)), log)
 
         assert log.warnings == []

@@ -610,6 +610,40 @@ class TestMonitorFailureIsNotResubmitted:
         assert info.value.cluster == "gpu"
         assert "srunx squeue --cluster gpu -j 100" in str(info.value)
 
+    def test_read_only_query_variable_submits_once(
+        self,
+        fake_cluster: _FakeCluster,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#291 review: the status query cannot run (a read-only SQUEUE_*
+        variable). Before, it answered NOT_FOUND and the job was recorded
+        UNKNOWN while it kept running; now the run fails naming the job,
+        its cluster and the variable, and the job is not resubmitted."""
+        from srunx.common.exceptions import (
+            JobOutcomeUnknownError,
+            QueryEnvironmentError,
+        )
+
+        def status(job_id: str) -> str:
+            raise QueryEnvironmentError("SQUEUE_STATES")
+
+        monkeypatch.setattr(fake_cluster, "status", status)
+        pool = SlurmSSHExecutorPool(_make_spec("gpu"), size=2, lease_timeout=0.5)
+
+        try:
+            with pytest.raises(JobOutcomeUnknownError) as info:
+                self._runner(self._job(tmp_path, retry=2), pool).run()
+        finally:
+            pool.close()
+
+        assert fake_cluster.submitted == ["100"]
+        assert fake_cluster.cancelled == []
+        message = str(info.value)
+        assert "job id 100" in message
+        assert "srunx squeue --cluster gpu -j 100" in message
+        assert "SQUEUE_STATES" in message
+
     def test_pool_closed_under_a_monitored_job_submits_once(
         self, fake_cluster: _FakeCluster, tmp_path: Path
     ) -> None:
@@ -694,10 +728,13 @@ class TestMonitorFailureIsNotResubmitted:
                 return f"100          {state} \n", "", 0
             if cmd.startswith("squeue") and "-t all" in cmd:
                 # Requeued: slurmctld runs it again. Printed in the format
-                # asked for, as squeue does.
+                # asked for, as squeue does, then the exit marker line the
+                # command prints after squeue.
                 fmt = re.search(r"-o '([^']*)'", cmd)
                 assert fmt is not None, cmd
-                return fmt.group(1).replace("%T", "PENDING") + "\n", "", 0
+                assert "srunx-squeue-exit=" in cmd, cmd
+                row = fmt.group(1).replace("%T", "PENDING")
+                return f"{row}\n\nsrunx-squeue-exit=0 srunx-clusters=\n", "", 0
             return "", "", 1
 
         monkeypatch.setattr(
