@@ -932,3 +932,41 @@ class TestReadJobLogs:
         )
         assert chunk.stdout == "b\n"
         assert [c[0] for c in quick] == ["wc", "sh"]
+
+
+class TestLocationCache:
+    def test_oldest_entry_goes_first(self):
+        from srunx.slurm.logs import LocationCache
+
+        cache = LocationCache(size=2)
+        for job in ("1", "2", "3"):
+            cache.put(job, _located(f"/{job}", None))
+        assert cache.get("1") is None
+        assert cache.get("3") == _located("/3", None)
+        cache.drop("3")
+        assert cache.get("3") is None
+
+    def test_read_job_logs_reuses_a_location_only_above_offset_zero(self, tmp_path):
+        from srunx.slurm.logs import LocationCache, read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("abcdef")
+        run = FakeRunner((_is("scontrol"), f"JobId=55\n   StdOut={out}\n", 0))
+        cache = LocationCache()
+        read_job_logs("55", run, local=True, cache=cache)
+        read_job_logs("55", run, local=True, cache=cache, stdout_offset=3)
+        assert len(run.calls) == 1
+        read_job_logs("55", run, local=True, cache=cache)
+        assert len(run.calls) == 2
+
+    def test_unreadable_cached_location_is_looked_up_again(self, tmp_path):
+        from srunx.slurm.logs import LocationCache, read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("abcdef")
+        cache = LocationCache()
+        cache.put("55", _located(str(tmp_path / "gone.out"), None))
+        run = FakeRunner((_is("scontrol"), f"JobId=55\n   StdOut={out}\n", 0))
+        chunk = read_job_logs("55", run, local=True, cache=cache, stdout_offset=3)
+        assert chunk.stdout == "def"
+        assert cache.get("55") == chunk.location

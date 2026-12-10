@@ -28,6 +28,8 @@ import errno
 import os
 import re
 import sys
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -672,6 +674,35 @@ def read_tail_lines(
         window = min(window * 16, cap)
 
 
+class LocationCache:
+    """Bounded ``job_id -> LogLocation`` map, so follow polls skip the lookup.
+
+    Where ``scontrol`` is denied the lookup is up to eight ``squeue`` calls,
+    too many to repeat on every poll. Thread-safe; the oldest entry goes once
+    *size* jobs are held.
+    """
+
+    def __init__(self, size: int = 128) -> None:
+        self._size = size
+        self._entries: OrderedDict[str, LogLocation] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, job_id: str) -> LogLocation | None:
+        with self._lock:
+            return self._entries.get(job_id)
+
+    def put(self, job_id: str, location: LogLocation) -> None:
+        with self._lock:
+            self._entries[job_id] = location
+            self._entries.move_to_end(job_id)
+            while len(self._entries) > self._size:
+                self._entries.popitem(last=False)
+
+    def drop(self, job_id: str) -> None:
+        with self._lock:
+            self._entries.pop(job_id, None)
+
+
 def read_job_logs(
     job_id: str,
     run_cmd: RunCmd,
@@ -685,6 +716,7 @@ def read_job_logs(
     stderr_offset: int = 0,
     last_n: int | None = None,
     location: LogLocation | None = None,
+    cache: LocationCache | None = None,
 ) -> JobLogChunk:
     """Find *job_id*'s log (unless *location* is given) and read what is new.
 
@@ -698,15 +730,56 @@ def read_job_logs(
     A stream that cannot be read is ``""`` with its offset unchanged;
     :class:`LogUnreadableError` is raised only when every stream with a path
     failed. :class:`LogNotFoundError` and transport errors propagate.
+
+    With a *cache*, every lookup is stored and a call with an offset above 0
+    reads the stored location instead of looking up again; if that location
+    cannot be read it is dropped and looked up once more. A call with both
+    offsets 0 always looks up.
     """
-    if location is None:
-        location = resolve_log_paths(
-            job_id,
+    job_id = normalize_job_id(job_id)
+
+    def read(loc: LogLocation) -> JobLogChunk:
+        return _read_streams(
+            loc,
             run_cmd,
-            job_name=job_name,
-            search_dirs=search_dirs,
-            find_run_cmd=find_run_cmd,
+            local=local,
+            read_run_cmd=read_run_cmd,
+            stdout_offset=stdout_offset,
+            stderr_offset=stderr_offset,
+            last_n=last_n,
         )
+
+    if location is not None:
+        return read(location)
+    if cache is not None and (stdout_offset or stderr_offset):
+        cached = cache.get(job_id)
+        if cached is not None:
+            try:
+                return read(cached)
+            except LogUnreadableError:
+                cache.drop(job_id)
+    location = resolve_log_paths(
+        job_id,
+        run_cmd,
+        job_name=job_name,
+        search_dirs=search_dirs,
+        find_run_cmd=find_run_cmd,
+    )
+    if cache is not None:
+        cache.put(job_id, location)
+    return read(location)
+
+
+def _read_streams(
+    location: LogLocation,
+    run_cmd: RunCmd,
+    *,
+    local: bool,
+    read_run_cmd: RunCmd | None,
+    stdout_offset: int,
+    stderr_offset: int,
+    last_n: int | None,
+) -> JobLogChunk:
     tail = last_n if stdout_offset == 0 and stderr_offset == 0 else None
     forward_run = read_run_cmd or run_cmd
 
@@ -739,3 +812,65 @@ def read_job_logs(
     (stdout, out_offset), *rest = results
     stderr, err_offset = rest[0] if rest else ("", stderr_offset)
     return JobLogChunk(stdout, stderr, out_offset, err_offset, location)
+
+
+def job_log_details(
+    job_id: str,
+    run_cmd: RunCmd,
+    *,
+    local: bool,
+    job_name: str | None = None,
+    search_dirs: Sequence[str | SearchDir] = (),
+    find_run_cmd: RunCmd | None = None,
+    read_run_cmd: RunCmd | None = None,
+    skip_content: bool = False,
+) -> dict[str, str | list[str] | None]:
+    """A job's log paths and whole content, for the workflow runner.
+
+    The dict shape of ``WorkflowJobExecutor.get_job_output_detailed``:
+    ``found_files`` (the distinct resolved paths), ``primary_log`` (stdout,
+    else stderr), ``output`` / ``error`` (read to the end unless
+    *skip_content*; the error message when no stream could be read),
+    ``slurm_log_dir`` and ``searched_dirs`` (what was tried, when nothing was
+    found). Transport errors propagate.
+    """
+    slurm_log_dir = os.environ.get("SLURM_LOG_DIR")
+    try:
+        location = resolve_log_paths(
+            job_id,
+            run_cmd,
+            job_name=job_name,
+            search_dirs=search_dirs,
+            find_run_cmd=find_run_cmd,
+        )
+    except LogNotFoundError as exc:
+        return {
+            "found_files": [],
+            "primary_log": None,
+            "output": "",
+            "error": "",
+            "slurm_log_dir": slurm_log_dir,
+            "searched_dirs": list(exc.tried),
+        }
+    output = error = ""
+    if not skip_content:
+        try:
+            chunk = read_job_logs(
+                job_id,
+                run_cmd,
+                local=local,
+                read_run_cmd=read_run_cmd,
+                location=location,
+            )
+            output, error = chunk.stdout, chunk.stderr
+        except LogUnreadableError as exc:
+            output = str(exc)
+    paths = [p for p in (location.stdout, location.stderr) if p]
+    return {
+        "found_files": list(dict.fromkeys(paths)),
+        "primary_log": location.stdout or location.stderr,
+        "output": output,
+        "error": error,
+        "slurm_log_dir": slurm_log_dir,
+        "searched_dirs": [],
+    }

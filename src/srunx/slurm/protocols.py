@@ -200,6 +200,7 @@ class JobOperations(Protocol):
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
+        job_name: str | None = None,
     ) -> LogChunk:
         """Return new log content since *stdout_offset* / *stderr_offset*.
 
@@ -215,6 +216,10 @@ class JobOperations(Protocol):
         to this point"). The SSH implementation uses this to avoid
         downloading a multi-GB log on startup when the user only asked
         for the last N lines.
+
+        ``job_name`` helps the filename-pattern fallback. Both built-in
+        implementations find the log through :mod:`srunx.slurm.logs` and
+        raise its ``LogNotFoundError`` / ``LogUnreadableError``.
         """
         ...
 
