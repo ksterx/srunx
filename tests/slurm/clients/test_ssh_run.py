@@ -367,13 +367,42 @@ class TestMonitorTimeout:
     def test_timeout_raises_ssh_monitor_timeout_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from srunx.common.exceptions import JobOutcomeUnknownError
+
         adapter = _bare_adapter()
 
         # Job is always RUNNING — the loop never escapes on its own.
         monkeypatch.setattr(adapter, "get_job_status", lambda _jid: "RUNNING")
 
-        with pytest.raises(SSHMonitorTimeoutError, match="Timed out"):
+        with pytest.raises(SSHMonitorTimeoutError, match="Timed out") as info:
             adapter._monitor_until_terminal("123", poll_interval=0, timeout=0.1)
+        # #291: the runner never resubmits a job whose outcome is unknown.
+        assert isinstance(info.value, JobOutcomeUnknownError)
+        assert info.value.job_id == "123"
+
+    def test_run_raises_timeout_naming_the_submitted_job(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#291: the timeout leaves :meth:`run` carrying the job id."""
+        adapter = _bare_adapter()
+        sj = MagicMock()
+        sj.job_id = "321"
+        sj.name = "long"
+        adapter._client.slurm.submit_sbatch_job = MagicMock(return_value=sj)  # type: ignore[method-assign]
+        monkeypatch.setattr(adapter, "get_job_status", lambda _jid: "RUNNING")
+        monkeypatch.setattr("srunx.slurm.clients.ssh.MONITOR_POLL_INTERVAL", 0.01)
+        monkeypatch.setenv("SRUNX_SSH_MONITOR_TIMEOUT", "0.05")
+        monkeypatch.setattr(
+            SlurmSSHClient,
+            "_record_job_submission",
+            staticmethod(lambda *a, **k: None),
+        )
+        job = Job(name="long", command=["sleep", "1d"], log_dir="", work_dir="")
+
+        with pytest.raises(SSHMonitorTimeoutError) as info:
+            adapter.run(job)
+        assert info.value.job_id == "321"
+        assert adapter._client.slurm.submit_sbatch_job.call_count == 1
 
     def test_timeout_none_waits_until_terminal(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1066,9 +1095,12 @@ class TestMonitorOutage:
         assert logger.warning.call_count == 1
         assert "7" in str(logger.warning.call_args)
 
-    def test_other_errors_still_end_the_monitor(
+    def test_other_errors_end_the_monitor_as_outcome_unknown(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """#291: the job id is known, so the runner must not resubmit."""
+        from srunx.common.exceptions import JobOutcomeUnknownError
+
         adapter = _bare_adapter()
 
         def status(_jid: str) -> str:
@@ -1076,8 +1108,10 @@ class TestMonitorOutage:
 
         monkeypatch.setattr(adapter, "get_job_status", status)
 
-        with pytest.raises(ValueError, match="bug"):
+        with pytest.raises(JobOutcomeUnknownError, match="bug") as info:
             adapter._monitor_until_terminal("7", poll_interval=0)
+        assert info.value.job_id == "7"
+        assert isinstance(info.value.__cause__, ValueError)
 
 
 class TestIndeterminateSubmission:

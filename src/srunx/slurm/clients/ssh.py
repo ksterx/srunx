@@ -1117,7 +1117,10 @@ class SlurmSSHClient:
            ``on_job_completed`` / ``on_job_failed`` / ``on_job_cancelled``
            callback and return the updated job. Raises :class:`RuntimeError`
            on terminal failure so the workflow runner's retry / failure
-           path triggers identically to the local ``Slurm`` executor.
+           path triggers identically to the local ``Slurm`` executor. A
+           monitor that stops before a terminal state raises
+           :class:`~srunx.common.exceptions.JobOutcomeUnknownError`
+           instead, which the runner never retries (#291).
 
         IN_PLACE submission (skip the temp upload, run the user's
         mount-resident script verbatim) is gated on
@@ -1547,11 +1550,17 @@ def poll_until_terminal(
     workflow runner resubmit it (#282). It is logged as a warning at most
     once per :data:`_OUTAGE_WARN_INTERVAL` while it lasts.
 
+    Any other exception from *get_status* ends the monitor as a
+    :class:`~srunx.common.exceptions.JobOutcomeUnknownError` naming
+    *job_id* (chained to the original): the job may still run, so the
+    runner fails it without resubmitting it (#291).
+
     ``poll_interval`` defaults to :data:`MONITOR_POLL_INTERVAL`.
     ``timeout`` caps the total wait (wall-clock seconds); on expiry
-    raises :class:`SSHMonitorTimeoutError` so the sweep orchestrator's
-    cell-failure path records the cell as failed without tearing down
-    the pooled client's SSH session. ``None`` waits indefinitely.
+    raises :class:`SSHMonitorTimeoutError` (a ``JobOutcomeUnknownError``)
+    so the sweep orchestrator's cell-failure path records the cell as
+    failed without tearing down the pooled client's SSH session and the
+    runner does not resubmit the job. ``None`` waits indefinitely.
     The ``-1.0`` default is a sentinel meaning "unspecified" — in that
     case we fall back to ``SRUNX_SSH_MONITOR_TIMEOUT`` (seconds,
     ``""`` or unset means no timeout) so ops can bound hung jobs
@@ -1574,7 +1583,7 @@ def poll_until_terminal(
     else:
         effective_timeout = timeout
 
-    from srunx.common.exceptions import TransportError
+    from srunx.common.exceptions import JobOutcomeUnknownError, TransportError
 
     start = _time.monotonic()
     outage_since: float | None = None
@@ -1595,6 +1604,11 @@ def poll_until_terminal(
                 last_warned = now
             if outage_since is None:
                 outage_since = now
+        except Exception as exc:
+            raise JobOutcomeUnknownError(
+                f"Stopped monitoring job {job_id} before it ended: {exc}",
+                job_id=job_id,
+            ) from exc
         else:
             if outage_since is not None:
                 logger.info(
@@ -1612,7 +1626,8 @@ def poll_until_terminal(
             raise SSHMonitorTimeoutError(
                 f"Timed out after {effective_timeout:.1f}s waiting for "
                 f"job {job_id} to reach a terminal state (last status: "
-                f"{status!r})"
+                f"{status!r})",
+                job_id=job_id,
             )
         if control is None:
             _time.sleep(poll_interval)

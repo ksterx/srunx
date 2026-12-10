@@ -22,6 +22,7 @@ from srunx.callbacks import Callback
 from srunx.common.exceptions import (
     JobAlreadyTerminalError,
     JobNotFoundError,
+    JobOutcomeUnknownError,
     SbatchIndeterminateError,
     WorkflowValidationError,
 )
@@ -788,6 +789,18 @@ class WorkflowRunner:
                         f"Job {job.name}: submission outcome unknown, not "
                         f"retried ({e}). A job may exist on the cluster; check "
                         "squeue before running it again."
+                    ) from e
+                except JobOutcomeUnknownError as e:
+                    # The job has an id but its monitor stopped before it
+                    # ended: it may still run, so a retry could run it twice
+                    # (#291). It is not cancelled either: the user decides.
+                    raise JobOutcomeUnknownError(
+                        f"Job {job.name} (job id {e.job_id}): monitoring "
+                        f"stopped before the job ended, not retried ({e}). It "
+                        "may still be running: check `srunx squeue -j "
+                        f"{e.job_id}` and cancel it (`srunx scancel "
+                        f"{e.job_id}`) before running it again.",
+                        job_id=e.job_id,
                     ) from e
                 except Exception as e:
                     # Handle job submission/execution errors

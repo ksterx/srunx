@@ -103,16 +103,21 @@ def _validation_message(exc: ValidationError) -> str:
     return f"{exc.title}: " + "; ".join(lines)
 
 
-def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
-    """Whether *exc* or an exception in its ``__cause__`` chain is a *kind*."""
+def _cause_of[E: BaseException](exc: BaseException, kind: type[E]) -> E | None:
+    """*exc* or the first exception in its ``__cause__`` chain that is a *kind*."""
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         if isinstance(current, kind):
-            return True
+            return current
         seen.add(id(current))
         current = current.__cause__
-    return False
+    return None
+
+
+def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
+    """Whether *exc* or an exception in its ``__cause__`` chain is a *kind*."""
+    return _cause_of(exc, kind) is not None
 
 
 def error_from_exception(exc: BaseException) -> dict[str, Any]:
@@ -127,6 +132,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         JobAlreadyTerminalError,
         JobCancelRefusedError,
         JobNotFoundError,
+        JobOutcomeUnknownError,
         SbatchIndeterminateError,
         SbatchSubmitError,
         SchedulerUnavailableError,
@@ -182,6 +188,16 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         # sbatch was sent but its answer was lost: a job may exist, so the
         # agent must look (squeue / list_jobs) before submitting again.
         return err(message, code="submit_failed", outcome_unknown=True)
+    monitor_stopped = _cause_of(exc, JobOutcomeUnknownError)
+    if monitor_stopped is not None:
+        # Submitted, but its monitor stopped before it ended (#291): the job
+        # may still run, so the agent must look before running it again.
+        return err(
+            message,
+            code="submit_failed",
+            outcome_unknown=True,
+            job_id=monitor_stopped.job_id,
+        )
     if isinstance(exc, SnapshotValidationError):
         return err(message, code="usage_error")
     if isinstance(exc, SnapshotNotFoundError):

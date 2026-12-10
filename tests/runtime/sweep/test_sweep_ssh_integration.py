@@ -384,6 +384,94 @@ class TestSweepWithFakePool:
         assert row["status"] == "failed"
 
 
+class _TimingOutExecutor:
+    """Executor whose monitor gives up on every job it submitted (#291)."""
+
+    def __init__(self) -> None:
+        self.submitted: list[str] = []
+        self.cancelled: list[str] = []
+        self._lock = threading.Lock()
+
+    def run(self, job: RunnableJobType, **_kw: Any) -> RunnableJobType:
+        from srunx.slurm.clients.ssh import SSHMonitorTimeoutError
+
+        with self._lock:
+            job_id = str(500 + len(self.submitted))
+            self.submitted.append(job_id)
+        raise SSHMonitorTimeoutError(
+            f"Timed out after 1.0s waiting for job {job_id} to reach a "
+            "terminal state (last status: 'RUNNING')",
+            job_id=job_id,
+        )
+
+    def cancel(self, job_id: str) -> None:
+        self.cancelled.append(job_id)
+
+    def get_job_output_detailed(
+        self, *_a: Any, **_kw: Any
+    ) -> dict[str, str | list[str] | None]:
+        return {"output": "", "error": "", "found_files": []}
+
+
+class TestSweepCellMonitorTimeout:
+    """#291: a cell whose job's monitor timed out ends ``failed`` with the
+    job submitted once, even with ``retry``; nothing is cancelled."""
+
+    def test_cell_fails_without_resubmitting(
+        self, isolated_db: Path, tmp_path: Path
+    ) -> None:
+        wf = tmp_path / "wf.yaml"
+        wf.write_text(
+            yaml.dump(
+                {
+                    "name": "ssh_sweep",
+                    "args": {"lr": 0.1},
+                    "jobs": [
+                        {
+                            "name": "train",
+                            "command": ["train.py"],
+                            "retry": 2,
+                            "retry_delay": 0,
+                        }
+                    ],
+                }
+            )
+        )
+        executor = _TimingOutExecutor()
+
+        @contextmanager
+        def lease() -> Iterator[Any]:
+            yield executor
+
+        orch = SweepOrchestrator(
+            workflow_yaml_path=wf,
+            workflow_data={"name": "ssh_sweep", "args": {"lr": 0.1}},
+            args_override=None,
+            sweep_spec=SweepSpec(matrix={"lr": [0.1]}, max_parallel=1),
+            submission_source="web",
+            executor_factory=lease,
+        )
+
+        sweep = orch.run()
+
+        assert executor.submitted == ["500"]
+        assert executor.cancelled == []
+        assert sweep.id is not None
+        row = _read_sweep(sweep.id)
+        assert row["cells_failed"] == 1
+        assert row["status"] == "failed"
+        conn = open_connection()
+        try:
+            cell = conn.execute(
+                "SELECT status, error FROM workflow_runs WHERE sweep_run_id = ?",
+                (sweep.id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert cell["status"] == "failed"
+        assert "srunx squeue -j 500" in cell["error"]
+
+
 # ---------------------------------------------------------------------------
 # Web _dispatch_sweep lifecycle
 # ---------------------------------------------------------------------------

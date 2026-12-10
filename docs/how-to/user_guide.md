@@ -568,6 +568,15 @@ A job that is already running is not resubmitted when the cluster stops
 answering: the workflow keeps polling its state until the cluster answers
 again.
 
+To limit how long a workflow or sweep on an SSH cluster waits for one job, set
+the environment variable `SRUNX_SSH_MONITOR_TIMEOUT` to a number of seconds
+(unset, empty or `0` means no limit). When a job reaches the limit, or srunx
+stops reading its state for another reason, the job may still be running, so
+the workflow fails that job without retrying it, even when the job has
+`retry: N`. srunx does not cancel it either. The error names the job id: check
+it with `srunx squeue -j <id>` and cancel it with `srunx scancel <id>` before
+you run the workflow again.
+
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.
 Without it, the cluster is chosen in this order:

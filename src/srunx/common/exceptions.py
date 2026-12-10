@@ -169,6 +169,22 @@ class JobNotFoundError(Exception):
     """
 
 
+class JobOutcomeUnknownError(RuntimeError):
+    """A submitted job's monitor stopped before the job ended.
+
+    The job has an id (``job_id``) and may still be queued or running, so it
+    must not be submitted again: the workflow runner fails the job without a
+    retry and without cancelling it (#291). Raised for a monitor timeout
+    (``SRUNX_SSH_MONITOR_TIMEOUT``) and for a status query that failed with
+    anything other than a :class:`TransportError` (which is only a missed
+    poll). A :class:`RuntimeError` like the failures it used to be.
+    """
+
+    def __init__(self, message: str, *, job_id: str) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+
+
 class JobAlreadyTerminalError(Exception):
     """A cancel found the job already completing or completed (scancel's
     ``Job/step already completing or completed``)."""
