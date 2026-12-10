@@ -428,3 +428,44 @@ def test_builtin_keys_are_used_only_for_proxy_jump(monkeypatch):
         hostname="h", username="me", key_filename="", proxy_jump="bastion"
     )
     assert connection_params(jump)["key_filename"] == defaults
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_profile_and_connection_params_carry_timeouts(monkeypatch, alias):
+    """Cluster timeouts (#282) reach the connection parameters on both paths."""
+    from srunx.ssh.core import ssh_config
+    from srunx.ssh.core.config import connection_params
+
+    target = 'host = "dgx1"' if alias else 'hostname = "dgx.example.com"'
+    write_user(
+        f'[clusters.dgx]\ntransport = "ssh"\n{target}\n'
+        "connect_timeout = 5\ncommand_timeout = 300\n"
+    )
+    monkeypatch.setattr(
+        ssh_config,
+        "resolve_ssh_host",
+        lambda host, **_kw: ssh_config.SSHHost(hostname=host, user="me"),
+    )
+
+    profile = ConfigManager().get_profile("dgx")
+    assert profile is not None
+    assert (profile.connect_timeout, profile.command_timeout) == (5, 300)
+    params = connection_params(profile)
+    assert params["connect_timeout"] == 5
+    assert params["command_timeout"] == 300
+
+
+def test_unset_timeouts_stay_none_in_connection_params(monkeypatch):
+    from srunx.ssh.core import ssh_config
+    from srunx.ssh.core.config import connection_params
+
+    monkeypatch.setattr(
+        ssh_config,
+        "resolve_ssh_host",
+        lambda host, **_kw: ssh_config.SSHHost(hostname=host),
+    )
+    params = connection_params(
+        ServerProfile(hostname="h", username="me", key_filename="")
+    )
+    assert params["connect_timeout"] is None
+    assert params["command_timeout"] is None

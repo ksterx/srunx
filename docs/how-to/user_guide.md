@@ -267,11 +267,13 @@ srunx history -j 12345
 
 `srunx history` lists the jobs srunx submitted. Before showing them it
 refreshes the jobs that are not finished: it asks each cluster with `sacct`,
-one call per 500 jobs and at most 30 seconds per cluster, and saves the
+one call per 500 jobs, and saves the
 answer, so later runs and the Web UI show the current state. Jobs with a
 notification watch are shown refreshed but saved by the Web poller. When a cluster cannot be reached or
 queried, or `sacct` does not report a job, that row shows `UNKNOWN` and a
-warning on stderr says why; the saved status is left unchanged.
+warning on stderr says why; the saved status is left unchanged. An SSH cluster
+that does not answer is given up after its SSH timeouts (see
+[SSH timeouts](#ssh-timeouts)).
 
 ``` bash
 srunx history --no-refresh      # read only srunx's database, no cluster contact
@@ -514,6 +516,57 @@ srunx cluster test gpu
 
 Other subcommands: `srunx cluster update`, `srunx cluster remove`,
 `srunx cluster sync`, and `srunx cluster secret set|list|unset`.
+
+### SSH timeouts
+
+srunx gives up on an SSH cluster that stops answering (for example when the
+VPN drops) instead of waiting for the operating system's TCP timeout. Two
+settings per cluster control this:
+
+| Key | Default | What it limits |
+|----|----|----|
+| `connect_timeout` | 15 | Each step of opening a connection (TCP connect, SSH banner, key exchange, authentication; with `ProxyJump`, both hops) and of starting a command or a file transfer (opening a channel, the server's answer to the request). |
+| `command_timeout` | 60 | How long a running command may send nothing on stdout or stderr, and how long a file upload may wait for an answer. Output on either stream resets it, so a command that keeps printing is not cut off. |
+
+`sbatch` submissions, `srunx sacct` over SSH, the `find` that searches for
+log files and the job-state query of `srunx snapshot list` / `prune` can stay
+silent for minutes, so they wait at least 300 seconds (or `command_timeout`
+when it is larger). When a limit passes, srunx closes the connection and
+reports an error that names the host and the limit; the next command opens a
+new connection. Values are positive seconds:
+
+``` bash
+srunx cluster update gpu --connect-timeout 30 --command-timeout 120
+srunx cluster show gpu                       # prints both, marking defaults
+srunx config delete command_timeout --cluster gpu   # back to the default
+```
+
+rsync, `git push` for snapshots and the snapshot scripts run through the
+OpenSSH client and keep their own timeouts.
+
+srunx judges what `sbatch` answered the same way on every path, looking only
+at `sbatch`'s own output and exit code (login-script output does not count):
+
+- A `Submitted batch job <id>` line means the job exists, even when `sbatch`
+  exited non-zero (for example killed after the controller accepted the job)
+  or its exit status was lost.
+- If `sbatch` never started (the environment setup or the change to the
+  submit directory failed, or `sbatch` was not found), nothing was submitted
+  and the submission fails as usual.
+- A non-zero exit below 128 without a job id is a rejection, unless the last
+  `sbatch: error:` line says the connection to the controller failed after the
+  job was sent (for example `Socket timed out on send/recv operation`). The
+  controller often queued the job in that case.
+- In every other case (the answer never came back, `sbatch` was killed by a
+  signal, exit 0 without a job id, such a connection failure, or a login file
+  discarded `sbatch`'s output) srunx cannot tell whether the job was queued.
+  It reports the submission outcome as unknown instead of a rejection,
+  `srunx sbatch` exits 1, and a workflow does not retry that job: check
+  `srunx squeue` before you submit it again.
+
+A job that is already running is not resubmitted when the cluster stops
+answering: the workflow keeps polling its state until the cluster answers
+again.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.

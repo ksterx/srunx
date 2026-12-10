@@ -35,13 +35,18 @@ def _validate_identifier(value: str, name: str) -> None:
 
 
 def _run_slurm_cmd(
-    client: SlurmSSHClient, cmd: str, *, env: Mapping[str, str] | None = None
+    client: SlurmSSHClient,
+    cmd: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
 ) -> str:
     """Execute a SLURM command on the remote host.
 
     Ensures the SSH connection is alive, then drives the command through
     ``client._client.slurm.execute_slurm_command`` (which handles SLURM
     path resolution, environment setup, and login-shell wrapping).
+    ``timeout`` overrides the cluster's command timeout for this call.
 
     ``env`` is exported in that environment setup rather than prefixed to
     *cmd*: the SLURM path rewrite only applies to a command that starts
@@ -59,10 +64,12 @@ def _run_slurm_cmd(
         slurm = client._client.slurm  # noqa: SLF001
         if env:
             stdout, stderr, exit_code = slurm.execute_slurm_command(
-                cmd, job_env_vars=dict(env)
+                cmd, job_env_vars=dict(env), timeout=timeout
             )
         else:
-            stdout, stderr, exit_code = slurm.execute_slurm_command(cmd)
+            stdout, stderr, exit_code = slurm.execute_slurm_command(
+                cmd, timeout=timeout
+            )
     if exit_code != 0:
         command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
         # A site wrapper may print its refusal on stdout.

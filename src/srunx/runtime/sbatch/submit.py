@@ -21,11 +21,15 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 import srunx.slurm.local as _slurm_local  # module-level so ``patch("srunx.slurm.local.Slurm")`` intercepts
-from srunx.common.exceptions import TransportError
+from srunx.common.exceptions import (
+    SbatchSubmitError,
+    SubmissionError,
+    TransportError,
+)
 from srunx.common.logging import get_logger
 from srunx.domain import ShellJob
 from srunx.observability.storage.cli_helpers import record_job_metadata
-from srunx.runtime.sbatch.errors import SbatchSubmissionError
+from srunx.runtime.sbatch.errors import SbatchSubmissionError, sbatch_failure
 from srunx.runtime.sbatch.request import SbatchEvent, SbatchPlan, SubmitResult
 from srunx.runtime.sbatch.snapshot import submit_via_snapshot
 from srunx.sync.approval import SyncNotApprovedError
@@ -69,7 +73,10 @@ def submit_sbatch(
             preparation was rejected as invalid input.
         SbatchSubmissionError: preparation or submission failed. In-place sync
             and ``sbatch`` failures carry ``exit_code=2`` (they exit 2 in
-            the CLI); snapshot failures exit 1.
+            the CLI); uploaded-script ``sbatch`` and snapshot failures exit 1.
+            When ``sbatch`` was sent and a job may exist the message says so,
+            the exit code is 1 on every route and the cause is the
+            ``SbatchIndeterminateError`` (see :func:`sbatch_failure`).
         SyncNotApprovedError: the first sync to a remote path needs approval
             (propagates unchanged so callers can ask for it).
         TransportError: the transport cannot submit in place.
@@ -137,12 +144,15 @@ def _submit(
         logger.warning("{}", w)
 
     if plan.route == "temp_upload":
-        submitted = rt.job_ops.submit(
-            job,
-            submission_context=rt.submission_context,
-            inject_job_name=plan.inject_job_name,
-            extra_sbatch_args=extra,
-        )
+        try:
+            submitted = rt.job_ops.submit(
+                job,
+                submission_context=rt.submission_context,
+                inject_job_name=plan.inject_job_name,
+                extra_sbatch_args=extra,
+            )
+        except (SbatchSubmitError, SubmissionError) as exc:
+            raise sbatch_failure(exc) from exc
         return _result(submitted, "temp_upload", warnings=warnings)
 
     # IN_PLACE: hold the per-(profile, mount) lock across the entire sync +
@@ -208,7 +218,7 @@ def _submit(
         except RuntimeError as exc:
             # In-place sbatch failure: surface the underlying message verbatim,
             # distinct from the "rsync failed" wrapper above.
-            raise SbatchSubmissionError(f"sbatch failed: {exc}", exit_code=2) from exc
+            raise sbatch_failure(exc, exit_code=2) from exc
 
     # Re-mutate the original ShellJob so a caller reading the job it built
     # sees the post-submit state (the remote path that ran).

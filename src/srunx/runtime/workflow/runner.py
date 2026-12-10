@@ -22,6 +22,7 @@ from srunx.callbacks import Callback
 from srunx.common.exceptions import (
     JobAlreadyTerminalError,
     JobNotFoundError,
+    SbatchIndeterminateError,
     WorkflowValidationError,
 )
 from srunx.common.logging import get_logger
@@ -780,6 +781,14 @@ class WorkflowRunner:
 
                 except WorkflowCancelled:
                     raise
+                except SbatchIndeterminateError as e:
+                    # sbatch was sent but its answer was lost: the job may be
+                    # queued, so a retry could run it twice (#282).
+                    raise SbatchIndeterminateError(
+                        f"Job {job.name}: submission outcome unknown, not "
+                        f"retried ({e}). A job may exist on the cluster; check "
+                        "squeue before running it again."
+                    ) from e
                 except Exception as e:
                     # Handle job submission/execution errors
                     if job.can_retry():

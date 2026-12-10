@@ -203,7 +203,7 @@ def gc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         "report": report(),
         "query_calls": [],
         "profile": MagicMock(snapshot_root=None, mounts=[]),
-        "runner": object(),
+        "runner": MagicMock(return_value=("", "", 0)),
     }
 
     @contextmanager
@@ -212,6 +212,7 @@ def gc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         rt.transport_type = state["transport"]
         rt.profile_name = "p" if state["transport"] == "ssh" else None
         rt.job_ops.run_slurm_command = state["runner"]
+        rt.job_ops.long_command_timeout = 300.0
         yield rt
 
     def fake_query(job_ids: Any, execute: Any) -> Any:
@@ -262,7 +263,9 @@ def test_snapshot_list_json_output(gc: dict[str, Any]) -> None:
     assert s["leases"][0]["job"]["state"] == "RUNNING"
     assert data["repos"][0]["repo_id"] == REPO
     assert gc["query_calls"][0][0] == [100]
-    assert gc["query_calls"][0][1] is gc["runner"]
+    execute = gc["query_calls"][0][1]
+    execute("squeue -h")
+    gc["runner"].assert_called_once_with("squeue -h", timeout=300.0)
 
 
 def test_snapshot_list_short_format_flag_and_table_default(gc: dict[str, Any]) -> None:

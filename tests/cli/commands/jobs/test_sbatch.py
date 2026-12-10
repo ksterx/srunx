@@ -786,6 +786,33 @@ class TestServiceErrorsMapToCliExits:
         assert result.exit_code == 1
         assert "Error: remote exploded" in result.output
 
+    def test_unknown_sbatch_outcome_exits_1_with_a_message(self, runner, monkeypatch):
+        """Through the real service: no traceback when a job may exist."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        monkeypatch.setattr("srunx.ssh.core.config.ConfigManager", MagicMock())
+        rt = _rt_with_ops()
+        rt.job_ops.submit.side_effect = SbatchIndeterminateError(
+            "sbatch outcome unknown (connection or execution error): timed out"
+        )
+
+        @contextmanager
+        def fake_rt(*a, **k):
+            yield rt
+
+        with patch("srunx.cli.commands.jobs.sbatch.resolve_transport", fake_rt):
+            result = runner.invoke(
+                app, ["sbatch", "--cluster", "test-profile", "--wrap", "echo hi"]
+            )
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)
+        assert "Error: " in result.output
+        assert "timed out" in result.output
+        assert (
+            "a job may exist; check `srunx squeue` before submitting again"
+            in result.output
+        )
+
     def test_unapproved_sync_target_exits_2(self, runner, tmp_path):
         from srunx.sync.approval import SyncNotApprovedError
 

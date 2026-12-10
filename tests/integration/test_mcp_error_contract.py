@@ -170,3 +170,41 @@ def test_failing_calls_are_actually_failing(no_scheduler: None) -> None:
         is False
     ]
     assert len(failures) >= 25, failures
+
+
+@pytest.fixture
+def unreachable_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cluster ``gone`` is an SSH host that refuses connections (#282)."""
+    import socket
+
+    from srunx.ssh.core import ssh_config
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()  # nothing listens there now: connect is refused at once
+    cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "srunx" / "config.toml"
+    cfg.write_text(
+        '[clusters.gone]\ntransport = "ssh"\nhostname = "127.0.0.1"\n'
+        'username = "me"\nconnect_timeout = 2\n'
+    )
+    monkeypatch.setattr(
+        ssh_config,
+        "resolve_ssh_host",
+        lambda host, **_kw: ssh_config.SSHHost(hostname=host, user="me", port=port),
+    )
+    clear_settings_cache()
+
+
+@pytest.mark.parametrize(
+    "name", ["list_jobs", "get_job_status", "cancel_job", "get_resources", "sinfo"]
+)
+def test_unreachable_ssh_cluster_is_unavailable(
+    name: str, unreachable_ssh: None
+) -> None:
+    """Nothing reached the cluster, so the agent may simply ask again."""
+    kwargs = dict(_REQUIRED.get(name, {}))
+    kwargs["cluster"] = "gone"
+    out = _call(name, **kwargs)
+    assert out["success"] is False, out
+    assert out["error_code"] == "unavailable", out

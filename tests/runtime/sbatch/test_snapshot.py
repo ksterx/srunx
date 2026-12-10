@@ -309,7 +309,10 @@ def test_submit_remote_errors_exit_1(
     with pytest.raises(SbatchSubmissionError) as ei:
         _submit(_rt(boom), _plan())
     assert ei.value.exit_code == 1
-    assert str(ei.value) == str(exc)
+    assert ei.value.__cause__ is exc
+    may_exist = isinstance(exc, SbatchIndeterminateError)
+    hint = " (a job may exist; check `srunx squeue` before submitting again)"
+    assert str(ei.value) == str(exc) + (hint if may_exist else "")
 
 
 def test_submit_remote_error_from_service_exit_1(

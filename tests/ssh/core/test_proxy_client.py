@@ -108,3 +108,43 @@ def test_target_auth_falls_back_to_default_identity_files(monkeypatch):
     proxy.connect_through_proxy(target, "bastion")
 
     transport.auth_publickey.assert_called_once_with("me", "key:/d")
+
+
+def test_both_hops_are_bounded_by_the_timeout(monkeypatch):
+    """#282: the jump host, the tunnel and the target all honour ``timeout``."""
+    jump = SSHHost(hostname="bastion", user="me", identity_files=("/k",))
+    monkeypatch.setattr(proxy_mod, "resolve_ssh_host", lambda host, **_kw: jump)
+    transport = MagicMock()
+    transport.is_authenticated.return_value = True
+    monkeypatch.setattr(proxy_mod.paramiko, "Transport", lambda _chan: transport)
+    monkeypatch.setattr(
+        proxy_mod.paramiko.PKey, "from_path", staticmethod(lambda p: f"key:{p}")
+    )
+    target = SSHHost(hostname="t", user="me", identity_files=("/k",))
+
+    with patch("srunx.ssh.core.proxy_client.paramiko.SSHClient") as client_cls:
+        jump_client = MagicMock()
+        client_cls.return_value = jump_client
+        ProxySSHClient(timeout=6).connect_through_proxy(target, "bastion")
+
+    kwargs = jump_client.connect.call_args.kwargs
+    assert kwargs["timeout"] == kwargs["banner_timeout"] == 6
+    assert kwargs["auth_timeout"] == kwargs["channel_timeout"] == 6
+    open_channel = jump_client.get_transport.return_value.open_channel
+    assert open_channel.call_args.kwargs["timeout"] == 6
+    transport.start_client.assert_called_once_with(timeout=6)
+    assert transport.banner_timeout == transport.auth_timeout == 6
+    assert transport.channel_timeout == 6
+
+
+def test_direct_connection_helper_is_bounded(monkeypatch):
+    with patch("srunx.ssh.core.proxy_client.paramiko.SSHClient") as client_cls:
+        client = MagicMock()
+        client_cls.return_value = client
+        proxy_mod.create_proxy_aware_connection(
+            hostname="h", username="me", key_filename="/k", timeout=3
+        )
+
+    kwargs = client.connect.call_args.kwargs
+    assert kwargs["timeout"] == kwargs["banner_timeout"] == 3
+    assert kwargs["auth_timeout"] == kwargs["channel_timeout"] == 3

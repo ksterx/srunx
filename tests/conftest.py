@@ -1,6 +1,7 @@
 """Pytest configuration and fixtures."""
 
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -263,6 +264,37 @@ def append_user_config(text: str) -> None:
     path = paths.user_config_path()
     path.write_text(path.read_text() + "\n" + text + "\n")
     _cfg.clear_settings_cache()
+
+
+_SBATCH_TOKEN_RE = re.compile(r"__SRUNX_SBATCH_BEGIN_([0-9a-f]{32})__")
+
+
+def remote_sbatch_output(
+    cmd: str,
+    out: str = "",
+    err: str = "",
+    rc: int = 0,
+    *,
+    noise_out: str = "",
+    noise_err: str = "",
+) -> tuple[str, str, int]:
+    """What the remote shell prints for the bracketed ``sbatch`` in *cmd*.
+
+    The SSH sbatch paths wrap sbatch in per-call marker lines on stdout and
+    stderr (``srunx.ssh.core.slurm._SbatchBracket``). *out*, *err* and *rc*
+    are sbatch's own output and exit code; *noise_out* / *noise_err* is
+    login-shell output before it. The return value is what
+    ``execute_slurm_command`` returns: ``(stdout, stderr, exit status)``.
+    """
+    token = _SBATCH_TOKEN_RE.search(cmd)
+    assert token, f"sbatch is not bracketed: {cmd}"
+    begin = f"__SRUNX_SBATCH_BEGIN_{token.group(1)}__"
+    end = f"__SRUNX_SBATCH_END_{token.group(1)}__"
+    return (
+        f"{noise_out}\n{begin}\n{out}\n{end} {rc}\n",
+        f"{noise_err}\n{begin}\n{err}\n{end}\n",
+        0,
+    )
 
 
 # ── real git (srunx.sync.gitignore, #266) ─────────────────────────────

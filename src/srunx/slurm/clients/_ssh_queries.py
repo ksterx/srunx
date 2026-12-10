@@ -14,6 +14,7 @@ import re
 import shlex
 from typing import TYPE_CHECKING, Any
 
+from srunx.common.exceptions import TransportConnectionError
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import (
     array_task,
@@ -284,6 +285,10 @@ def queue_by_ids(
             f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
             env=FULL_ARRAY_ENV,
         )
+    except TransportConnectionError:
+        # Not an answer: the session could not be opened. "Not found" here
+        # would tell the caller the job is gone (#282).
+        raise
     except RuntimeError as exc:
         # squeue may fail if NO job IDs are currently in the queue;
         # this is normal when all queried jobs have already completed.
@@ -305,6 +310,8 @@ def queue_by_ids(
                 f"--noheader --parsable2",
                 env=FULL_ARRAY_ENV,
             )
+        except TransportConnectionError:
+            raise
         except RuntimeError as exc:
             accounting_down.append(str(exc))
             return None
@@ -322,6 +329,8 @@ def queue_by_ids(
             scontrol_out = _run_slurm_cmd(
                 client, f"scontrol show job {shlex.quote(jid)} 2>/dev/null"
             )
+        except TransportConnectionError:
+            raise
         except RuntimeError:
             return None
         parsed = parse_scontrol_job_state(scontrol_out)
@@ -369,6 +378,8 @@ def _get_job_from_squeue(client: SlurmSSHClient, job_id: str) -> dict[str, Any] 
             client,
             f'squeue --jobs {shlex.quote(job_id)} --format "{fmt}" --noheader',
         )
+    except TransportConnectionError:
+        raise
     except RuntimeError:
         return None
     for line in out.strip().splitlines():

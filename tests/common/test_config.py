@@ -211,6 +211,33 @@ time_limit = "04:00:00"
         with pytest.raises(ConfigError, match="needs 'host'"):
             Settings(None, discover=False)
 
+    def test_ssh_timeouts_default_to_unset(self):
+        write_user('[clusters.a]\ntransport = "ssh"\nhost = "a"\n')
+        cluster = Settings(None, discover=False).cluster("a")
+        assert cluster.connect_timeout is None
+        assert cluster.command_timeout is None
+
+    def test_ssh_timeouts_are_read(self):
+        write_user(
+            '[clusters.a]\ntransport = "ssh"\nhost = "a"\n'
+            "connect_timeout = 30\ncommand_timeout = 120.5\n"
+        )
+        cluster = Settings(None, discover=False).cluster("a")
+        assert cluster.connect_timeout == 30.0
+        assert cluster.command_timeout == 120.5
+
+    @pytest.mark.parametrize("key", ["connect_timeout", "command_timeout"])
+    @pytest.mark.parametrize("value", ["0", "-5", "true", '"15"', "inf", "nan"])
+    def test_ssh_timeouts_must_be_positive_numbers(self, key, value):
+        write_user(f'[clusters.a]\ntransport = "ssh"\nhost = "a"\n{key} = {value}\n')
+        with pytest.raises(ConfigError, match=key):
+            Settings(None, discover=False)
+
+    def test_local_cluster_cannot_set_ssh_timeouts(self):
+        write_user('[clusters.l]\ntransport = "local"\ncommand_timeout = 30\n')
+        with pytest.raises(ConfigError, match="command_timeout"):
+            Settings(None, discover=False)
+
     def test_mounts(self, tmp_path):
         write_user(
             USER + '\n[projects.proj.clusters.hr]\nremote_dir = "/home/me/personal"\n'

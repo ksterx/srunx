@@ -75,4 +75,6 @@ class SlurmSSHClientSpec:
     proxy_command: str | None = None
     host_key_alias: str | None = None
     user_known_hosts_file: str | None = None
+    connect_timeout: float | None = None
+    command_timeout: float | None = None
     mounts: tuple[MountConfig, ...] = field(default_factory=tuple)

@@ -171,3 +171,20 @@ class TestQueryJobStates:
         ids = [str(i) for i in range(1, STATE_QUERY_CHUNK + 2)]
         query_job_states(run, ids)
         assert len(calls) == 2
+
+
+class TestFetchSacctRowsSsh:
+    def test_gets_the_long_command_timeout(self) -> None:
+        """``srunx sacct`` over a long range can stay silent for minutes (#282)."""
+        from unittest.mock import MagicMock
+
+        from srunx.slurm.accounting import fetch_sacct_rows_ssh
+
+        adapter = MagicMock()
+        adapter.long_command_timeout = 300.0
+        execute = adapter._client.slurm.execute_slurm_command
+        execute.return_value = ("", "", 0)
+
+        assert fetch_sacct_rows_ssh(adapter, all_users=True) == []
+        assert execute.call_args.args[0].startswith("sacct ")
+        assert execute.call_args.kwargs["timeout"] == 300.0

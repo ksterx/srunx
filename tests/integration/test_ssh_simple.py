@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from srunx.ssh.core.client import SlurmJob, SSHSlurmClient
 from srunx.ssh.core.config import ConfigManager, ServerProfile
+from tests.conftest import remote_sbatch_output
 
 
 class TestSimpleSSHIntegration:
@@ -73,7 +74,9 @@ class TestSimpleSSHIntegration:
         client.files.validate_remote_script = Mock(return_value=(True, ""))
         client.slurm._get_slurm_command = Mock(return_value="sbatch")
         client.slurm.execute_slurm_command = Mock(
-            return_value=("Submitted batch job 12345", "", 0)
+            side_effect=lambda cmd, *a, **kw: remote_sbatch_output(
+                cmd, "Submitted batch job 12345"
+            )
         )
 
         # Submit a job

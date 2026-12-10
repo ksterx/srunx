@@ -246,6 +246,39 @@ class TestClusterCommands:
         assert r.exit_code == 0
         assert "* " in runner.invoke(app, ["cluster", "list"]).stdout
 
+    def test_ssh_timeouts_add_update_show(self):
+        """#282: connect / command timeouts per cluster, shown with defaults."""
+        from srunx.common import paths
+
+        r = runner.invoke(
+            app, ["cluster", "add", "gpu", "--host", "g", "--connect-timeout", "5"]
+        )
+        assert r.exit_code == 0, r.output
+        r = runner.invoke(app, ["cluster", "show", "gpu"])
+        assert "Connect timeout: 5 s" in r.stdout
+        assert "Command timeout: 60 s (default)" in r.stdout
+
+        r = runner.invoke(
+            app, ["cluster", "update", "gpu", "--command-timeout", "120.5"]
+        )
+        assert r.exit_code == 0, r.output
+        text = paths.user_config_path().read_text()
+        assert "connect_timeout = 5.0" in text
+        assert "command_timeout = 120.5" in text
+        r = runner.invoke(app, ["cluster", "show", "gpu"])
+        assert "Command timeout: 120.5 s" in r.stdout
+
+    @pytest.mark.parametrize("flag", ["--connect-timeout", "--command-timeout"])
+    def test_ssh_timeouts_must_be_positive(self, flag):
+        r = runner.invoke(app, ["cluster", "add", "gpu", "--host", "g", flag, "0"])
+        assert r.exit_code != 0
+        assert "gpu" not in runner.invoke(app, ["cluster", "list"]).stdout.split()
+
+    def test_local_cluster_shows_no_ssh_timeouts(self):
+        r = runner.invoke(app, ["cluster", "show", "local"])
+        assert r.exit_code == 0, r.output
+        assert "timeout" not in r.stdout.lower()
+
     def test_test_local(self, monkeypatch):
         monkeypatch.setattr("shutil.which", lambda _n: "/usr/bin/sbatch")
         r = runner.invoke(app, ["cluster", "test", "local"])

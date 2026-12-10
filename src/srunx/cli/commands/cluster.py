@@ -21,6 +21,8 @@ from rich.markup import escape
 from rich.table import Table
 
 from srunx.common.config import (
+    DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT,
     ConfigError,
     load_settings,
     use_project,
@@ -46,6 +48,25 @@ OptionalNameArg = Annotated[
 ProjectOpt = Annotated[
     Path | None,
     typer.Option("--project", help="Project root (default: discovered from cwd)"),
+]
+ConnectTimeoutOpt = Annotated[
+    float | None,
+    typer.Option(
+        "--connect-timeout",
+        metavar="SECONDS",
+        help="SSH: limit for each step of opening the connection or "
+        f"starting a command (default {DEFAULT_CONNECT_TIMEOUT:g})",
+    ),
+]
+CommandTimeoutOpt = Annotated[
+    float | None,
+    typer.Option(
+        "--command-timeout",
+        metavar="SECONDS",
+        help="SSH: how long a remote command may send nothing on stdout or "
+        f"stderr (default {DEFAULT_COMMAND_TIMEOUT:g}; sbatch, sacct, log "
+        "searches and snapshot job-state queries get at least 300)",
+    ),
 ]
 
 
@@ -120,6 +141,13 @@ def show_cluster(name: OptionalNameArg = None, project: ProjectOpt = None) -> No
             console.print(f"  Description: {cfg.description}")
         if cfg.snapshot_root:
             console.print(f"  Snapshot root: {cfg.snapshot_root}")
+        if cfg.transport == "ssh":
+            for label, value, default in (
+                ("Connect timeout", cfg.connect_timeout, DEFAULT_CONNECT_TIMEOUT),
+                ("Command timeout", cfg.command_timeout, DEFAULT_COMMAND_TIMEOUT),
+            ):
+                shown = f"{default:g} s (default)" if value is None else f"{value:g} s"
+                console.print(f"  {label}: {shown}")
         effective = settings.effective(cluster)
         cluster_values = {
             k: v for k, v in effective.sources.items() if f"[clusters.{cluster}]" in v
@@ -151,6 +179,8 @@ def _connection_table(
     proxy_jump: str | None,
     description: str | None,
     snapshot_root: str | None,
+    connect_timeout: float | None,
+    command_timeout: float | None,
 ) -> dict[str, Any]:
     table: dict[str, Any] = {"transport": transport}
     for key, value in (
@@ -162,6 +192,8 @@ def _connection_table(
         ("proxy_jump", proxy_jump),
         ("description", description),
         ("snapshot_root", snapshot_root),
+        ("connect_timeout", connect_timeout),
+        ("command_timeout", command_timeout),
     ):
         if value is not None and value != "":
             table[key] = value
@@ -203,6 +235,8 @@ def add_cluster(
     proxy_jump: Annotated[str | None, typer.Option("--proxy-jump")] = None,
     description: Annotated[str | None, typer.Option("--description")] = None,
     snapshot_root: Annotated[str | None, typer.Option("--snapshot-root")] = None,
+    connect_timeout: ConnectTimeoutOpt = None,
+    command_timeout: CommandTimeoutOpt = None,
     default: Annotated[
         bool, typer.Option("--default", help="Also make it the default_cluster")
     ] = False,
@@ -231,6 +265,8 @@ def add_cluster(
         proxy_jump=proxy_jump,
         description=description,
         snapshot_root=snapshot_root,
+        connect_timeout=connect_timeout,
+        command_timeout=command_timeout,
     )
 
     def mutate(doc: Any) -> None:
@@ -271,8 +307,15 @@ def update_cluster(
         str | None,
         typer.Option("--snapshot-root", help="Empty string clears it"),
     ] = None,
+    connect_timeout: ConnectTimeoutOpt = None,
+    command_timeout: CommandTimeoutOpt = None,
 ) -> None:
-    """Change connection settings of an existing cluster."""
+    """Change connection settings of an existing cluster.
+
+    To return a timeout to its default, remove it with
+    ``srunx config delete connect_timeout --cluster NAME`` (or
+    ``command_timeout``).
+    """
     if name not in _settings().clusters:
         console.print(f"[red]Error: cluster '{name}' not found[/red]")
         raise typer.Exit(1)
@@ -292,6 +335,8 @@ def update_cluster(
         "proxy_jump": proxy_jump,
         "description": description,
         "snapshot_root": snapshot_root,
+        "connect_timeout": connect_timeout,
+        "command_timeout": command_timeout,
     }
 
     def mutate(doc: Any) -> None:

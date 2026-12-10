@@ -243,11 +243,53 @@ class TestErrorFromException:
         assert r["error_code"] == "usage_error"
         assert r["param"] == "--cluster"
 
+    def test_ssh_timeout_is_unavailable(self):
+        """A cluster that stopped answering could not be asked (#282)."""
+        from srunx.common.exceptions import TransportTimeoutError
+
+        r = self._map(TransportTimeoutError("SSH command on h timed out after 60 s"))
+        assert r["error_code"] == "unavailable"
+        assert "timed out after 60 s" in r["error"]
+
+    @pytest.mark.parametrize("name", ["TransportConnectionError", "SSHConnectError"])
+    def test_unreachable_cluster_is_unavailable(self, name):
+        """Nothing was sent, so asking again is safe (#282 review)."""
+        from srunx.common import exceptions
+
+        r = self._map(getattr(exceptions, name)("SSH connection failed: refused"))
+        assert r["error_code"] == "unavailable"
+        assert "refused" in r["error"]
+
+    def test_timed_out_sbatch_stays_submit_failed_with_outcome_unknown(self):
+        """A job may exist: the agent must check before resubmitting."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        r = self._map(SbatchIndeterminateError("outcome unknown: timed out"))
+        assert r["error_code"] == "submit_failed"
+        assert r["outcome_unknown"] is True
+
+    def test_wrapped_indeterminate_sbatch_keeps_outcome_unknown(self):
+        """The sbatch service wraps it in ``SbatchSubmissionError``."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+        from srunx.runtime.sbatch.errors import SbatchSubmissionError
+
+        try:
+            try:
+                raise SbatchIndeterminateError("outcome unknown")
+            except SbatchIndeterminateError as cause:
+                raise SbatchSubmissionError(f"sbatch failed: {cause}") from cause
+        except SbatchSubmissionError as exc:
+            r = self._map(exc)
+        assert r["error_code"] == "submit_failed"
+        assert r["outcome_unknown"] is True
+
     def test_transport_and_remote_sbatch_errors_are_submit_failed(self):
         from srunx.common.exceptions import SbatchRejectedError, TransportError
 
         assert self._map(TransportError("t"))["error_code"] == "submit_failed"
-        assert self._map(SbatchRejectedError("r"))["error_code"] == "submit_failed"
+        r = self._map(SbatchRejectedError("r"))
+        assert r["error_code"] == "submit_failed"
+        assert "outcome_unknown" not in r
 
     def test_sync_errors(self):
         from pathlib import Path

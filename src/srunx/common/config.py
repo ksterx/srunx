@@ -266,6 +266,18 @@ def _strip_unset(value: Any) -> Any:
     return value
 
 
+#: Seconds each step of opening an SSH connection (TCP connect, banner, key
+#: exchange, authentication) or of starting a command / the SFTP session
+#: (channel open, request answer) may take.
+DEFAULT_CONNECT_TIMEOUT = 15.0
+#: Seconds a remote command may go without output on stdout or stderr (or an
+#: SFTP request without an answer) before srunx gives up and closes the
+#: connection.
+DEFAULT_COMMAND_TIMEOUT = 60.0
+
+_SSH_ONLY_KEYS = ("connect_timeout", "command_timeout")
+
+
 class ClusterConfig(BaseModel):
     """A job target: connection settings plus cluster-specific defaults."""
 
@@ -280,6 +292,22 @@ class ClusterConfig(BaseModel):
     proxy_jump: str | None = None
     description: str | None = None
     snapshot_root: str | None = None
+    # strict: TOML ``true`` or ``"15"`` is a mistake, not 1 or 15 seconds.
+    connect_timeout: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description="SSH connect timeout in seconds (default 15)",
+    )
+    command_timeout: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description="Seconds a remote command may send nothing on stdout or "
+        "stderr (default 60)",
+    )
     defaults: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("defaults")
@@ -303,6 +331,11 @@ class ClusterConfig(BaseModel):
             )
         if self.transport == "local" and any(connection):
             raise ValueError("local cluster cannot set host/hostname/username/key")
+        ssh_only = [k for k in _SSH_ONLY_KEYS if getattr(self, k) is not None]
+        if self.transport == "local" and ssh_only:
+            raise ValueError(
+                f"local cluster cannot set {'/'.join(ssh_only)} (SSH clusters only)"
+            )
         return self
 
 

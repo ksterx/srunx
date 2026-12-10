@@ -37,7 +37,18 @@ _CONNECTION_FIELDS = (
 )
 
 
-_SSH_FIELDS = ("host", "hostname", "username", "key_filename", "port", "proxy_jump")
+# Dropped when a cluster switches to ``local``. The SSH timeouts are not
+# editable here (``srunx cluster update``), but a local cluster may not keep them.
+_SSH_FIELDS = (
+    "host",
+    "hostname",
+    "username",
+    "key_filename",
+    "port",
+    "proxy_jump",
+    "connect_timeout",
+    "command_timeout",
+)
 
 
 class ClusterInfo(BaseModel):

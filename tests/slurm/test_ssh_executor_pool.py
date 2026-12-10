@@ -350,7 +350,7 @@ class _FakeCluster:
                 return "COMPLETED"
             return "RUNNING"
 
-    def command(self, cmd: str) -> tuple[str, str, int]:
+    def command(self, cmd: str, **_kw: object) -> tuple[str, str, int]:
         match = re.search(r"scancel -v (\d+);", cmd)
         assert match is not None, cmd
         with self._lock:

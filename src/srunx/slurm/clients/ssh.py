@@ -143,6 +143,8 @@ class SlurmSSHClient:
         proxy_command: str | None = None,
         host_key_alias: str | None = None,
         user_known_hosts_file: str | None = None,
+        connect_timeout: float | None = None,
+        command_timeout: float | None = None,
         mounts: Sequence[MountConfig] | None = None,
         callbacks: Sequence[Callback] | None = None,
         submission_source: str = "web",
@@ -170,6 +172,9 @@ class SlurmSSHClient:
         self._key_filename: KeyFilename = None
         self._port: int = port
         self._proxy: ProxySettings = ProxySettings()
+        # ``None`` = the defaults (see srunx.common.config).
+        self._connect_timeout: float | None = connect_timeout
+        self._command_timeout: float | None = command_timeout
         # ``None`` = resolve the current project's mounts on demand (they
         # depend on the request / command project, not on this adapter).
         self._explicit_mounts: tuple[MountConfig, ...] | None = (
@@ -199,6 +204,8 @@ class SlurmSSHClient:
                 host_key_alias=params["host_key_alias"],
                 user_known_hosts_file=params["user_known_hosts_file"],
             )
+            self._connect_timeout = params["connect_timeout"]
+            self._command_timeout = params["command_timeout"]
             self._client = SSHSlurmClient(
                 hostname=self._hostname,
                 username=self._username,
@@ -209,6 +216,8 @@ class SlurmSSHClient:
                 proxy_command=self._proxy.proxy_command,
                 host_key_alias=self._proxy.host_key_alias,
                 user_known_hosts_file=self._proxy.user_known_hosts_file,
+                connect_timeout=self._connect_timeout,
+                command_timeout=self._command_timeout,
             )
         elif hostname and username:
             self._hostname = hostname
@@ -231,6 +240,8 @@ class SlurmSSHClient:
                 proxy_command=self._proxy.proxy_command,
                 host_key_alias=self._proxy.host_key_alias,
                 user_known_hosts_file=self._proxy.user_known_hosts_file,
+                connect_timeout=connect_timeout,
+                command_timeout=command_timeout,
             )
         else:
             raise ValueError("Either profile_name or (hostname, username) required")
@@ -281,7 +292,14 @@ class SlurmSSHClient:
             proxy_command=self._proxy.proxy_command,
             host_key_alias=self._proxy.host_key_alias,
             user_known_hosts_file=self._proxy.user_known_hosts_file,
+            connect_timeout=self._connect_timeout,
+            command_timeout=self._command_timeout,
         )
+
+    @property
+    def long_command_timeout(self) -> float:
+        """Timeout for a remote command expected to stay silent for minutes."""
+        return self._client.connection.long_command_timeout
 
     @classmethod
     def from_spec(
@@ -323,6 +341,8 @@ class SlurmSSHClient:
             proxy_command=spec.proxy_command,
             host_key_alias=spec.host_key_alias,
             user_known_hosts_file=spec.user_known_hosts_file,
+            connect_timeout=spec.connect_timeout,
+            command_timeout=spec.command_timeout,
             mounts=list(spec.mounts) if spec.mounts else None,
             callbacks=callbacks,
             submission_source=submission_source,
@@ -657,12 +677,15 @@ class SlurmSSHClient:
             self._ensure_connected()
             return self._client.slurm.get_job_status(str(job_id))
 
-    def run_slurm_command(self, cmd: str) -> tuple[str, str, int]:
+    def run_slurm_command(
+        self, cmd: str, *, timeout: float | None = None
+    ) -> tuple[str, str, int]:
         """Run *cmd* in the remote SLURM environment; returns (stdout, stderr, exit code).
 
         Unlike the query helpers this never raises on a non-zero exit, so a
         caller that must tell "the command failed" from "no rows" (snapshot
-        prune) can judge the exit code itself.
+        prune) can judge the exit code itself. ``timeout`` overrides the
+        cluster's command timeout (see :attr:`long_command_timeout`).
         """
         with self._io_lock:
             self._ensure_connected()
@@ -672,7 +695,7 @@ class SlurmSSHClient:
             # PATH instead.
             if slurm.slurm_path:
                 cmd = f'export PATH={shlex.quote(slurm.slurm_path)}:"$PATH"; {cmd}'
-            return slurm.execute_slurm_command(cmd)
+            return slurm.execute_slurm_command(cmd, timeout=timeout)
 
     def get_job_output_detailed(
         self,
@@ -1500,6 +1523,9 @@ _TERMINAL_STATES = frozenset(
     {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NOT_FOUND"}
 )
 
+#: Seconds between repeated warnings while a monitored cluster does not answer.
+_OUTAGE_WARN_INTERVAL = 300.0
+
 
 def poll_until_terminal(
     job_id: str,
@@ -1514,7 +1540,12 @@ def poll_until_terminal(
     Returns the raw SLURM state string (e.g. ``"COMPLETED"``).
     *get_status* returning ``None`` means "no answer this round" (the
     pooled executor could not get a client in time); the loop then waits
-    for the next poll instead of failing the still-running job.
+    for the next poll instead of failing the still-running job. A
+    :class:`~srunx.common.exceptions.TransportError` from *get_status* (the
+    cluster stopped answering, or the reconnect failed) counts the same way:
+    the job is already on the cluster, and ending the monitor would let the
+    workflow runner resubmit it (#282). It is logged as a warning at most
+    once per :data:`_OUTAGE_WARN_INTERVAL` while it lasts.
 
     ``poll_interval`` defaults to :data:`MONITOR_POLL_INTERVAL`.
     ``timeout`` caps the total wait (wall-clock seconds); on expiry
@@ -1543,9 +1574,35 @@ def poll_until_terminal(
     else:
         effective_timeout = timeout
 
+    from srunx.common.exceptions import TransportError
+
     start = _time.monotonic()
+    outage_since: float | None = None
+    last_warned = 0.0
     while True:
-        status = get_status(job_id)
+        try:
+            status = get_status(job_id)
+        except TransportError as exc:
+            status = None
+            now = _time.monotonic()
+            if outage_since is None or now - last_warned >= _OUTAGE_WARN_INTERVAL:
+                logger.warning(
+                    "No answer about job {} from the cluster ({}); still "
+                    "monitoring, the job is not resubmitted",
+                    job_id,
+                    exc,
+                )
+                last_warned = now
+            if outage_since is None:
+                outage_since = now
+        else:
+            if outage_since is not None:
+                logger.info(
+                    "The cluster answers about job {} again after {:.0f} s",
+                    job_id,
+                    _time.monotonic() - outage_since,
+                )
+                outage_since = None
         if status is not None and status in _TERMINAL_STATES:
             return status
         if (

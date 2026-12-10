@@ -91,6 +91,7 @@ To create a project config, run `srunx config init-project` in the project root.
 | Inherit / explicitly clear | `srunx config delete KEY` / `srunx config unset KEY` |
 | Add a cluster | `srunx cluster add <name> --host <alias>` (or `--hostname H`, `--local`) `[--default]` |
 | Edit / remove / test a cluster | `srunx cluster update <name> ...` / `srunx cluster remove <name>` / `srunx cluster test <name>` |
+| SSH connect / command timeouts | `srunx cluster update <name> --connect-timeout S --command-timeout S` (reset: `srunx config delete connect_timeout --cluster <name>`) |
 | Show a cluster and the project's mounts on it | `srunx cluster show <name>` |
 | Set the project's cluster | `srunx config set cluster <name> --project` |
 | Set a project remote directory | `srunx config set remote_dir /abs/path --cluster <name> --project` |

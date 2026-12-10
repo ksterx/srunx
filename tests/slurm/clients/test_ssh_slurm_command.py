@@ -27,7 +27,16 @@ def test_returns_stdout_stderr_and_exit_code() -> None:
     execute_mock.return_value = ("out\n", "warn\n", 0)
     client._ensure_connected = MagicMock()  # type: ignore[method-assign]
     assert client.run_slurm_command("squeue -h") == ("out\n", "warn\n", 0)
-    execute_mock.assert_called_once_with("squeue -h")
+    execute_mock.assert_called_once_with("squeue -h", timeout=None)
+
+
+def test_timeout_reaches_the_command() -> None:
+    """A caller expecting a long silent command raises the stall limit (#282)."""
+    client, execute_mock = _client()
+    execute_mock.return_value = ("", "", 0)
+    client._ensure_connected = MagicMock()  # type: ignore[method-assign]
+    client.run_slurm_command("sacct -j 1,2,3", timeout=300)
+    assert execute_mock.call_args.kwargs["timeout"] == 300
 
 
 def test_non_zero_exit_does_not_raise() -> None:
@@ -57,7 +66,7 @@ def test_connects_first_and_holds_the_io_lock() -> None:
     def ensure() -> None:
         seen.append(f"ensure:{held()}")
 
-    def execute(cmd: str) -> tuple[str, str, int]:
+    def execute(cmd: str, **_kw: object) -> tuple[str, str, int]:
         seen.append(f"execute:{held()}")
         return "", "", 0
 
@@ -77,7 +86,7 @@ def test_connection_error_propagates() -> None:
 def _bash_runner(client_exec: MagicMock, env_path: str):
     """Make the fake paramiko layer run commands through a real bash."""
 
-    def run(cmd: str) -> tuple[str, str, int]:
+    def run(cmd: str, **_kw: object) -> tuple[str, str, int]:
         proc = REAL_RUN(
             ["/bin/bash", "-c", cmd],
             capture_output=True,

@@ -103,6 +103,18 @@ def _validation_message(exc: ValidationError) -> str:
     return f"{exc.title}: " + "; ".join(lines)
 
 
+def _caused_by(exc: BaseException, kind: type[BaseException]) -> bool:
+    """Whether *exc* or an exception in its ``__cause__`` chain is a *kind*."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__
+    return False
+
+
 def error_from_exception(exc: BaseException) -> dict[str, Any]:
     """Map an exception to a structured ``err`` payload.
 
@@ -115,10 +127,13 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         JobAlreadyTerminalError,
         JobCancelRefusedError,
         JobNotFoundError,
+        SbatchIndeterminateError,
         SbatchSubmitError,
         SchedulerUnavailableError,
         SubmissionError,
+        TransportConnectionError,
         TransportError,
+        TransportTimeoutError,
         WorkflowValidationError,
     )
     from srunx.runtime.sbatch.errors import SbatchSubmissionError, SbatchUsageError
@@ -163,6 +178,10 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return err(message, code="lock_timeout", lock_path=str(exc.lock_path))
     if isinstance(exc, SyncAbortedError):
         return err(message, code="sync_failed")
+    if _caused_by(exc, SbatchIndeterminateError):
+        # sbatch was sent but its answer was lost: a job may exist, so the
+        # agent must look (squeue / list_jobs) before submitting again.
+        return err(message, code="submit_failed", outcome_unknown=True)
     if isinstance(exc, SnapshotValidationError):
         return err(message, code="usage_error")
     if isinstance(exc, SnapshotNotFoundError):
@@ -171,6 +190,12 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
         return unavailable(message, exc.detail or message)
     if isinstance(exc, SnapshotError):
         return err(message, code="snapshot_failed")
+    if isinstance(exc, (TransportTimeoutError, TransportConnectionError)):
+        # The cluster could not be reached or stopped answering (#282), like a
+        # local ``subprocess.TimeoutExpired`` below; asking again is safe. A
+        # submission whose sbatch was already sent never lands here: it is
+        # ``SbatchIndeterminateError`` (``outcome_unknown`` above).
+        return unavailable(message, message)
     if isinstance(
         exc,
         (

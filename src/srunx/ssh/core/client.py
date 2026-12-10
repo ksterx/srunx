@@ -82,6 +82,8 @@ class SSHSlurmClient:
         proxy_command: str | None = None,
         host_key_alias: str | None = None,
         user_known_hosts_file: str | None = None,
+        connect_timeout: float | None = None,
+        command_timeout: float | None = None,
     ):
         self.hostname = hostname
         self.username = username
@@ -109,6 +111,8 @@ class SSHSlurmClient:
             proxy_command=proxy_command,
             host_key_alias=host_key_alias,
             user_known_hosts_file=user_known_hosts_file,
+            connect_timeout=connect_timeout,
+            command_timeout=command_timeout,
         )
         self.files = RemoteFileManager(self.connection)
         self.slurm = SlurmRemoteClient(
@@ -155,7 +159,9 @@ class SSHSlurmClient:
             # let callers proceed (squeue / scancel may still work via
             # PATH-resolved binaries even if path discovery failed).
             self.logger.warning(f"SLURM initialization failed: {exc}")
-        return True
+        # A discovery command that timed out closed the connection
+        # (``_last_error`` says why): report the connect as failed.
+        return self.connection.ssh_client is not None
 
     def bind_profile_name(self, profile_name: str | None) -> None:
         """(Re)bind the SSH profile to enable/disable account secrets.

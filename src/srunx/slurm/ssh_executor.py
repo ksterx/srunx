@@ -98,8 +98,9 @@ class SSHWorkflowJobExecutor:
         """One status poll; ``None`` when no client became free in time.
 
         The job is already on the cluster, so failing it because the pool
-        was busy would let the runner retry (resubmit) a running job. A
-        closed pool or an SSH error still raises.
+        was busy would let the runner retry (resubmit) a running job. An SSH
+        error (``TransportError``) is no answer too, but
+        :func:`poll_until_terminal` handles it; a closed pool still raises.
         """
         try:
             with self._pool._checkout() as client:

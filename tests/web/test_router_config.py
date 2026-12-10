@@ -492,6 +492,23 @@ class TestClusters:
             client.put("/api/clusters/gpu", json={"transport": "x"}).status_code == 422
         )
 
+    def test_switch_to_local_drops_ssh_timeouts(
+        self, user_config: Path, client: TestClient
+    ) -> None:
+        """A local cluster may not keep SSH-only settings (#282)."""
+        user_config.write_text(
+            user_config.read_text().replace(
+                "[clusters.gpu]\n", "[clusters.gpu]\ncommand_timeout = 120\n", 1
+            )
+        )
+        clear_settings_cache()
+        assert client.delete("/api/clusters/local").status_code == 200
+
+        resp = client.put("/api/clusters/gpu", json={"transport": "local"})
+
+        assert resp.status_code == 200, resp.text
+        assert "command_timeout" not in user_config.read_text()
+
     def test_test_local(self, user_config: Path, client: TestClient) -> None:
         with patch("shutil.which", return_value="/usr/bin/sbatch"):
             resp = client.post("/api/clusters/local/test")

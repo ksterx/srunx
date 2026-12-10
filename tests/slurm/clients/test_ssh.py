@@ -309,6 +309,37 @@ class TestCancelMany:
             client.cancel_many(["1", "2"])
 
 
+def test_cluster_timeouts_reach_the_connection_and_pooled_clones(monkeypatch):
+    """#282: the cluster's timeouts apply to the adapter and every sweep clone."""
+    host = SSHHost(hostname="dgx", user="me", identity_files=("/k",))
+    profile = ServerProfile(
+        hostname="",
+        username="",
+        key_filename="",
+        ssh_host="dgx",
+        connect_timeout=4,
+        command_timeout=200,
+    )
+    _patch(monkeypatch, profile, {"dgx": host})
+
+    client = SlurmSSHClient(profile_name="dgx")
+    clone = SlurmSSHClient.from_spec(client.connection_spec)
+
+    for adapter in (client, clone):
+        assert adapter._client.connection.connect_timeout == 4
+        assert adapter._client.connection.command_timeout == 200
+    assert clone.connection_spec == client.connection_spec
+
+
+def test_direct_hostname_client_accepts_timeouts():
+    client = SlurmSSHClient(
+        hostname="h", username="me", connect_timeout=2.5, command_timeout=30
+    )
+    assert client._client.connection.connect_timeout == 2.5
+    assert client._client.connection.command_timeout == 30
+    assert client.connection_spec.connect_timeout == 2.5
+
+
 class TestSingleCancel:
     """#283: ``cancel`` / ``cancel_job`` run the same ``scancel -v`` as
     ``cancel_many`` and raise unless scancel confirmed the cancel."""

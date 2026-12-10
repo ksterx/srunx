@@ -181,7 +181,7 @@ def test_proxy_subprocess_carries_ssh_and_is_reaped(
     stdout, _stderr, code = conn.execute_command("hostname")
     assert code == 0
     assert stdout == "ran:hostname\n"
-    assert conn.sftp_client is not None  # SFTP rides the same proxied transport
+    assert conn.sftp() is not None  # SFTP rides the same proxied transport
     assert any(c.startswith("mkdir -p ") for c in iface.commands)
 
     conn.disconnect()

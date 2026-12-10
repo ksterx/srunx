@@ -73,12 +73,12 @@ class TestRunSlurmCmd:
         client = fake_client(stdout="ok\n")
         _run_slurm_cmd(client, "squeue --jobs 1", env={"SLURM_BITSTR_LEN": "0"})
         client._client.slurm.execute_slurm_command.assert_called_once_with(
-            "squeue --jobs 1", job_env_vars={"SLURM_BITSTR_LEN": "0"}
+            "squeue --jobs 1", job_env_vars={"SLURM_BITSTR_LEN": "0"}, timeout=None
         )
 
     def test_without_env_the_command_is_sent_alone(self) -> None:
         client = fake_client(stdout="ok\n")
         _run_slurm_cmd(client, "squeue --jobs 1")
         client._client.slurm.execute_slurm_command.assert_called_once_with(
-            "squeue --jobs 1"
+            "squeue --jobs 1", timeout=None
         )

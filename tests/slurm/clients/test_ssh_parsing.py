@@ -849,7 +849,9 @@ class TestArrayJobIds:
 
         commands: list[str] = []
 
-        def _fake_run(cmd: str) -> tuple[str, str, int]:
+        def _fake_run(
+            cmd: str, *, timeout: float | None = None
+        ) -> tuple[str, str, int]:
             commands.append(cmd)
             job_id = cmd.split("scancel -v ", 1)[1].split(";", 1)[0].strip("'")
             return "srunx-scancel-exit=0\n", f"scancel: Terminating job {job_id}\n", 0

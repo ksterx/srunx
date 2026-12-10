@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import ClassVar
 
+from srunx.common.exceptions import SbatchIndeterminateError
+
 
 class SbatchError(Exception):
     """Base class. ``exit_code`` is the CLI exit code for this failure."""
@@ -45,3 +47,22 @@ class SbatchSubmissionError(SbatchError):
     """
 
     default_exit_code = 1
+
+
+def sbatch_failure(
+    exc: BaseException, *, prefix: str = "sbatch failed: ", exit_code: int = 1
+) -> SbatchSubmissionError:
+    """The service error for a failed submission caused by *exc*.
+
+    Raise it ``from exc``: MCP reads ``outcome_unknown`` from the cause. When
+    ``sbatch`` was sent and a job may exist (``SbatchIndeterminateError``) the
+    message says to check the queue first, and the exit code is 1 on every
+    route: nothing about the request was wrong.
+    """
+    if isinstance(exc, SbatchIndeterminateError):
+        return SbatchSubmissionError(
+            f"{prefix}{exc} (a job may exist; check `srunx squeue` before "
+            "submitting again)",
+            exit_code=1,
+        )
+    return SbatchSubmissionError(f"{prefix}{exc}", exit_code=exit_code)

@@ -29,7 +29,7 @@ class TestGetJobOutput:
             "StdErr=/home/user/logs/train_12345.err\n"
         )
 
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             if "scontrol" in cmd:
                 return (scontrol_output, "", 0)
             if "cat" in cmd and "train_12345.log" in cmd:
@@ -55,7 +55,7 @@ class TestGetJobOutput:
         """When StdOut == StdErr (combined log), stderr should be empty."""
         scontrol_output = "StdOut=/logs/job_12345.log StdErr=/logs/job_12345.log\n"
 
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             if "scontrol" in cmd:
                 return (scontrol_output, "", 0)
             if "cat" in cmd and "job_12345.log" in cmd:
@@ -76,7 +76,7 @@ class TestGetJobOutput:
         """Non-zero offset uses tail -c for incremental reads."""
         scontrol_output = "StdOut=/logs/out.log StdErr=/logs/err.log\n"
 
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             if "scontrol" in cmd:
                 return (scontrol_output, "", 0)
             if "tail -c +101" in cmd and "out.log" in cmd:
@@ -103,7 +103,7 @@ class TestGetJobOutput:
     def test_scontrol_fails_falls_back_to_pattern(self, client):
         """scontrol fails → fall back to pattern-based file search."""
 
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             if cmd.startswith("scontrol"):
                 return ("", "error", 1)
             if "find" in cmd and "slurm-12345.out" in cmd:
@@ -176,7 +176,7 @@ class TestScontrolFoundButFileEmpty:
         scontrol_output = "StdOut=/logs/job.log StdErr=/logs/job.err\n"
         calls: list[str] = []
 
-        def _exec(cmd: str):
+        def _exec(cmd: str, **_kw):
             calls.append(cmd)
             if "scontrol" in cmd:
                 return (scontrol_output, "", 0)
@@ -205,7 +205,7 @@ class TestScontrolFoundButFileEmpty:
         """scontrol returned StdOut only (no StdErr line) → stderr=""."""
         scontrol_output = "StdOut=/logs/out.log\n"
 
-        def _exec(cmd: str):
+        def _exec(cmd: str, **_kw):
             if "scontrol" in cmd:
                 return (scontrol_output, "", 0)
             if "out.log" in cmd:
@@ -238,7 +238,7 @@ class TestSqueueFallback:
         """scontrol fails → squeue path used → no pattern fallback, no warning."""
         calls: list[str] = []
 
-        def _exec(cmd: str):
+        def _exec(cmd: str, **_kw):
             calls.append(cmd)
             if "scontrol" in cmd:
                 return ("", "permission denied", 1)
@@ -281,7 +281,7 @@ class TestSqueueFallback:
         """
         calls: list[str] = []
 
-        def _exec(cmd: str):
+        def _exec(cmd: str, **_kw):
             calls.append(cmd)
             if "scontrol" in cmd:
                 return ("", "denied", 1)
@@ -310,7 +310,7 @@ class TestSqueueFallback:
     def test_squeue_null_values_trigger_pattern_fallback(self, client):
         """Both ``StdOut`` and ``StdErr`` unset → fall through to pattern search."""
 
-        def _exec(cmd: str):
+        def _exec(cmd: str, **_kw):
             if "scontrol" in cmd:
                 return ("", "denied", 1)
             if "squeue" in cmd and "StdOut" in cmd:
@@ -333,7 +333,7 @@ class TestSqueueFallback:
         """The padded squeue output must be trimmed before use."""
         captured: list[str] = []
 
-        def _exec(cmd: str):
+        def _exec(cmd: str, **_kw):
             captured.append(cmd)
             if "scontrol" in cmd:
                 return ("", "denied", 1)
@@ -369,7 +369,7 @@ class TestFinishedJobLogFromAccounting:
     """A finished job is gone from scontrol/squeue; accounting is consulted."""
 
     def test_uses_sacct_stdout_when_available(self, client):
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             if "sacct" in cmd and "StdOut" in cmd:
                 return ("logs/%x_%j.out|/abs/%u-%j.err|/proj|train|alice\n", "", 0)
             if "cat" in cmd and "/proj/logs/train_77.out" in cmd:
@@ -391,7 +391,7 @@ class TestFinishedJobLogFromAccounting:
         log = "/grp/proj/logs/trial_51053.log"
         seen: list[str] = []
 
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             seen.append(cmd)
             if "sacct" in cmd and "StdOut" in cmd:
                 return ("", 'sacct: error: Invalid field requested: "StdOut"', 1)
@@ -415,7 +415,7 @@ class TestFinishedJobLogFromAccounting:
         assert "-printf" not in find  # POSIX find only
 
     def test_no_workdir_falls_back_to_patterns(self, client):
-        def _exec(cmd):
+        def _exec(cmd, **_kw):
             if "sacct" in cmd:
                 return ("", "", 0)
             return ("", "", 1)
@@ -472,3 +472,40 @@ class TestExpandSlurmFilenameArray:
             expand_slurm_filename("%j-%A-%a", job_id="9", job_name="t", user="u")
             == "9-9-%a"
         )
+
+
+class TestLogSearchTimeout:
+    """A ``find`` over a large tree prints nothing until it ends (#282)."""
+
+    def test_find_commands_get_the_long_timeout(self, client):
+        from srunx.ssh.core.connection import LONG_COMMAND_TIMEOUT
+
+        finds: dict[str, float | None] = {}
+
+        def _exec(cmd, timeout=None):
+            if cmd.startswith("find "):
+                finds[cmd] = timeout
+            if "sacct" in cmd and "WorkDir" in cmd:
+                return ("/grp/proj\n", "", 0)
+            return ("", "", 1)
+
+        client.connection.execute_command = Mock(side_effect=_exec)
+        client.logs.get_job_output("51053")
+        client.logs.get_job_output_detailed("51053")
+
+        assert any(c.startswith("find /grp/proj -maxdepth 3") for c in finds)
+        assert any("-name slurm-51053.out " in c for c in finds)
+        assert set(finds.values()) == {LONG_COMMAND_TIMEOUT}
+
+    def test_other_commands_keep_the_default(self, client):
+        timeouts: list[float | None] = []
+
+        def _exec(cmd, timeout=None):
+            if not cmd.startswith("find "):
+                timeouts.append(timeout)
+            return ("", "", 1)
+
+        client.connection.execute_command = Mock(side_effect=_exec)
+        client.logs.get_job_output("51053")
+
+        assert timeouts and set(timeouts) == {None}

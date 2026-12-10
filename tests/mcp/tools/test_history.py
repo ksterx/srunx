@@ -185,7 +185,7 @@ class TestSacct:
         rt = _rt("ssh")
         seen: list[str] = []
 
-        def fake_run(_adapter, cmd):
+        def fake_run(_adapter, cmd, **_kw):
             seen.append(cmd)
             return ""
 

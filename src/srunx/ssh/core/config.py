@@ -117,6 +117,14 @@ class ServerProfile(BaseModel):
         description="Remote directory holding read-only per-commit snapshots "
         "(default ~/.local/share/srunx/snapshots)",
     )
+    # ``None`` = the defaults in :mod:`srunx.common.config`; the cluster
+    # config validates the values.
+    connect_timeout: float | None = Field(
+        None, description="Seconds for each phase of opening the connection"
+    )
+    command_timeout: float | None = Field(
+        None, description="Seconds a remote command may send nothing (stdout or stderr)"
+    )
 
     @field_validator("snapshot_root")
     @classmethod
@@ -202,12 +210,19 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
     profile's own fields win: its key, a port other than 22 and its
     ``proxy_jump``; the rest (HostName, IdentityFile, Port, ProxyJump /
     ProxyCommand) come from ``~/.ssh/config`` as OpenSSH would apply them.
+    The cluster's ``connect_timeout`` / ``command_timeout`` pass through
+    unchanged (``None`` means the default); OpenSSH's ``ConnectTimeout`` is
+    not consulted.
 
     Raises:
         SSHConfigError: ``ssh -G`` failed or the settings are unsupported.
     """
     from .ssh_config import resolve_ssh_host
 
+    timeouts = {
+        "connect_timeout": profile.connect_timeout,
+        "command_timeout": profile.command_timeout,
+    }
     if profile.ssh_host:
         resolved = resolve_ssh_host(profile.ssh_host)
         proxy = select_proxy(None, resolved)
@@ -218,6 +233,7 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
             "key_filename": _ssh_config_keys(resolved, proxy),
             "port": resolved.port,
             **proxy.as_kwargs(),
+            **timeouts,
         }
     resolved = resolve_ssh_host(
         profile.hostname,
@@ -239,6 +255,7 @@ def connection_params(profile: ServerProfile) -> dict[str, Any]:
         "key_filename": profile.key_filename or _ssh_config_keys(resolved, proxy),
         "port": port,
         **proxy.as_kwargs(),
+        **timeouts,
     }
 
 
@@ -270,6 +287,8 @@ def _profile_from_cluster(
         proxy_jump=cluster.proxy_jump,
         mounts=mounts,
         snapshot_root=cluster.snapshot_root,
+        connect_timeout=cluster.connect_timeout,
+        command_timeout=cluster.command_timeout,
     )
 
 
@@ -350,6 +369,9 @@ class ConfigManager:
             table["description"] = profile.description
         if profile.snapshot_root:
             table["snapshot_root"] = profile.snapshot_root
+        for key in ("connect_timeout", "command_timeout"):
+            if getattr(profile, key) is not None:
+                table[key] = getattr(profile, key)
         user_store().set(("clusters", name), table, validate=validate_user_file)
 
     def remove_profile(self, name: str) -> bool:

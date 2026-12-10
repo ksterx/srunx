@@ -24,21 +24,6 @@ from srunx.observability.storage.repositories.jobs import JobRepository
 from srunx.observability.storage.repositories.watches import WatchRepository
 from srunx.slurm.protocols import JobSnapshot
 
-
-@pytest.fixture(autouse=True)
-def _no_query_left_running():
-    """Wait for queries a test cut off, so the next test can ask the cluster."""
-    import time
-
-    from srunx.observability import history_refresh
-
-    yield
-    deadline = time.monotonic() + 5
-    while history_refresh._hung and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not history_refresh._hung
-
-
 T0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
 T1 = datetime(2026, 12, 1, 10, 1, 30, tzinfo=UTC)
 
@@ -281,92 +266,40 @@ class TestRefreshHistoryRows:
             )
         assert latest is not None and latest.to_status == "PENDING"
 
-    def test_slow_cluster_is_cut_off_and_reported(self) -> None:
+    def test_query_runs_in_the_callers_thread(self) -> None:
+        """The SSH layer bounds connect and command time (#282), so there is no
+        deadline thread that would keep running after the call returns."""
         import threading
 
         _record("1")
-        release = threading.Event()
+        seen: list[threading.Thread] = []
 
         def query(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
-            release.wait(5)
-            return {"1": JobSnapshot(status="COMPLETED")}
+            seen.append(threading.current_thread())
+            return {"1": JobSnapshot(status="RUNNING")}
 
-        try:
-            result = refresh_history_rows(list_recent_jobs(), query, timeout=0.2)
-        finally:
-            release.set()
+        refresh_history_rows(list_recent_jobs(), query)
+
+        assert seen == [threading.current_thread()]
+
+    def test_ssh_timeout_marks_the_cluster_unavailable(self) -> None:
+        from srunx.common.exceptions import TransportTimeoutError
+
+        _record("1", cluster="dgx")
+        query = _FakeQuery(
+            {
+                "ssh:dgx": TransportTimeoutError(
+                    "SSH command on dgx.example.com timed out after 60 s"
+                )
+            }
+        )
+
+        result = refresh_history_rows(list_recent_jobs(), query)
 
         row = _by_id(result.rows)["1"]
         assert (row["status"], row["state_source"]) == ("UNKNOWN", "unavailable")
-        assert "timed out" in result.warnings[0]
+        assert "timed out after 60 s" in result.warnings[0]
         assert _by_id(list_recent_jobs())["1"]["status"] == "PENDING"
-
-    def test_overlapping_healthy_queries_to_one_cluster_both_succeed(self) -> None:
-        """Only a query past its deadline blocks the cluster, not a running one."""
-        import threading
-
-        rows = [{"job_id": "1", "status": "PENDING", "scheduler_key": "ssh:c"}]
-        both_inside = threading.Barrier(2, timeout=5)
-
-        def healthy(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
-            both_inside.wait()  # the two queries overlap for certain
-            return {"1": JobSnapshot(status="RUNNING")}
-
-        results: dict[int, object] = {}
-
-        def call(n: int) -> None:
-            results[n] = refresh_history_rows(rows, healthy, persist=False, timeout=5)
-
-        threads = [threading.Thread(target=call, args=(n,)) for n in (1, 2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(10)
-
-        for n in (1, 2):
-            result = results[n]
-            assert result.warnings == []  # type: ignore[attr-defined]
-            assert result.rows[0]["status"] == "RUNNING"  # type: ignore[attr-defined]
-
-    def test_hung_cluster_is_not_queried_again_while_its_query_runs(self) -> None:
-        """A long-lived MCP server must not pile up threads on a hung cluster."""
-        import threading
-
-        _record("1")
-        release = threading.Event()
-        calls: list[str] = []
-
-        def hung(scheduler_key: str, job_ids: list[str]) -> dict[str, JobSnapshot]:
-            calls.append(scheduler_key)
-            release.wait(5)
-            return {"1": JobSnapshot(status="RUNNING")}
-
-        try:
-            first = refresh_history_rows(list_recent_jobs(), hung, timeout=0.1)
-            second = refresh_history_rows(list_recent_jobs(), hung, timeout=0.1)
-        finally:
-            release.set()
-
-        assert "timed out" in first.warnings[0]
-        assert "still running" in second.warnings[0]
-        assert _by_id(second.rows)["1"]["state_source"] == "unavailable"
-        assert calls == ["local"]
-
-        # Once the stuck query ends, the cluster is asked again.
-        import time
-
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            third = refresh_history_rows(
-                list_recent_jobs(),
-                _FakeQuery({"local": {"1": JobSnapshot(status="RUNNING")}}),
-                timeout=1,
-            )
-            if not third.warnings:
-                break
-            time.sleep(0.05)
-        assert third.warnings == []
-        assert _by_id(third.rows)["1"]["status"] == "RUNNING"
 
 
 class TestArrayAndTaskIds:
