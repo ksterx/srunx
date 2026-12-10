@@ -402,7 +402,20 @@ class TestMonitorTimeout:
         with pytest.raises(SSHMonitorTimeoutError) as info:
             adapter.run(job)
         assert info.value.job_id == "321"
+        assert info.value.cluster is None  # no cluster name bound
         assert adapter._client.slurm.submit_sbatch_job.call_count == 1
+
+    def test_timeout_names_the_client_cluster(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The hint must target the job's cluster, not the default one."""
+        adapter = _bare_adapter()
+        adapter._profile_name = "gpu"
+        monkeypatch.setattr(adapter, "get_job_status", lambda _jid: "RUNNING")
+
+        with pytest.raises(SSHMonitorTimeoutError) as info:
+            adapter._monitor_until_terminal("123", poll_interval=0, timeout=0.05)
+        assert info.value.cluster == "gpu"
 
     def test_timeout_none_waits_until_terminal(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1112,6 +1125,73 @@ class TestMonitorOutage:
             adapter._monitor_until_terminal("7", poll_interval=0)
         assert info.value.job_id == "7"
         assert isinstance(info.value.__cause__, ValueError)
+
+
+class TestTerminalFailureStates:
+    """#291 review: SLURM end states srunx has no JobStatus for.
+
+    A job in one of them has ended, so the monitor must stop (otherwise it
+    polls forever, or until the monitor timeout calls the outcome unknown)
+    and the job must take the normal failure path, which the runner retries.
+    """
+
+    FAILURE_STATES = [
+        "NODE_FAIL",
+        "OUT_OF_MEMORY",
+        "PREEMPTED",
+        "BOOT_FAIL",
+        "DEADLINE",
+    ]
+
+    @pytest.mark.parametrize("state", FAILURE_STATES)
+    def test_monitor_stops_at_the_state(self, state: str) -> None:
+        from srunx.slurm.clients import ssh as ssh_mod
+
+        answers = ["RUNNING", state]
+        result = ssh_mod.poll_until_terminal(
+            "7", lambda _jid: answers.pop(0), poll_interval=0, timeout=None
+        )
+
+        assert result == state
+
+    @pytest.mark.parametrize("state", ["SPECIAL_EXIT", "REVOKED", "REQUEUED"])
+    def test_states_a_job_can_leave_keep_the_monitor_polling(self, state: str) -> None:
+        """A held SPECIAL_EXIT job can be released, a REVOKED federation
+        sibling runs on another cluster, a requeued job runs again."""
+        from srunx.slurm.clients import ssh as ssh_mod
+
+        answers = [state, "COMPLETED"]
+        result = ssh_mod.poll_until_terminal(
+            "7", lambda _jid: answers.pop(0), poll_interval=0, timeout=None
+        )
+
+        assert result == "COMPLETED"
+
+    @pytest.mark.parametrize("state", FAILURE_STATES)
+    def test_run_fails_the_job(
+        self, monkeypatch: pytest.MonkeyPatch, state: str
+    ) -> None:
+        cb = _RecordingCallback()
+        adapter = _bare_adapter(callbacks=[cb])
+        sj = MagicMock()
+        sj.job_id = "88"
+        sj.name = "oom"
+        adapter._client.slurm.submit_sbatch_job = MagicMock(return_value=sj)  # type: ignore[method-assign]
+        monkeypatch.setattr(adapter, "_monitor_until_terminal", lambda _jid: state)
+        monkeypatch.setattr(
+            SlurmSSHClient,
+            "_record_job_submission",
+            staticmethod(lambda *a, **k: None),
+        )
+        monkeypatch.setattr(
+            SlurmSSHClient, "_record_completion_safe", lambda *a, **k: None
+        )
+        job = Job(name="oom", command=["true"], log_dir="", work_dir="")
+
+        with pytest.raises(RuntimeError, match="FAILED"):
+            adapter.run(job)
+        assert job.status == JobStatus.FAILED
+        assert cb.failed == ["oom"]
 
 
 class TestIndeterminateSubmission:

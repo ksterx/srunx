@@ -177,12 +177,17 @@ class JobOutcomeUnknownError(RuntimeError):
     retry and without cancelling it (#291). Raised for a monitor timeout
     (``SRUNX_SSH_MONITOR_TIMEOUT``) and for a status query that failed with
     anything other than a :class:`TransportError` (which is only a missed
-    poll). A :class:`RuntimeError` like the failures it used to be.
+    poll). ``cluster`` names the cluster that holds the job when known, so
+    the hint can target it rather than the default cluster. A
+    :class:`RuntimeError` like the failures it used to be.
     """
 
-    def __init__(self, message: str, *, job_id: str) -> None:
+    def __init__(
+        self, message: str, *, job_id: str, cluster: str | None = None
+    ) -> None:
         super().__init__(message)
         self.job_id = job_id
+        self.cluster = cluster
 
 
 class JobAlreadyTerminalError(Exception):

@@ -197,6 +197,7 @@ def error_from_exception(exc: BaseException) -> dict[str, Any]:
             code="submit_failed",
             outcome_unknown=True,
             job_id=monitor_stopped.job_id,
+            cluster=monitor_stopped.cluster,
         )
     if isinstance(exc, SnapshotValidationError):
         return err(message, code="usage_error")

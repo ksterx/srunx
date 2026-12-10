@@ -1,6 +1,9 @@
 """Tests for srunx.ssh.core.utils shell-safety helpers."""
 
+import re
+
 import paramiko
+import pytest
 
 from srunx.ssh.core.utils import (
     configure_host_key_verification,
@@ -103,3 +106,43 @@ class TestQuerySlurmJobStateIdValidation:
 
         assert query_slurm_job_state("123\n", execute, _Log()) == "ERROR"
         assert calls == []
+
+
+class TestQuerySlurmJobStateNames:
+    """#291 review: sacct cuts a state longer than its column (10 characters
+    by default) to ``OUT_OF_ME+``, which no caller recognises as ended."""
+
+    @staticmethod
+    def _sacct(row_state: str):
+        calls: list[str] = []
+
+        def execute(cmd: str) -> tuple[str, str, int]:
+            calls.append(cmd)
+            if cmd.startswith("sacct"):
+                match = re.search(r"State%(\d+)", cmd)
+                width = int(match.group(1)) if match else 10
+                state = row_state
+                if len(state) > width:
+                    state = state[: width - 1] + "+"
+                return f"     123 {state:>{width}} \n", "", 0
+            return "", "", 1
+
+        return execute, calls
+
+    class _Log:
+        def error(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    @pytest.mark.parametrize(
+        ("row_state", "expected"),
+        [
+            ("OUT_OF_MEMORY", "OUT_OF_MEMORY"),
+            ("NODE_FAIL", "NODE_FAIL"),
+            ("CANCELLED by 1000", "CANCELLED"),
+            ("RUNNING", "RUNNING"),
+        ],
+    )
+    def test_full_state_name(self, row_state: str, expected: str) -> None:
+        execute, _calls = self._sacct(row_state)
+
+        assert query_slurm_job_state("123", execute, self._Log()) == expected

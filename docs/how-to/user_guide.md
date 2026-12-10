@@ -573,9 +573,15 @@ the environment variable `SRUNX_SSH_MONITOR_TIMEOUT` to a number of seconds
 (unset, empty or `0` means no limit). When a job reaches the limit, or srunx
 stops reading its state for another reason, the job may still be running, so
 the workflow fails that job without retrying it, even when the job has
-`retry: N`. srunx does not cancel it either. The error names the job id: check
-it with `srunx squeue -j <id>` and cancel it with `srunx scancel <id>` before
-you run the workflow again.
+`retry: N`. srunx does not cancel it either. The error names the job id and
+its cluster: check it with `srunx squeue --cluster <cluster> -j <id>` and
+cancel it with `srunx scancel --cluster <cluster> <id>` before you run the
+workflow again. Without `--cluster` these commands ask your default cluster,
+not the one the workflow ran on.
+
+A job that ends in a failure state srunx has no status of its own for
+(`NODE_FAIL`, `OUT_OF_MEMORY`, `PREEMPTED`, `BOOT_FAIL`, `DEADLINE`) counts as
+failed and is retried like any failed job.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.

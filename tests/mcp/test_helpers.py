@@ -289,11 +289,14 @@ class TestErrorFromException:
         from srunx.common.exceptions import JobOutcomeUnknownError
 
         r = self._map(
-            JobOutcomeUnknownError("Job train (job id 7): not retried", job_id="7")
+            JobOutcomeUnknownError(
+                "Job train (job id 7): not retried", job_id="7", cluster="gpu"
+            )
         )
         assert r["error_code"] == "submit_failed"
         assert r["outcome_unknown"] is True
         assert r["job_id"] == "7"
+        assert r["cluster"] == "gpu"
 
     def test_transport_and_remote_sbatch_errors_are_submit_failed(self):
         from srunx.common.exceptions import SbatchRejectedError, TransportError

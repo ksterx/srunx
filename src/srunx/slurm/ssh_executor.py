@@ -90,7 +90,10 @@ class SSHWorkflowJobExecutor:
         # so they may use ``client`` after it went back to the pool.
         client._announce_submitted(submitted.job)
         terminal_status = poll_until_terminal(
-            submitted.job_id, self._poll_status, control=control
+            submitted.job_id,
+            self._poll_status,
+            control=control,
+            cluster=client._profile_name,
         )
         return client._finish_run(submitted, terminal_status)
 

@@ -2515,7 +2515,11 @@ class TestNoRetryWhenJobOutcomeUnknown:
 
     @staticmethod
     def _run(
-        error: Exception, *, retry: int, single_job: str | None = None
+        error: Exception,
+        *,
+        retry: int,
+        single_job: str | None = None,
+        log_reads: list[str] | None = None,
     ) -> tuple[list[str], list[str], BaseException]:
         from contextlib import nullcontext
 
@@ -2525,12 +2529,17 @@ class TestNoRetryWhenJobOutcomeUnknown:
         class _Executor:
             def run(self, job: Any, **_kw: Any) -> Any:
                 runs.append(job.name)
+                job.job_id = "4242"  # submitted: the id is known
                 raise error
 
             def cancel(self, job_id: str) -> None:
                 cancelled.append(job_id)
 
-            def get_job_output_detailed(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            def get_job_output_detailed(
+                self, job_id: Any, *_a: Any, **_kw: Any
+            ) -> dict[str, Any]:
+                if log_reads is not None:
+                    log_reads.append(str(job_id))
                 return {"found_files": [], "output": "", "error": ""}
 
         job = Job(name="train", command=["echo"], retry=retry, retry_delay=0)
@@ -2556,50 +2565,77 @@ class TestNoRetryWhenJobOutcomeUnknown:
         assert row is not None
         return str(row[0]), row[1]
 
+    @staticmethod
+    def _timeout(cluster: str | None) -> Exception:
+        from srunx.slurm.clients.ssh import SSHMonitorTimeoutError
+
+        return SSHMonitorTimeoutError(
+            "Timed out after 60.0s waiting for job 4242 to reach a terminal "
+            "state (last status: 'RUNNING')",
+            job_id="4242",
+            cluster=cluster,
+        )
+
     @pytest.mark.parametrize("single_job", [None, "train"])
     def test_monitor_timeout_is_submitted_once_and_fails(
         self, single_job: str | None
     ) -> None:
         from srunx.common.exceptions import JobOutcomeUnknownError
-        from srunx.slurm.clients.ssh import SSHMonitorTimeoutError
 
         runs, cancelled, error = self._run(
-            SSHMonitorTimeoutError(
-                "Timed out after 60.0s waiting for job 4242 to reach a terminal "
-                "state (last status: 'RUNNING')",
-                job_id="4242",
-            ),
-            retry=2,
-            single_job=single_job,
+            self._timeout("gpu"), retry=2, single_job=single_job
         )
 
         assert runs == ["train"]  # never resubmitted
         assert cancelled == []  # never cancelled either: the user decides
         assert isinstance(error, JobOutcomeUnknownError)
         assert error.job_id == "4242"
+        assert error.cluster == "gpu"
         message = str(error)
         assert "train" in message and "not retried" in message
         assert "may still be running" in message
-        assert "srunx squeue -j 4242" in message
-        assert "srunx scancel 4242" in message
+        # squeue / scancel would otherwise ask the default cluster (#291 review).
+        assert "srunx squeue --cluster gpu -j 4242" in message
+        assert "srunx scancel --cluster gpu 4242" in message
         status, row_error = self._row()
         assert status == "failed"
-        assert row_error is not None and "srunx squeue -j 4242" in row_error
+        assert row_error is not None
+        assert "srunx squeue --cluster gpu -j 4242" in row_error
+
+    def test_message_without_a_known_cluster(self) -> None:
+        from srunx.common.exceptions import JobOutcomeUnknownError
+
+        _runs, _cancelled, error = self._run(self._timeout(None), retry=1)
+
+        assert isinstance(error, JobOutcomeUnknownError)
+        assert error.cluster is None
+        assert "srunx squeue -j 4242" in str(error)
+        assert "srunx scancel 4242" in str(error)
+        assert "--cluster" not in str(error)
+
+    def test_no_log_dump_for_a_job_that_may_still_run(self) -> None:
+        """The logs are not final, and during an outage reading them costs a
+        connect timeout (#291 review)."""
+        log_reads: list[str] = []
+
+        self._run(self._timeout("gpu"), retry=0, log_reads=log_reads)
+
+        assert log_reads == []
 
     def test_any_monitor_failure_with_a_job_id_is_not_retried(self) -> None:
         from srunx.common.exceptions import JobOutcomeUnknownError
 
         runs, _cancelled, error = self._run(
             JobOutcomeUnknownError(
-                "stopped monitoring job 77 before it ended: ValueError('bad')",
-                job_id="77",
+                "stopped monitoring job 4242 before it ended: pool closed",
+                job_id="4242",
             ),
             retry=3,
         )
 
         assert runs == ["train"]
         assert isinstance(error, JobOutcomeUnknownError)
-        assert "srunx squeue -j 77" in str(error)
+        assert "srunx squeue -j 4242" in str(error)
 
     def test_rejected_submission_is_still_retried(self) -> None:
         """No job id exists, so nothing can run twice."""
@@ -2612,3 +2648,15 @@ class TestNoRetryWhenJobOutcomeUnknown:
 
         assert runs == ["train", "train", "train"]
         assert isinstance(error, SbatchRejectedError)
+
+    def test_terminal_failure_still_shows_logs_and_retries(self) -> None:
+        log_reads: list[str] = []
+
+        runs, _cancelled, _error = self._run(
+            RuntimeError("Job 'train' ended with status FAILED"),
+            retry=1,
+            log_reads=log_reads,
+        )
+
+        assert runs == ["train", "train"]
+        assert log_reads  # the job ended: its logs are worth showing

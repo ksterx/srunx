@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,9 +35,9 @@ from srunx.ssh.core.config import ProxySettings
 # --- Helpers ---------------------------------------------------------
 
 
-def _make_spec() -> SlurmSSHClientSpec:
+def _make_spec(profile_name: str | None = None) -> SlurmSSHClientSpec:
     return SlurmSSHClientSpec(
-        profile_name=None,
+        profile_name=profile_name,
         hostname="testhost.example.com",
         username="tester",
         key_filename=None,
@@ -365,6 +366,7 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch) -> _FakeCluster:
 
     def build(self: SlurmSSHExecutorPool) -> SlurmSSHClient:
         adapter = _bare_adapter()
+        adapter._profile_name = self._spec.profile_name  # as from_spec does
         slurm = adapter._client.slurm  # a MagicMock in _bare_adapter
         slurm.submit_sbatch_job = cluster.submit  # type: ignore[method-assign,assignment]
         slurm.get_job_status = cluster.status  # type: ignore[method-assign]
@@ -554,8 +556,8 @@ class TestPoolStarvation:
 
 class TestMonitorFailureIsNotResubmitted:
     """#291: through the pooled executor, a job whose monitor stops before
-    the job ended is submitted once, even with ``retry``; a rejection
-    (no job id) is still retried."""
+    the job ended is submitted once, even with ``retry``; a job that ended
+    (in any failure state) and a rejection (no job id) are still retried."""
 
     @pytest.fixture(autouse=True)
     def _db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -565,19 +567,24 @@ class TestMonitorFailureIsNotResubmitted:
         init_db()
 
     @staticmethod
-    def _run_workflow(job: Job, pool: SlurmSSHExecutorPool) -> BaseException:
+    def _job(tmp_path: Path, *, retry: int) -> Job:
+        return Job(
+            name="train",
+            command=["echo"],
+            log_dir=str(tmp_path / "logs"),
+            work_dir=str(tmp_path),
+            retry=retry,
+            retry_delay=0,
+        )
+
+    @staticmethod
+    def _runner(job: Job, pool: SlurmSSHExecutorPool) -> Any:
         from srunx.domain import Workflow
         from srunx.runtime.workflow.runner import WorkflowRunner
 
-        runner = WorkflowRunner(
+        return WorkflowRunner(
             Workflow(name="wf", jobs=[job]), executor_factory=pool.lease
         )
-        try:
-            with pytest.raises(Exception) as info:
-                runner.run()
-        finally:
-            pool.close()
-        return info.value
 
     def test_monitor_timeout_submits_once(
         self,
@@ -589,55 +596,79 @@ class TestMonitorFailureIsNotResubmitted:
 
         fake_cluster.release_after = 99  # the job never ends
         monkeypatch.setenv("SRUNX_SSH_MONITOR_TIMEOUT", "0.2")
-        job = Job(
-            name="train",
-            command=["echo"],
-            log_dir=str(tmp_path / "logs"),
-            work_dir=str(tmp_path),
-            retry=2,
-            retry_delay=0,
-        )
+        pool = SlurmSSHExecutorPool(_make_spec("gpu"), size=2, lease_timeout=0.5)
 
-        error = self._run_workflow(
-            job, SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
-        )
+        try:
+            with pytest.raises(JobOutcomeUnknownError) as info:
+                self._runner(self._job(tmp_path, retry=2), pool).run()
+        finally:
+            pool.close()
 
         assert fake_cluster.submitted == ["100"]
         assert fake_cluster.cancelled == []
-        assert isinstance(error, JobOutcomeUnknownError)
-        assert error.job_id == "100"
-        assert "srunx squeue -j 100" in str(error)
+        assert info.value.job_id == "100"
+        assert info.value.cluster == "gpu"
+        assert "srunx squeue --cluster gpu -j 100" in str(info.value)
 
-    def test_failed_status_query_submits_once(
+    def test_pool_closed_under_a_monitored_job_submits_once(
+        self, fake_cluster: _FakeCluster, tmp_path: Path
+    ) -> None:
+        """A status poll that cannot run (the pool was closed) ends the
+        monitor; the job id is known, so the outcome is unknown, not a
+        failure to retry."""
+        from srunx.common.exceptions import JobOutcomeUnknownError
+
+        fake_cluster.release_after = 99
+        pool = SlurmSSHExecutorPool(_make_spec("gpu"), size=1, lease_timeout=0.5)
+        runner = self._runner(self._job(tmp_path, retry=2), pool)
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                runner.run()
+            except BaseException as exc:  # noqa: BLE001 — asserted below
+                errors.append(exc)
+
+        t = threading.Thread(target=run)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        while not fake_cluster.submitted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        pool.close()
+        t.join(timeout=5.0)
+
+        assert fake_cluster.submitted == ["100"]
+        assert len(errors) == 1
+        assert isinstance(errors[0], JobOutcomeUnknownError)
+        assert errors[0].job_id == "100"
+        assert "closed" in str(errors[0])
+
+    @pytest.mark.parametrize(
+        "state",
+        ["FAILED", "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "BOOT_FAIL", "DEADLINE"],
+    )
+    def test_terminal_failure_is_still_retried(
         self,
         fake_cluster: _FakeCluster,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        state: str,
     ) -> None:
-        """A status query that fails with a non-transport error ends the
-        monitor too; the job id is known, so it is not resubmitted."""
-        from srunx.common.exceptions import JobOutcomeUnknownError
+        """The job ended, so a retry cannot run it twice."""
 
-        def broken_status(_job_id: str) -> str:
-            raise ValueError("unparsable squeue output")
+        def status(job_id: str) -> str:
+            return state if job_id == "100" else "COMPLETED"
 
-        monkeypatch.setattr(fake_cluster, "status", broken_status)
-        job = Job(
-            name="train",
-            command=["echo"],
-            log_dir=str(tmp_path / "logs"),
-            work_dir=str(tmp_path),
-            retry=2,
-            retry_delay=0,
-        )
+        monkeypatch.setattr(fake_cluster, "status", status)
+        pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
 
-        error = self._run_workflow(
-            job, SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
-        )
+        try:
+            results = self._runner(self._job(tmp_path, retry=1), pool).run()
+        finally:
+            pool.close()
 
-        assert fake_cluster.submitted == ["100"]
-        assert isinstance(error, JobOutcomeUnknownError)
-        assert "unparsable squeue output" in str(error)
+        assert fake_cluster.submitted == ["100", "101"]
+        assert results["train"].status == JobStatus.COMPLETED
 
     def test_rejected_submission_is_retried(
         self,
@@ -657,22 +688,10 @@ class TestMonitorFailureIsNotResubmitted:
             return submit(script_content, **kwargs)
 
         monkeypatch.setattr(fake_cluster, "submit", reject_first)
-        job = Job(
-            name="train",
-            command=["echo"],
-            log_dir=str(tmp_path / "logs"),
-            work_dir=str(tmp_path),
-            retry=2,
-            retry_delay=0,
-        )
         pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
-        from srunx.domain import Workflow
-        from srunx.runtime.workflow.runner import WorkflowRunner
 
         try:
-            results = WorkflowRunner(
-                Workflow(name="wf", jobs=[job]), executor_factory=pool.lease
-            ).run()
+            results = self._runner(self._job(tmp_path, retry=2), pool).run()
         finally:
             pool.close()
 

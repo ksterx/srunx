@@ -220,8 +220,10 @@ def query_slurm_job_state(
             logger.error(f"Invalid job_id format: {job_id!r}")
             return "ERROR"
 
+        # ``State%30``: the default 10-character column cuts longer states
+        # (``OUT_OF_ME+``) so callers would never see the job end (#291).
         sacct_cmd = (
-            f"sacct -j {job_id} --format=JobID,State --noheader | "
+            f"sacct -j {job_id} --format=JobID,State%30 --noheader | "
             "grep -E '^[0-9]+' | head -1"
         )
         stdout, _, exit_code = execute(sacct_cmd)
