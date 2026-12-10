@@ -139,10 +139,15 @@ def test_tail_banner_says_job_history(capsys):
     from typer.testing import CliRunner
 
     from srunx.cli.main import app
+    from srunx.slurm.protocols import LogChunk
 
     TestClusterForJob()._record(22, "local")
-    with patch("srunx.slurm.local.Slurm") as slurm_cls:
+    # ``srunx tail`` reads through the transport's job ops (#272).
+    with patch("srunx.transport.registry.Slurm") as slurm_cls:
         slurm_cls.return_value = MagicMock()
+        slurm_cls.return_value.tail_log_incremental.return_value = LogChunk(
+            stdout="", stderr="", stdout_offset=0, stderr_offset=0
+        )
         result = CliRunner().invoke(app, ["tail", "22"])
     assert result.exit_code == 0, result.output
     assert "via job history" in result.stderr

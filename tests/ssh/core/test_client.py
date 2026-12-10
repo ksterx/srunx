@@ -4,8 +4,8 @@ After the facade-deduplication refactor, the only public API ``client.py``
 exposes is the lifecycle (``connect`` / ``disconnect`` / ``__enter__`` /
 ``__exit__`` / ``test_connection``) plus :meth:`sync_project`. Tests for
 component methods live alongside their components — see
-``test_slurm.py``, ``test_file_manager.py``, ``test_log_reader.py``,
-``test_connection.py``.
+``test_slurm.py``, ``test_file_manager.py``, ``test_connection.py``. Job logs
+are read by ``srunx.slurm.logs`` (``tests/slurm/test_logs.py``).
 """
 
 from unittest.mock import MagicMock, patch
@@ -52,12 +52,10 @@ class TestInit:
         client = SSHSlurmClient(hostname="t", username="u")
         # Same connection threaded into every component → mocks at
         # ``client.connection.execute_command`` propagate through
-        # files / slurm / logs.
+        # files / slurm.
         assert client.files._conn is client.connection
         assert client.slurm._conn is client.connection
         assert client.slurm._files is client.files
-        assert client.logs._conn is client.connection
-        assert client.logs._slurm is client.slurm
 
 
 class TestContextManager:

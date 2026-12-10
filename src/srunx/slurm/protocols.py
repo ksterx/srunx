@@ -52,6 +52,9 @@ class LogChunk(BaseModel):
     stderr: str
     stdout_offset: int = Field(ge=0)
     stderr_offset: int = Field(ge=0)
+    # A log was shorter than its offset (rewritten, e.g. by a requeued job),
+    # so it was read again from the start, as ``tail -f`` does.
+    restarted: bool = False
 
 
 @runtime_checkable
@@ -200,6 +203,7 @@ class JobOperations(Protocol):
         stdout_offset: int = 0,
         stderr_offset: int = 0,
         last_n: int | None = None,
+        job_name: str | None = None,
     ) -> LogChunk:
         """Return new log content since *stdout_offset* / *stderr_offset*.
 
@@ -215,6 +219,10 @@ class JobOperations(Protocol):
         to this point"). The SSH implementation uses this to avoid
         downloading a multi-GB log on startup when the user only asked
         for the last N lines.
+
+        ``job_name`` helps the filename-pattern fallback. Both built-in
+        implementations find the log through :mod:`srunx.slurm.logs` and
+        raise its ``LogNotFoundError`` / ``LogUnreadableError``.
         """
         ...
 

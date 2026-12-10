@@ -6,7 +6,6 @@ import pytest
 
 from srunx.ssh.core.connection import SSHConnection
 from srunx.ssh.core.file_manager import RemoteFileManager
-from srunx.ssh.core.log_reader import RemoteLogReader
 from srunx.ssh.core.slurm import SlurmRemoteClient
 from srunx.ssh.core.utils import detect_project_root, quote_shell_path, sanitize_job_id
 
@@ -174,14 +173,3 @@ class TestSlurmRemoteClient:
         # If the helper touched execute_slurm_command it would raise since
         # we never stubbed it — asserting "ERROR" confirms the regex guard.
         assert slurm.get_job_status("not; an id") == "ERROR"
-
-
-class TestRemoteLogReader:
-    """Test RemoteLogReader standalone instantiation."""
-
-    def test_init(self):
-        conn = MagicMock(spec=SSHConnection)
-        slurm = MagicMock(spec=SlurmRemoteClient)
-        reader = RemoteLogReader(conn, slurm)
-        assert reader._conn is conn
-        assert reader._slurm is slurm
