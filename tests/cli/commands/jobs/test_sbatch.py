@@ -813,6 +813,36 @@ class TestServiceErrorsMapToCliExits:
             in result.output
         )
 
+    def test_local_sbatch_that_lost_its_answer_exits_1_with_a_message(
+        self, runner, monkeypatch
+    ):
+        """#292: the local cluster's sbatch timed out after sending the job."""
+        sbatch_calls: list[list[str]] = []
+
+        def fake_run(argv, *a, **kw):
+            sbatch_calls.append(list(argv))
+            res = MagicMock()
+            res.stdout = ""
+            res.stderr = (
+                "sbatch: error: Batch job submission failed: Socket timed out "
+                "on send/recv operation\n"
+            )
+            res.returncode = 1
+            return res
+
+        monkeypatch.setattr("srunx.slurm.clients.local.subprocess.run", fake_run)
+        result = runner.invoke(app, ["sbatch", "--wrap", "echo hi"])
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)
+        assert len(sbatch_calls) == 1 and "--parsable" in sbatch_calls[0]
+        assert "Error: " in result.output
+        assert "Socket timed out" in result.output
+        assert (
+            "a job may exist; check `srunx squeue` before submitting again"
+            in result.output
+        )
+
     def test_unapproved_sync_target_exits_2(self, runner, tmp_path):
         from srunx.sync.approval import SyncNotApprovedError
 

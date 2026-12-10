@@ -10,6 +10,8 @@ inspect the argv and the ``env=`` mapping.
 from __future__ import annotations
 
 import os
+import subprocess
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1171,3 +1173,216 @@ class TestRunLocalArgv:
         assert os.environ["SQUEUE_PARTITION"] == "cpu"
         out, _, _ = run_local_argv(["env"])
         assert "SQUEUE_PARTITION=cpu" in out.splitlines()
+
+
+_TIMED_OUT = (
+    "sbatch: error: Batch job submission failed: Socket timed out on send/recv "
+    "operation"
+)
+_RETRYING = (
+    "sbatch: error: Slurm temporarily unable to accept job, sleeping and retrying."
+)
+_INVALID_PARTITION = (
+    "sbatch: error: Batch job submission failed: Invalid partition name specified"
+)
+_CONNECT_FAILURE = (
+    "sbatch: error: Batch job submission failed: Unable to contact slurm "
+    "controller (connect failure)"
+)
+
+
+def _sbatch_answers(
+    stdout: str = "", stderr: str = "", returncode: int = 0
+) -> tuple[list[list[str]], Any]:
+    """A ``subprocess.run`` stand-in whose ``sbatch`` answers as given.
+
+    Returns the list of sbatch argvs it was called with and the fake.
+    """
+    calls: list[list[str]] = []
+
+    def fake(argv: list[str], *_a: Any, **_kw: Any) -> MagicMock:
+        calls.append(list(argv))
+        return _completed(stdout, returncode, stderr)
+
+    return calls, fake
+
+
+def _submit_local(stdout: str, stderr: str, returncode: int, *, shell: bool = False):
+    job: Any
+    if shell:
+        job = ShellJob(name="s", script_path="/tmp/run.sh")
+        render = "srunx.slurm.clients.local.render_shell_job_script"
+    else:
+        job = Job(name="t", command=["echo"], log_dir="", work_dir="")
+        render = "srunx.slurm.clients.local.render_job_script"
+    _calls, fake = _sbatch_answers(stdout, stderr, returncode)
+    with (
+        patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake),
+        patch(render, return_value="/tmp/s"),
+    ):
+        return LocalClient().submit(job)
+
+
+class TestLocalSbatchAnswerRule:
+    """#292: the local route judges sbatch's answer like the SSH paths.
+
+    ``--parsable`` prints ``<id>`` or ``<id>;<cluster>``; a whole stdout line
+    of that form means the job exists. Without one, exit 1-127 is a refusal
+    (``CalledProcessError``, a caller may retry) unless the last ``sbatch:
+    error:`` line is a communication failure after the request may have
+    reached slurmctld. That, a signal, exit 128+ or exit 0 without an id may
+    hide a queued job: ``SbatchIndeterminateError``.
+    """
+
+    @pytest.mark.parametrize("shell", [False, True], ids=["job", "shell-job"])
+    @pytest.mark.parametrize(
+        ("out", "err", "rc"),
+        [
+            ("123\n", "", 0),
+            ("123;east\n", "", 0),
+            ("123\r\n", "", 0),
+            ("123\n", "", 1),
+            ("123;east\n", _TIMED_OUT, 1),
+            ("123\n", "", 137),
+            ("123\n", "", -9),
+            ("123\n123;east\n", "", 0),
+        ],
+        ids=[
+            "ok",
+            "federation",
+            "crlf",
+            "exit-1",
+            "federation-timed-out",
+            "killed-after-accept",
+            "signal-after-accept",
+            "same-id-twice",
+        ],
+    )
+    def test_a_whole_job_id_line_means_the_job_exists(self, shell, out, err, rc):
+        with patch("srunx.slurm.clients.local.logger") as log:
+            job = _submit_local(out, err, rc, shell=shell)
+
+        assert job.job_id == "123"
+        if rc:
+            warning = str(log.warning.call_args)
+            assert str(rc) in warning and "123" in warning
+
+    @pytest.mark.parametrize("shell", [False, True], ids=["job", "shell-job"])
+    @pytest.mark.parametrize(
+        ("out", "err", "rc"),
+        [
+            ("", _TIMED_OUT, 1),
+            ("", f"{_RETRYING}\n{_TIMED_OUT}", 1),
+            (
+                "",
+                "sbatch: error: Batch job submission failed: Zero Bytes were "
+                "transmitted or received",
+                1,
+            ),
+            (
+                "",
+                "sbatch: error: Batch job submission failed: Unable to contact "
+                "slurm controller (receive failure)",
+                1,
+            ),
+            ("", "", -9),
+            ("", "Killed", 137),
+            ("", "", 0),
+            ("Submitted batch job 123\n", "", 0),
+            ("job 123\n", "", 0),
+            # a site wrapper printed another number: which line is the job?
+            ("50\n123\n", "", 0),
+            ("50\n123;east\n", "", 1),
+            ("123\n50\n", _INVALID_PARTITION, 1),
+        ],
+        ids=[
+            "timed-out",
+            "retrying-then-timed-out",
+            "zero-bytes",
+            "receive-failure",
+            "signal",
+            "killed",
+            "exit-0-empty",
+            "exit-0-not-parsable",
+            "exit-0-id-not-a-whole-line",
+            "two-ids",
+            "two-ids-exit-1",
+            "two-ids-rejected",
+        ],
+    )
+    def test_a_job_may_exist(self, shell, out, err, rc):
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        with pytest.raises(SbatchIndeterminateError, match="a job may exist"):
+            _submit_local(out, err, rc, shell=shell)
+
+    @pytest.mark.parametrize("shell", [False, True], ids=["job", "shell-job"])
+    @pytest.mark.parametrize(
+        ("out", "err", "rc"),
+        [
+            ("", _INVALID_PARTITION, 1),
+            ("", f"{_TIMED_OUT}\n{_INVALID_PARTITION}", 1),
+            ("", _CONNECT_FAILURE, 1),
+            (
+                "",
+                "sbatch: error: Batch job submission failed: Communication "
+                "connection failure",
+                1,
+            ),
+            ("", "123", 1),  # stderr, not stdout
+            ("job 123\n", "", 1),
+            ("", "", 1),
+        ],
+        ids=[
+            "invalid-partition",
+            "timed-out-then-rejected",
+            "connect-failure",
+            "connection-failure",
+            "id-on-stderr",
+            "id-not-a-whole-line",
+            "bare-exit-1",
+        ],
+    )
+    def test_a_refusal_is_a_called_process_error(self, shell, out, err, rc):
+        with pytest.raises(subprocess.CalledProcessError) as info:
+            _submit_local(out, err, rc, shell=shell)
+
+        assert info.value.returncode == rc
+        assert info.value.stderr == err
+        assert info.value.cmd[:2] == ["sbatch", "--parsable"]
+
+    @pytest.mark.parametrize("env_vars", [{}, {"FOO": "bar"}], ids=["plain", "env"])
+    def test_sbatch_that_cannot_start_submitted_nothing(self, env_vars):
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        job = Job(
+            name="t",
+            command=["echo"],
+            environment=JobEnvironment(env_vars=env_vars),
+            log_dir="",
+            work_dir="",
+        )
+        missing = FileNotFoundError(2, "No such file or directory", "sbatch")
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=missing),
+            patch("srunx.slurm.clients.local.render_job_script", return_value="/s"),
+            pytest.raises(FileNotFoundError) as info,
+        ):
+            LocalClient().submit(job)
+
+        assert not isinstance(info.value, SbatchIndeterminateError)
+
+    def test_failed_submission_is_not_recorded(self):
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        sink = MagicMock()
+        job = Job(name="t", command=["echo"], log_dir="", work_dir="")
+        _calls, fake = _sbatch_answers("", _TIMED_OUT, 1)
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake),
+            patch("srunx.slurm.clients.local.render_job_script", return_value="/s"),
+            pytest.raises(SbatchIndeterminateError),
+        ):
+            LocalClient(sink=sink).submit(job)
+
+        sink.on_submit.assert_not_called()

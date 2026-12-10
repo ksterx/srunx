@@ -319,6 +319,41 @@ class TestSubmitJobParity:
         assert "slurm not available" in result["error"]
         assert result["error_code"] == "internal_error"
 
+    @pytest.mark.parametrize(
+        ("stderr", "returncode", "may_exist"),
+        [
+            (
+                "sbatch: error: Batch job submission failed: Socket timed out on "
+                "send/recv operation",
+                1,
+                True,
+            ),
+            ("", -9, True),
+            (
+                "sbatch: error: Batch job submission failed: Invalid partition "
+                "name specified",
+                1,
+                False,
+            ),
+        ],
+        ids=["timed-out", "signal", "rejected"],
+    )
+    def test_local_sbatch_answer_sets_outcome_unknown(
+        self, monkeypatch, stderr, returncode, may_exist
+    ):
+        """#292: the real local client judges sbatch's answer."""
+        res = MagicMock()
+        res.stdout, res.stderr, res.returncode = "", stderr, returncode
+        monkeypatch.setattr(
+            "srunx.slurm.clients.local.subprocess.run", MagicMock(return_value=res)
+        )
+
+        result = _call(_local_rt(), command="echo hi")
+
+        assert result["success"] is False
+        assert result["error_code"] == "submit_failed"
+        assert result.get("outcome_unknown", False) is may_exist
+
 
 def _ssh_rt():
 
