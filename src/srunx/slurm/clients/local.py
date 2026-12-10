@@ -687,19 +687,20 @@ class LocalClient:
         from srunx.observability.storage.cli_helpers import recorded_array_ids
         from srunx.slurm.array_state import resolve_queue_by_ids
         from srunx.slurm.parsing import (
-            FULL_ARRAY_ENV,
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
             is_invalid_job_id_error,
             parse_sacct_status_rows,
             parse_squeue_status_rows,
+            query_env,
         )
 
         if not job_ids:
             return {}
 
         ids = [normalize_job_id(j) for j in job_ids]
-        query_env = {**os.environ, **FULL_ARRAY_ENV}
+        # Full array expressions; no inherited SQUEUE_* / SACCT_* filters.
+        env = query_env(os.environ)
         unreadable: set[str] = set()
 
         # --- squeue: active (PENDING / RUNNING / etc.) ---
@@ -715,7 +716,7 @@ class LocalClient:
         squeue_res: subprocess.CompletedProcess[str] | None
         try:
             squeue_res = subprocess.run(
-                squeue_cmd, capture_output=True, text=True, check=False, env=query_env
+                squeue_cmd, capture_output=True, text=True, check=False, env=env
             )
         except FileNotFoundError as exc:
             squeue_res = None
@@ -753,7 +754,7 @@ class LocalClient:
                     capture_output=True,
                     text=True,
                     check=False,
-                    env=query_env,
+                    env=env,
                 )
             except FileNotFoundError:
                 accounting_down.append("sacct not found")

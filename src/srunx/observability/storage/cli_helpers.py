@@ -234,8 +234,8 @@ def record_refreshed_states(
     Inside one ``BEGIN IMMEDIATE`` transaction each row is re-read and written
     only when its status still equals the one it was read with and is not
     terminal (compare-and-set). Otherwise another observer (the poller, a CLI
-    monitor) wrote after the read, its value may be newer than this ``sacct``
-    answer, and it is kept.
+    monitor) wrote after the read, its value may be newer than this answer,
+    and it is kept.
 
     A job with an open watch is not written at all: the ActiveWatchPoller
     owns it. A status stored here without a transition would be put back by
@@ -258,7 +258,6 @@ def record_refreshed_states(
     """
     try:
         from srunx.domain.job_ids import normalize_job_id
-        from srunx.observability.history_refresh import TERMINAL_STATES
         from srunx.observability.storage.connection import (
             initialized_connection,
             transaction,
@@ -268,6 +267,7 @@ def record_refreshed_states(
         )
         from srunx.observability.storage.repositories.jobs import JobRepository
         from srunx.observability.storage.repositories.watches import WatchRepository
+        from srunx.slurm.array_state import TERMINAL_STATES
 
         kept: dict[str, dict[str, Any]] = {}
         with initialized_connection() as conn:

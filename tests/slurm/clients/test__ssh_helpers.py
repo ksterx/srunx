@@ -76,6 +76,21 @@ class TestRunSlurmCmd:
             "squeue --jobs 1", job_env_vars={"SLURM_BITSTR_LEN": "0"}, timeout=None
         )
 
+    def test_unset_prefixes_go_to_the_environment_setup(self) -> None:
+        client = fake_client(stdout="ok\n")
+        _run_slurm_cmd(
+            client,
+            "squeue --jobs 1",
+            env={"SLURM_BITSTR_LEN": "0"},
+            unset_env_prefixes=("SQUEUE_", "SACCT_"),
+        )
+        client._client.slurm.execute_slurm_command.assert_called_once_with(
+            "squeue --jobs 1",
+            job_env_vars={"SLURM_BITSTR_LEN": "0"},
+            unset_env_prefixes=("SQUEUE_", "SACCT_"),
+            timeout=None,
+        )
+
     def test_without_env_the_command_is_sent_alone(self) -> None:
         client = fake_client(stdout="ok\n")
         _run_slurm_cmd(client, "squeue --jobs 1")

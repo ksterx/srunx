@@ -75,6 +75,7 @@ from srunx.observability.storage.repositories.workflow_run_jobs import (
 )
 from srunx.observability.storage.repositories.workflow_runs import WorkflowRunRepository
 from srunx.runtime.sweep.state_service import WorkflowRunStateService
+from srunx.slurm.array_state import PENDING_STATES, TERMINAL_STATES
 from srunx.slurm.protocols import Client, JobSnapshot
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
@@ -680,7 +681,11 @@ class ActiveWatchPoller:
         1. Any child CANCELLED → ``cancelled``.
         2. Any child in ``{FAILED, TIMEOUT, NODE_FAIL}`` → ``failed``.
         3. All children observed and COMPLETED → ``completed``.
-        4. Any child RUNNING → ``running``.
+        4. Any child started and not finished → ``running``: any state but
+           ``UNKNOWN``, the waiting ones (``PENDING`` / ``REQUEUED`` / ...)
+           and the terminal ones, so ``COMPLETING`` / ``CONFIGURING`` /
+           ``SUSPENDED`` / ``STAGE_OUT`` (stored from ``squeue`` by a
+           ``srunx history`` refresh, #285) keep a run running.
         5. Otherwise → ``pending``.
 
         Memberships whose SLURM ``job_id`` is still ``NULL`` (jobs
@@ -725,8 +730,14 @@ class ActiveWatchPoller:
         if all(s == "COMPLETED" for s in child_statuses):
             return "completed"
 
-        # Rule 4 — any RUNNING child.
-        if any(s == "RUNNING" for s in child_statuses):
+        # Rule 4 — any child started and not finished.
+        if any(
+            s is not None
+            and s != "UNKNOWN"
+            and s not in PENDING_STATES
+            and s not in TERMINAL_STATES
+            for s in child_statuses
+        ):
             return "running"
 
         return "pending"
