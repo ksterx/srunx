@@ -82,11 +82,17 @@ def cluster(tmp_path: Path, real_subprocess: None):
         pytest.skip("bash not installed")
 
     def make(
-        profile: str, *, login: Sequence[str] = (), failing_setup: bool = False
+        profile: str,
+        *,
+        login: Sequence[str] = (),
+        failing_setup: bool = False,
+        bash_profile: str = "",
     ) -> Cluster:
         home = tmp_path / "home"
         home.mkdir()
         (home / ".bashrc").write_text(profile)
+        if bash_profile:
+            (home / ".bash_profile").write_text(bash_profile)
         slurm_bin = tmp_path / "slurm-bin"
         slurm_bin.mkdir()
         log = tmp_path / "scancel.log"
@@ -157,7 +163,8 @@ class TestProfileVariables:
         assert "esac; done && { export PATH=" in inner
         assert ' || true; } && case "${SLURM_CLUSTERS-}"' in inner
         assert (
-            "esac && { scancel -v 5; printf 'srunx-scancel-exit=%s\\n' \"$?\"; }"
+            "esac && { printf '\\n' >&2; scancel -v 5; "
+            "printf '\\nsrunx-scancel-exit=%s\\n' \"$?\"; }"
         ) in inner
         # One line without a history event, for csh / tcsh login shells.
         assert "\n" not in sent
@@ -175,6 +182,45 @@ class TestProfileVariables:
 
     def test_several_slurm_clusters_are_still_refused(self, cluster: Any) -> None:
         c = cluster("export SLURM_CLUSTERS=a,b\n")
+
+        with pytest.raises(AmbiguousClustersError):
+            c.adapter.cancel_many(["5"])
+        assert c.runs() == []
+
+
+class TestProfileOutputWithoutNewline:
+    """A login profile may leave its last line unfinished; srunx's markers and
+    scancel's own lines still each start a line, so they are read."""
+
+    def test_cancel_is_confirmed(self, cluster: Any) -> None:
+        c = cluster("printf motd\n")
+
+        result = c.adapter.cancel_many(["5"])
+
+        assert result.outcomes == [CancelOutcome("5", "cancelled")]
+        assert result.completed is True
+
+    def test_unfinished_stderr_line_does_not_hide_scancel_lines(
+        self, cluster: Any
+    ) -> None:
+        """``bash -l`` reads ``.bash_profile`` itself with stderr open (srunx's
+        own ``source`` of the login files discards their stderr)."""
+        c = cluster("", login=["/bin/bash", "-c"], bash_profile="printf warn >&2\n")
+
+        result = c.adapter.cancel_many(["5"])
+
+        assert result.outcomes == [CancelOutcome("5", "cancelled")]
+
+    def test_filter_cancel_reads_the_uid(self, cluster: Any) -> None:
+        c = cluster("printf motd\n")
+
+        result = c.adapter.cancel_many([], name="train")
+
+        assert terminated_job_ids(result.stderr) == ["41"]
+        assert c.runs() == [f"run -v --name=train --user={os.getuid()}"]
+
+    def test_several_slurm_clusters_are_refused(self, cluster: Any) -> None:
+        c = cluster("printf motd\nexport SLURM_CLUSTERS=a,b\n")
 
         with pytest.raises(AmbiguousClustersError):
             c.adapter.cancel_many(["5"])

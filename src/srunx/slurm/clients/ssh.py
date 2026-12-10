@@ -758,8 +758,9 @@ class SlurmSSHClient:
         Variables named with one of ``unset_env_prefixes`` are unset after the
         login files, before *cmd*; one that cannot be unset (read-only) ends
         the command with exit 1 before *cmd* runs. The environment setup, that
-        loop and *cmd* are joined with ``&&``, so a failed setup step stops
-        *cmd* too.
+        loop and *cmd* are joined with ``&&``, so a failed setup step stops the
+        first command of *cmd*; a *cmd* chaining its own steps with ``;``
+        should group them (``{ a; b; }``) to have all of them stopped.
 
         Raises:
             TransportError: The command could not be run (connection lost,

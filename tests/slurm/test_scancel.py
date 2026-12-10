@@ -15,6 +15,7 @@ import pytest
 from srunx.slurm.scancel import (
     SCANCEL_CLUSTERS_CHECK,
     SCANCEL_ENV_PREFIXES,
+    UID_COMMAND,
     CancelOutcome,
     classify_scancel,
     kill_errors,
@@ -282,13 +283,23 @@ class TestRemoteShell:
 
     def test_one_cluster_reaches_scancel(self, tmp_path, real_subprocess) -> None:
         proc = self._run(tmp_path, SLURM_CLUSTERS="gpu", SCANCEL_NAME="x")
-        assert proc.stderr == "clusters=gpu name=unset\n"
+        assert proc.stderr == "\nclusters=gpu name=unset\n"
         assert parse_scancel_exit(proc.stdout) == 0
         assert parse_scancel_refusal(proc.stdout) is None
 
     def test_empty_cluster_variable_is_unset(self, tmp_path, real_subprocess) -> None:
         proc = self._run(tmp_path, SLURM_CLUSTERS="")
-        assert proc.stderr == "clusters=unset name=unset\n"
+        assert proc.stderr == "\nclusters=unset name=unset\n"
+
+    def test_unfinished_profile_lines_do_not_hide_the_markers(
+        self, tmp_path, real_subprocess
+    ) -> None:
+        """Each marker and scancel's first line start a line of their own."""
+        proc = self._run(tmp_path, "printf motd; printf warn >&2; ")
+        assert proc.stderr.splitlines()[-1] == "clusters=unset name=unset"
+        assert parse_scancel_exit(proc.stdout) == 0
+        refused = self._run(tmp_path, "printf motd; ", SLURM_CLUSTERS="a,b")
+        assert parse_scancel_refusal(refused.stdout) == "SLURM_CLUSTERS"
 
     @pytest.mark.parametrize("value", ["a,b", "all", "ALL"])
     def test_several_clusters_stop_before_scancel(
@@ -329,8 +340,8 @@ class TestScancelExitMarker:
         """#300: the marker follows scancel inside one group, and the group
         runs only when everything before it succeeded."""
         assert remote_scancel_command(["scancel", "-v", "1_[1-3]"]) == (
-            SCANCEL_CLUSTERS_CHECK
-            + " && { scancel -v '1_[1-3]'; printf 'srunx-scancel-exit=%s\\n' \"$?\"; }"
+            SCANCEL_CLUSTERS_CHECK + " && { printf '\\n' >&2; scancel -v '1_[1-3]'; "
+            "printf '\\nsrunx-scancel-exit=%s\\n' \"$?\"; }"
         )
 
     def test_failed_step_before_it_prints_no_marker(
@@ -377,6 +388,19 @@ class TestScancelExitMarker:
 
 
 class TestParseUid:
+    def test_marker_starts_its_own_line_in_bash(self, real_subprocess) -> None:
+        """A login profile may leave its last line unfinished (#300 review)."""
+        import os
+        import subprocess
+
+        proc = subprocess.run(
+            ["bash", "-c", "printf motd; " + UID_COMMAND],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert parse_uid(proc.stdout) == str(os.getuid())
+
     def test_marker_line_among_profile_output(self) -> None:
         out = "Welcome!\n42\nsrunx-uid=1001\nbye\n"
         assert parse_uid(out) == "1001"

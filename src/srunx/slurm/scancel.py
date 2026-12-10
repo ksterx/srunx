@@ -101,10 +101,12 @@ SCANCEL_ENV_PREFIXES: tuple[str, ...] = ("SCANCEL_",)
 # and exits instead of running scancel; an empty value that cannot be unset
 # makes the check fail, which stops the command (see
 # :func:`remote_scancel_command`).
+# Every marker srunx prints is preceded by a newline, so it starts a line of
+# its own even after a login file that left its last line unfinished.
 SCANCEL_REFUSED_MARKER = "srunx-scancel-refused"
 SCANCEL_CLUSTERS_CHECK = (
     'case "${SLURM_CLUSTERS-}" in '
-    f"*,*|[Aa][Ll][Ll]) printf '{SCANCEL_REFUSED_MARKER}=SLURM_CLUSTERS\\n'; "
+    f"*,*|[Aa][Ll][Ll]) printf '\\n{SCANCEL_REFUSED_MARKER}=SLURM_CLUSTERS\\n'; "
     "exit 0;; '') unset SLURM_CLUSTERS;; esac"
 )
 _REFUSED_LINE_RE = re.compile(rf"{SCANCEL_REFUSED_MARKER}=(\w+)")
@@ -112,7 +114,7 @@ SCANCEL_EXIT_MARKER = "srunx-scancel-exit"
 _EXIT_LINE_RE = re.compile(rf"{SCANCEL_EXIT_MARKER}=(\d+)")
 
 # ``id -u`` behind a marker: ``bash -l`` may print profile output to stdout.
-UID_COMMAND = "printf 'srunx-uid=%s\\n' \"$(id -u)\""
+UID_COMMAND = "printf '\\nsrunx-uid=%s\\n' \"$(id -u)\""
 _UID_LINE_RE = re.compile(r"srunx-uid=(\d+)")
 
 
@@ -234,10 +236,12 @@ def remote_scancel_command(argv: Sequence[str]) -> str:
     The steps are joined with ``&&`` and the marker is in one group with
     scancel, so a step that fails first (the check, or the setup and loop
     this command is chained to) runs neither: the marker means scancel ran.
+    A newline goes to stderr before scancel and to stdout before the marker,
+    so scancel's first line and the marker each start a line of their own.
     """
     return (
-        f"{SCANCEL_CLUSTERS_CHECK} && "
-        f"{{ {shlex.join(argv)}; printf '{SCANCEL_EXIT_MARKER}=%s\\n' \"$?\"; }}"
+        f"{SCANCEL_CLUSTERS_CHECK} && {{ printf '\\n' >&2; {shlex.join(argv)}; "
+        f"printf '\\n{SCANCEL_EXIT_MARKER}=%s\\n' \"$?\"; }}"
     )
 
 
