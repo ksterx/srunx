@@ -304,6 +304,13 @@ class TestCancelJobScancelVerdicts:
         assert resp.status_code == status
         assert "5" in resp.json()["detail"]
 
+    def test_read_only_scancel_variable_is_502(self, client: TestClient) -> None:
+        """#300: the remote shell stopped before scancel; nothing confirmed."""
+        resp, _ = self._delete(client, "5", "", "srunx-unset-failed=SCANCEL_STATE\n")
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert "scancel did not run: SCANCEL_STATE is read-only" in detail
+
     def test_unconfirmed_cancel_is_502(self, client: TestClient) -> None:
         # The remote shell died before printing the completion marker.
         resp, _ = self._delete(client, "5", "", "scancel: Terminating job 5\n")
