@@ -315,6 +315,8 @@ class TestDefaultSearchDirs:
         from srunx.slurm.logs import default_search_dirs
 
         monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        # Only the built-in list is under test, not where pytest was started.
+        monkeypatch.setattr("srunx.slurm.logs.os.getcwd", lambda: "/home/me/proj")
         paths = [d.path for d in default_search_dirs(transport)]
         assert not any(p == "/tmp" or p.startswith("/tmp/") for p in paths)
         assert "/var/log/slurm" not in paths
