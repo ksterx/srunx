@@ -46,7 +46,17 @@ SEVERITY: tuple[str, ...] = (
 
 TERMINAL_STATES: frozenset[str] = frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES
 PENDING_STATES: frozenset[str] = frozenset(
-    {"PENDING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}
+    {
+        "PENDING",
+        "REQUEUED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        # Requeued and held until released: SPECIAL_EXIT is set (typically
+        # by EpilogSlurmctld) after a particular exit code, RESV_DEL_HOLD
+        # when the job's reservation was deleted.
+        "SPECIAL_EXIT",
+        "RESV_DEL_HOLD",
+    }
 )
 """States of a job that waits to (re)start: squeue's ``%S`` is then an
 expected start time, and an array with only such rows is ``PENDING``."""

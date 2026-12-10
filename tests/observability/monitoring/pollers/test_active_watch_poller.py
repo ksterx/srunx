@@ -15,6 +15,7 @@ from pathlib import Path
 import anyio
 import pytest
 
+from srunx.domain import JobStatus
 from srunx.observability.monitoring.pollers.active_watch_poller import ActiveWatchPoller
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
 from srunx.observability.storage.repositories.endpoints import EndpointRepository
@@ -31,6 +32,7 @@ from srunx.observability.storage.repositories.workflow_run_jobs import (
     WorkflowRunJobRepository,
 )
 from srunx.observability.storage.repositories.workflow_runs import WorkflowRunRepository
+from srunx.slurm.array_state import TERMINAL_STATES
 from srunx.slurm.protocols import JobSnapshot
 
 # ---------------------------------------------------------------------------
@@ -542,7 +544,18 @@ class TestWorkflowAggregation:
             if e.kind == "workflow_run.status_changed"
         ] == []
 
-    @pytest.mark.parametrize("waiting", ["PENDING", "REQUEUED", "REQUEUE_HOLD"])
+    @pytest.mark.parametrize(
+        "waiting",
+        [
+            "PENDING",
+            "REQUEUED",
+            "REQUEUE_HOLD",
+            "REQUEUE_FED",
+            # Held jobs that wait to be released (#298).
+            "SPECIAL_EXIT",
+            "RESV_DEL_HOLD",
+        ],
+    )
     def test_waiting_children_keep_run_pending(
         self,
         tmp_srunx_db: tuple[sqlite3.Connection, Path],
@@ -571,6 +584,134 @@ class TestWorkflowAggregation:
         run = WorkflowRunRepository(conn).get(run_id)
         assert run is not None
         assert run.status == "pending"
+
+    @pytest.mark.parametrize(
+        "end_state",
+        [
+            "FAILED",
+            "TIMEOUT",
+            "NODE_FAIL",
+            "OUT_OF_MEMORY",
+            "PREEMPTED",
+            "BOOT_FAIL",
+            "DEADLINE",
+        ],
+    )
+    def test_failed_end_state_fails_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """Every end state but COMPLETED / CANCELLED is a failure (#298), also
+        while a sibling still waits."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"801": end_state, "802": "PENDING"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status == "failed"
+        assert run.completed_at is not None
+
+    @pytest.mark.parametrize("end_state", sorted(TERMINAL_STATES))
+    def test_every_end_state_srunx_knows_ends_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """An end state added to ``SEVERITY`` / ``SLURM_TERMINAL_JOB_STATES``
+        later is classified too: a run never stays pending on one."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"811": end_state, "812": "COMPLETED"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        expected = {"COMPLETED": "completed", "CANCELLED": "cancelled"}
+        assert run.status == expected.get(end_state, "failed")
+
+    @pytest.mark.parametrize("status", list(JobStatus))
+    def test_every_job_status_is_classified(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        status: JobStatus,
+    ) -> None:
+        """The values the workflow runner and the CLI monitor store. A
+        JobStatus added later fails here until it is given a run status."""
+        expected = {
+            JobStatus.UNKNOWN: "pending",
+            JobStatus.PENDING: "pending",
+            JobStatus.RUNNING: "running",
+            JobStatus.COMPLETED: "completed",
+            JobStatus.FAILED: "failed",
+            JobStatus.CANCELLED: "cancelled",
+            JobStatus.TIMEOUT: "failed",
+        }[status]
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"821": status.value, "822": "COMPLETED"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status == expected
+
+    @pytest.mark.parametrize(
+        "unfinished",
+        [
+            "UNKNOWN",
+            "PENDING",
+            "RUNNING",
+            "COMPLETING",
+            "CONFIGURING",
+            "SUSPENDED",
+            "STAGE_OUT",
+            "REQUEUED",
+            "REQUEUE_HOLD",
+            "REQUEUE_FED",
+            "SPECIAL_EXIT",
+            "RESV_DEL_HOLD",
+            # A federation sibling runs the job on another cluster.
+            "REVOKED",
+        ],
+    )
+    def test_unfinished_child_never_ends_the_run(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        unfinished: str,
+    ) -> None:
+        """States in which the job may still run (again) are no failure."""
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"831": unfinished, "832": "COMPLETED"})
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status in {"pending", "running"}
+        assert run.completed_at is None
+
+
+def _seed_run(conn: sqlite3.Connection, children: dict[str, str]) -> int:
+    """A pending web run with a watch, its children stored with the given
+    statuses (job id -> status)."""
+    run_id = WorkflowRunRepository(conn).create(
+        workflow_name="pipeline",
+        yaml_path=None,
+        args=None,
+        triggered_by="web",
+    )
+    for job_id, status in children.items():
+        _seed_job(conn, job_id, status=status)
+        WorkflowRunJobRepository(conn).create(
+            workflow_run_id=run_id, job_name=f"job_{job_id}", job_id=job_id
+        )
+    WatchRepository(conn).create(
+        kind="workflow_run", target_ref=f"workflow_run:{run_id}"
+    )
+    return run_id
 
 
 # ---------------------------------------------------------------------------
