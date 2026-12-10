@@ -244,7 +244,9 @@ class SSHConnection:
                 e = ConnectionError(
                     f"{type(e).__name__}: {e}; ProxyCommand stderr:\n{proxy_stderr}"
                 )
-            self.logger.error(f"Failed to connect to {self._target()}: {e}")
+            # Debug only: a monitored job reconnects on every poll while the
+            # cluster is unreachable. Callers report ``_last_error``.
+            self.logger.debug(f"Failed to connect to {self._target()}: {e}")
             self._last_error = e
             return False
 

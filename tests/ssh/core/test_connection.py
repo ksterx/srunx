@@ -141,6 +141,21 @@ class TestConnectTimeout:
         assert conn.ssh_client is None
         fake.close.assert_called_once()
 
+    def test_failed_connect_is_logged_at_debug_only(self):
+        """Every poll of a monitored job reconnects during an outage, so an
+        ERROR here repeated every few seconds; callers report ``_last_error``."""
+        conn = SSHConnection(hostname="h", username="u", connect_timeout=2)
+        conn.logger = Mock()
+        fake = MagicMock()
+        fake.connect.side_effect = TimeoutError("timed out")
+
+        with patch("srunx.ssh.core.connection.paramiko.SSHClient", return_value=fake):
+            assert conn.connect() is False
+
+        conn.logger.error.assert_not_called()
+        conn.logger.warning.assert_not_called()
+        assert "timed out after 2 s" in str(conn.logger.debug.call_args)
+
     def test_other_connect_errors_are_not_called_timeouts(self):
         conn = SSHConnection(hostname="h", username="u", connect_timeout=30)
         fake = MagicMock()

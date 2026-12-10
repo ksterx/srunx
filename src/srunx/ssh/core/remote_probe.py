@@ -26,7 +26,11 @@ def probe_remote_env(cluster: str) -> RemoteEnv | None:
         return None
     conn = SSHConnection(**connection_params(profile))
     if not conn.connect():
-        logger.warning(f"Could not connect to cluster '{cluster}' to probe $HOME")
+        cause = conn._last_error
+        reason = f"{type(cause).__name__}: {cause}" if cause else "unknown error"
+        logger.warning(
+            "Could not connect to cluster {!r} to probe $HOME: {}", cluster, reason
+        )
         return None
     try:
         stdout, _stderr, code = conn.execute_command(probe_command())
