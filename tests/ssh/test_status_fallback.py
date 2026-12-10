@@ -86,7 +86,8 @@ def _stub_exec(responses: list[tuple[str, str, int]]):
     """Return an `execute_slurm_command` stub that pops responses in order."""
     idx = {"i": 0}
 
-    def _exec(cmd: str) -> tuple[str, str, int]:
+    def _exec(cmd: str, **_kwargs: object) -> tuple[str, str, int]:
+        # ``get_job_status`` passes ``unset_env_prefixes`` (#291).
         i = idx["i"]
         idx["i"] += 1
         assert i < len(responses), f"unexpected call #{i}: {cmd!r}"

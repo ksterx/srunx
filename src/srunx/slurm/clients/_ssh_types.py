@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from srunx.common.exceptions import JobOutcomeUnknownError
 from srunx.common.logging import get_logger
 from srunx.ssh.core.config import MountConfig
 from srunx.ssh.core.ssh_config import KeyFilename
@@ -17,14 +18,14 @@ from srunx.ssh.core.ssh_config import KeyFilename
 logger = get_logger(__name__)
 
 
-class SSHMonitorTimeoutError(RuntimeError):
+class SSHMonitorTimeoutError(JobOutcomeUnknownError):
     """Raised when ``_monitor_until_terminal`` exceeds its timeout.
 
-    Subclass of ``RuntimeError`` so the sweep orchestrator's existing
-    broad-except cell-failure handler still catches it — the typed
-    subclass just lets targeted callers (e.g. tests, future UI status
-    reporting) distinguish timeout from a genuine SLURM-state-derived
-    failure without widening the exception surface.
+    The job is still on the cluster, so this is a
+    :class:`~srunx.common.exceptions.JobOutcomeUnknownError` (``job_id``
+    names it): the workflow runner fails the job without resubmitting it
+    (#291). Still a ``RuntimeError``, so the sweep orchestrator's
+    broad-except cell-failure handler catches it.
     """
 
 

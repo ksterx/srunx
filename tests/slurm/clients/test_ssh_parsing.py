@@ -1309,7 +1309,10 @@ class TestFullArrayExpressionsOverSsh:
         sent = self._sent_commands(monkeypatch, "/opt/slurm/bin")
         for binary in ("squeue", "sacct"):
             (cmd,) = [c for c in sent if f"/{binary} --jobs 123 " in c]
-            unset = cmd.index('case $v in SQUEUE_*|SACCT_*) unset "$v" || exit 1;;')
+            unset = cmd.index(
+                'case $v in SQUEUE_*|SACCT_*) unset "$v" || '
+                '{ echo "srunx-unset-failed=$v" >&2; exit 1; } ;;'
+            )
             assert cmd.index("source ~/.bashrc") < unset
             assert unset < cmd.index(f"/opt/slurm/bin/{binary} --jobs 123 ")
 

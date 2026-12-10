@@ -587,6 +587,37 @@ A job that is already running is not resubmitted when the cluster stops
 answering: the workflow keeps polling its state until the cluster answers
 again.
 
+To limit how long a workflow or sweep on an SSH cluster waits for one job, set
+the environment variable `SRUNX_SSH_MONITOR_TIMEOUT` to a number of seconds
+(unset, empty or `0` means no limit). When a job reaches the limit, or srunx
+stops reading its state for another reason, the job may still be running, so
+the workflow fails that job without retrying it, even when the job has
+`retry: N`. srunx does not cancel it either. The error names the job id and
+its cluster: check it with `srunx squeue --cluster <cluster> -j <id>` and
+cancel it with `srunx scancel --cluster <cluster> <id>` before you run the
+workflow again. Without `--cluster` these commands ask your default cluster,
+not the one the workflow ran on.
+
+A job that ends in a failure state srunx has no status of its own for
+(`NODE_FAIL`, `OUT_OF_MEMORY`, `PREEMPTED`, `BOOT_FAIL`, `DEADLINE`) counts as
+failed and is retried like any failed job. Slurm can requeue a `PREEMPTED`,
+`NODE_FAIL` or `BOOT_FAIL` job under the same id, so for these srunx first asks
+`squeue` whether the job (or, for an array, any of its tasks) is queued again;
+if it is, srunx keeps waiting for it instead of submitting a second copy. srunx
+treats the job as ended only when `squeue` lists every row as ended, or no
+longer holds the job (`Invalid job id`; for an array task such as `123_4`,
+also no row at all). When `squeue` does not answer, returns no row for a plain
+job id, or `SLURM_CLUSTERS` names several clusters (or `all`) so its rows may
+belong to another cluster's job, srunx keeps waiting too, and warns at most
+every 5 minutes; `SRUNX_SSH_MONITOR_TIMEOUT` limits that wait.
+
+srunx removes inherited `SQUEUE_*` and `SACCT_*` variables before it asks for
+a job's state, because they filter what `squeue` and `sacct` print. If your
+login files make one of them read-only, srunx cannot ask at all: the workflow
+then stops watching the job right away and fails it without resubmitting it,
+with an error that names the job id, the cluster and the variable. Remove the
+`readonly` setting from your login files.
+
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.
 Without it, the cluster is chosen in this order:

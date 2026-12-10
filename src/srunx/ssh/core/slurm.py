@@ -15,12 +15,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from srunx.common.exceptions import (
+    QueryEnvironmentError,
     SbatchIndeterminateError,
     SbatchRejectedError,
     SbatchSubmitError,
 )
 from srunx.common.logging import get_logger
 from srunx.common.sbatch_answer import judge_sbatch_answer
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 
 if TYPE_CHECKING:
     from loguru._logger import Logger
@@ -43,11 +45,21 @@ _MARKER_RE = re.compile(r"[0-9A-Za-z]+")
 _ENV_PREFIX_RE = re.compile(r"[A-Z][A-Z0-9]*_")
 
 
+# Printed on stderr by the loop of :func:`unset_env_command` for a variable
+# it cannot unset, as ``srunx-unset-failed=<NAME>`` on a line of its own.
+UNSET_FAILED_MARKER = "srunx-unset-failed"
+_UNSET_FAILED_RE = re.compile(
+    rf"^{UNSET_FAILED_MARKER}=([A-Za-z_][A-Za-z0-9_]*)$", re.MULTILINE
+)
+
+
 def unset_env_command(prefixes: Sequence[str]) -> str:
     """Bash loop unsetting every exported variable named ``<prefix>...``.
 
     A variable that cannot be unset (read-only) ends the shell with exit 1,
-    so the command after it never runs with the variable still set.
+    so the command after it never runs with the variable still set. It
+    first prints :data:`UNSET_FAILED_MARKER` with the variable's name on
+    stderr, so a caller can tell that from the command's own failure.
     """
     for prefix in prefixes:
         if not _ENV_PREFIX_RE.fullmatch(prefix):
@@ -57,7 +69,8 @@ def unset_env_command(prefixes: Sequence[str]) -> str:
             )
     patterns = "|".join(f"{prefix}*" for prefix in prefixes)
     return (
-        f'for v in $(compgen -e); do case $v in {patterns}) unset "$v" || exit 1;; '
+        f"for v in $(compgen -e); do case $v in {patterns}) "
+        f'unset "$v" || {{ echo "{UNSET_FAILED_MARKER}=$v" >&2; exit 1; }} ;; '
         "esac; done"
     )
 
@@ -901,8 +914,32 @@ class SlurmRemoteClient:
     # ------------------------------------------------------------------
 
     def get_job_status(self, job_id: str) -> str:
-        """Get job status using SLURM commands (sacct -> squeue -> scontrol)."""
-        return query_slurm_job_state(job_id, self.execute_slurm_command, self.logger)
+        """Get job status using SLURM commands (sacct -> squeue -> scontrol).
+
+        Every step runs without inherited ``SQUEUE_*`` / ``SACCT_*``
+        variables: a login profile's ``SQUEUE_STATES`` would hide the job's
+        rows, and the requeue check would then call it ended (#291).
+
+        Raises:
+            QueryEnvironmentError: One of them is read-only in the login
+                environment, so no step could run.
+        """
+        return query_slurm_job_state(job_id, self._run_state_query, self.logger)
+
+    def _run_state_query(self, command: str) -> tuple[str, str, int]:
+        """One step of :meth:`get_job_status`, without ``SQUEUE_*`` /
+        ``SACCT_*``.
+
+        Raises:
+            QueryEnvironmentError: One of them is read-only, so the step did
+                not run; that is not "job not found".
+        """
+        stdout, stderr, exit_code = self.execute_slurm_command(
+            command, unset_env_prefixes=QUERY_ENV_PREFIXES
+        )
+        if exit_code != 0 and (failed := _UNSET_FAILED_RE.search(stderr)):
+            raise QueryEnvironmentError(failed.group(1))
+        return stdout, stderr, exit_code
 
     def monitor_job(
         self, job: SlurmJob, poll_interval: int = 10, timeout: int | None = None
