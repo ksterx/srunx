@@ -713,6 +713,25 @@ class TestUnsetChainInBash:
         assert done.returncode == 1
         assert "ran" not in done.stdout.splitlines()
 
+    def test_read_only_profile_variable_stops_before_the_answer_marker(
+        self, client, tmp_path, real_subprocess
+    ):
+        """#291 + #297: the unset loop's ``exit 1`` comes before the marker, so
+        ``queue_by_ids`` reads the call as "no answer", never as squeue's."""
+        from srunx.ssh.core.slurm import UNSET_FAILED_MARKER
+
+        marker = "0123456789abcdef"
+        done = self._run(
+            client,
+            tmp_path,
+            "export SQUEUE_STATES=PENDING\nreadonly SQUEUE_STATES\n",
+            begin_marker=marker,
+        )
+        assert done.returncode == 1
+        assert marker not in done.stdout.split("\n")
+        assert "ran" not in done.stdout.splitlines()
+        assert f"{UNSET_FAILED_MARKER}=SQUEUE_STATES" in done.stderr.splitlines()
+
     @pytest.mark.parametrize("banner", ["Welcome to dgx", "Welcome to dgx\\n"])
     def test_marker_line_separates_login_output_from_the_command(
         self, client, tmp_path, real_subprocess, banner
