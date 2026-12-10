@@ -14,7 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from srunx.cli.main import app
-from srunx.slurm.protocols import LogChunk
+from srunx.slurm.protocols import JobSnapshot, LogChunk
 
 
 @pytest.fixture
@@ -500,7 +500,7 @@ class TestFollowEnd:
             _chunk("", "", out_off=6, err_off=0),
             _chunk("last\n", "", out_off=11, err_off=0),
         ]
-        job_ops.status.return_value.status.value = "COMPLETED"
+        job_ops.queue_by_ids.return_value = {"12345": JobSnapshot(status="COMPLETED")}
         with (
             _patched(job_ops, "local"),
             patch("time.sleep", lambda _s: None),
@@ -510,14 +510,31 @@ class TestFollowEnd:
         # The bytes written just before the job ended are still printed.
         assert result.stdout == "first\nlast\n"
         assert "COMPLETED" in result.stderr
+        job_ops.queue_by_ids.assert_called_once_with(["12345"])
+        job_ops.status.assert_not_called()
+
+    def test_local_follow_asks_status_when_the_queue_has_no_answer(
+        self, runner: CliRunner
+    ) -> None:
+        from srunx.common.exceptions import JobNotFoundError
+
+        job_ops = MagicMock()
+        job_ops.tail_log_incremental.return_value = _chunk("", "", out_off=0, err_off=0)
+        job_ops.queue_by_ids.return_value = {}
+        job_ops.status.side_effect = JobNotFoundError("Job 12345 not found")
+        with _patched(job_ops, "local"), patch("time.sleep", lambda _s: None):
+            result = runner.invoke(app, _args("local", "--follow"))
+        assert result.exit_code == 0, result.output
+        assert "no longer known to SLURM" in result.stderr
         job_ops.status.assert_called_once_with("12345")
 
     def test_local_follow_uses_the_interval(self, runner: CliRunner) -> None:
         job_ops = MagicMock()
         job_ops.tail_log_incremental.return_value = _chunk("", "", out_off=0, err_off=0)
-        running, failed = MagicMock(), MagicMock()
-        running.status.value, failed.status.value = "RUNNING", "FAILED"
-        job_ops.status.side_effect = [running, failed]
+        job_ops.queue_by_ids.side_effect = [
+            {"12345": JobSnapshot(status="RUNNING")},
+            {"12345": JobSnapshot(status="FAILED")},
+        ]
         slept: list[float] = []
         with _patched(job_ops, "local"), patch("time.sleep", slept.append):
             result = runner.invoke(
@@ -531,12 +548,16 @@ class TestFollowEnd:
         self, runner: CliRunner, end_state: str
     ) -> None:
         """#298: the local client's ``status()`` answers UNKNOWN for end
-        states JobStatus has no member for; SLURM's own state still ends it."""
+        states JobStatus has no member for; SLURM's own state still ends it,
+        read once (squeue, then sacct) per check."""
         import subprocess
 
         from srunx.slurm.clients.local import LocalClient
 
+        commands: list[str] = []
+
         def cluster(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            commands.append(cmd[0])
             if cmd[0] == "squeue":
                 return subprocess.CompletedProcess(
                     cmd, 1, "", "slurm_load_jobs error: Invalid job id specified"
@@ -570,6 +591,7 @@ class TestFollowEnd:
         assert result.exit_code == 0, result.output
         assert f"finished: {end_state}" in result.stderr
         assert ticks == []
+        assert commands == ["squeue", "sacct"]
 
     def test_ssh_follow_does_not_stop_at_job_end(self, runner: CliRunner) -> None:
         job_ops = MagicMock()

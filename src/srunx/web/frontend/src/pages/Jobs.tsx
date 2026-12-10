@@ -29,13 +29,20 @@ const ALL_STATUSES: JobStatus[] = [
   "TIMEOUT",
 ];
 
-// Mirror of ``SLURM_TERMINAL_JOB_STATES`` in the backend — jobs in these
-// states are split into a "finished" bucket below the active ones.
-const TERMINAL_STATUSES: ReadonlySet<JobStatus> = new Set([
+// Mirror of ``SLURM_TERMINAL_JOB_STATES`` (``src/srunx/slurm/states.py``)
+// — jobs in these states are split into a "finished" bucket below the
+// active ones. The API sends SLURM's own state, so this is a set of
+// strings, wider than ``JobStatus``.
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   "COMPLETED",
   "FAILED",
   "CANCELLED",
   "TIMEOUT",
+  "NODE_FAIL",
+  "OUT_OF_MEMORY",
+  "PREEMPTED",
+  "BOOT_FAIL",
+  "DEADLINE",
 ]);
 
 type Toast =

@@ -229,7 +229,7 @@ class TestJobTransitions:
 
         job_id = "9000"
         _seed_job(conn, job_id, status="RUNNING")
-        _seed_open_job_watch(conn, job_id)
+        watch_id = _seed_open_job_watch(conn, job_id)
         _seed_pending_transition(conn, job_id, "RUNNING")
 
         stub = StubSlurmClient({job_id: JobSnapshot(status="RUNNING")})
@@ -244,6 +244,47 @@ class TestJobTransitions:
 
         events = EventRepository(conn).list_recent()
         assert [e for e in events if e.kind == "job.status_changed"] == []
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is None
+
+    @pytest.mark.parametrize("end_state", ["BOOT_FAIL", "DEADLINE", "COMPLETED"])
+    def test_recorded_end_state_closes_the_watch_without_a_new_event(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        end_state: str,
+    ) -> None:
+        """#298: a poller that did not count BOOT_FAIL / DEADLINE as end
+        states recorded the transition but left the watch open. Seeing the
+        same end state again closes it, with no second notification."""
+        conn, db_path = tmp_srunx_db
+
+        job_id = "9010"
+        _seed_job(conn, job_id, status=end_state)
+        watch_id = _seed_open_job_watch(conn, job_id)
+        _seed_pending_transition(conn, job_id, end_state)
+        endpoint_id = EndpointRepository(conn).create(
+            "slack_webhook", "primary", {"webhook_url": "https://example/hook"}
+        )
+        subscription_id = SubscriptionRepository(conn).create(
+            watch_id=watch_id, endpoint_id=endpoint_id, preset="terminal"
+        )
+
+        stub = StubSlurmClient({job_id: JobSnapshot(status=end_state)})
+        _run_once(ActiveWatchPoller(stub, db_path=db_path))
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+        history = JobStateTransitionRepository(conn).history_for_job(
+            job_id, scheduler_key="local"
+        )
+        assert [t.to_status for t in history] == [end_state]
+        assert EventRepository(conn).list_recent() == []
+        assert (
+            DeliveryRepository(conn).list_by_subscription(
+                subscription_id=subscription_id
+            )
+            == []
+        )
 
     def test_missing_from_queue_result_is_skipped(
         self,
@@ -729,6 +770,45 @@ class TestWorkflowAggregation:
         )
         run = WorkflowRunRepository(conn).get(run_id)
         assert run is not None and run.status == "failed"
+
+    @pytest.mark.parametrize(
+        ("run_status", "child", "closed"),
+        [
+            # Finalized by its owner (which sent the event): same status.
+            ("failed", "BOOT_FAIL", True),
+            ("completed", "COMPLETED", True),
+            # The state service refuses terminal -> non-terminal, so the
+            # watch used to be read again every cycle.
+            ("completed", "RUNNING", True),
+            ("failed", "PENDING", True),
+            # An unfinished run keeps its watch.
+            ("running", "RUNNING", False),
+        ],
+    )
+    def test_finished_run_closes_its_watch_without_a_new_event(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        run_status: str,
+        child: str,
+        closed: bool,
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+        run_id = _seed_run(conn, {"851": child})
+        WorkflowRunRepository(conn).update_status(run_id, run_status)
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None and run.status == run_status
+        open_watches = WatchRepository(conn).list_by_target(
+            kind="workflow_run", target_ref=f"workflow_run:{run_id}", only_open=True
+        )
+        assert (open_watches == []) is closed
+        assert [
+            e
+            for e in EventRepository(conn).list_recent()
+            if e.kind == "workflow_run.status_changed"
+        ] == []
 
 
 def _seed_run(conn: sqlite3.Connection, children: dict[str, str]) -> int:

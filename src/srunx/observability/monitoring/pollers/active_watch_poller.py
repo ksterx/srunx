@@ -125,6 +125,17 @@ def _default_notification_service_factory(
     )
 
 
+def _close_open_watches(
+    watch_repo: WatchRepository, kind: str, target_ref: str
+) -> None:
+    """Close every open watch on *target_ref* (no event, no delivery)."""
+    for watch in watch_repo.list_by_target(
+        kind=kind, target_ref=target_ref, only_open=True
+    ):
+        if watch.id is not None:
+            watch_repo.close(watch.id)
+
+
 def _dt_to_iso(value: object) -> str | None:
     """Return an ISO string for a ``datetime`` (or ``None``).
 
@@ -528,6 +539,15 @@ class ActiveWatchPoller:
 
             from_status = latest.to_status
             if from_status == current_status:
+                if current_status in SLURM_TERMINAL_JOB_STATES:
+                    # The end was recorded (and notified) before, but the
+                    # watch stayed open: a poller that did not count
+                    # BOOT_FAIL / DEADLINE as end states (#298). Close it
+                    # without a second event.
+                    with transaction(conn, "IMMEDIATE"):
+                        _close_open_watches(
+                            watch_repo, "job", f"job:{scheduler_key}:{job_id}"
+                        )
                 continue
             if current_status == "UNKNOWN":
                 # State could not be read (e.g. array parent without
@@ -636,6 +656,19 @@ class ActiveWatchPoller:
                 job_repo=job_repo,
             )
 
+            if run.status in _TERMINAL_WORKFLOW_RUN_STATUSES and (
+                new_status == run.status
+                or new_status not in _TERMINAL_WORKFLOW_RUN_STATUSES
+            ):
+                # Already finalized, by its owner, which sent the event. The
+                # children agree, or are not finished (the state service
+                # refuses terminal -> non-terminal), so there is nothing to
+                # record: close the watch so it is not read every cycle.
+                with transaction(conn, "IMMEDIATE"):
+                    _close_open_watches(
+                        watch_repo, "workflow_run", f"workflow_run:{run_id}"
+                    )
+                continue
             if new_status == run.status:
                 continue
 
