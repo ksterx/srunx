@@ -924,10 +924,12 @@ class StubQueueAnswerClient(StubSlurmClient):
         *,
         squeue_answered: bool,
         from_accounting: tuple[str, ...] = (),
+        squeue_error: Exception | None = None,
     ) -> None:
         super().__init__(responses)
         self.squeue_answered = squeue_answered
         self.from_accounting = frozenset(from_accounting)
+        self.squeue_error = squeue_error
 
     def queue_by_ids(self, job_ids: list[str]) -> dict[str, JobSnapshot]:
         raise AssertionError("the poller must ask query_states")
@@ -940,7 +942,11 @@ class StubQueueAnswerClient(StubSlurmClient):
         return QueueAnswer(
             states=states,
             squeue_answered=self.squeue_answered,
-            squeue_error=None if self.squeue_answered else RuntimeError("down"),
+            squeue_error=(
+                None
+                if self.squeue_answered
+                else self.squeue_error or RuntimeError("down")
+            ),
             from_accounting=self.from_accounting,
         )
 
@@ -1038,3 +1044,48 @@ class TestSqueueUnanswered:
         ]
         assert len(warnings) == 1
         assert "7" in warnings[0] and "8" in warnings[0]
+
+    def test_denied_squeue_uses_the_accounting_answers(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review of #299: a cluster that denies ``squeue`` to the user
+        never answers it, so skipping ``sacct`` there would leave every
+        watch open forever. The poller never resubmits, so it uses
+        ``sacct``'s answers there (as before #304), warning once per
+        cluster."""
+        from unittest.mock import MagicMock
+
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+        from srunx.observability.monitoring.pollers import active_watch_poller
+
+        logger = MagicMock()
+        monkeypatch.setattr(active_watch_poller, "logger", logger)
+        conn, db_path = tmp_srunx_db
+        watch_id = self._setup(conn, "7", "RUNNING")
+        self._setup(conn, "8", "RUNNING")
+        stub = StubQueueAnswerClient(
+            {"7": JobSnapshot(status="COMPLETED"), "8": JobSnapshot(status="RUNNING")},
+            squeue_answered=False,
+            from_accounting=("7", "8"),
+            squeue_error=SchedulerCommandDeniedError(
+                "squeue", detail="/usr/bin/squeue: Permission denied"
+            ),
+        )
+        poller = ActiveWatchPoller(stub, db_path=db_path)
+        _run_once(poller)
+        _run_once(poller)
+
+        watch = WatchRepository(conn).get(watch_id)
+        assert watch is not None and watch.closed_at is not None
+        job_row = JobRepository(conn).get("7", scheduler_key="local")
+        assert job_row is not None and job_row.status == "COMPLETED"
+        warnings = [
+            c.args[0].format(*c.args[1:])
+            for c in logger.warning.call_args_list
+            if "squeue" in c.args[0]
+        ]
+        assert len(warnings) == 1
+        assert "denied" in warnings[0]
+        assert "'local'" in warnings[0]

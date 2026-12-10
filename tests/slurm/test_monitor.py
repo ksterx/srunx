@@ -16,6 +16,7 @@ from srunx.common.exceptions import (
     AmbiguousQueryClustersError,
     JobOutcomeUnknownError,
     QueryEnvironmentError,
+    SchedulerCommandDeniedError,
     SSHConnectError,
 )
 from srunx.domain import JobStatus
@@ -125,6 +126,17 @@ class TestSqueueDidNotAnswer:
         error = QueryEnvironmentError("SQUEUE_STATES")
 
         with pytest.raises(QueryEnvironmentError) as info:
+            EndWatch("7").judge(_answer(answered=False, error=error))
+        assert info.value is error
+
+    def test_denied_squeue_raises(self) -> None:
+        """Review of #299: the cluster refuses squeue to the user (exit 126,
+        ``Permission denied``); no later poll can answer either."""
+        error = SchedulerCommandDeniedError(
+            "squeue", cluster="gpu", detail="/usr/bin/squeue: Permission denied"
+        )
+
+        with pytest.raises(SchedulerCommandDeniedError) as info:
             EndWatch("7").judge(_answer(answered=False, error=error))
         assert info.value is error
 
@@ -349,6 +361,19 @@ class TestPollUntilTerminal:
             )
         assert (info.value.job_id, info.value.cluster) == ("7", "gpu")
         assert "SQUEUE_STATES" in str(info.value)
+
+    def test_denied_squeue_ends_the_monitor_saying_so(self) -> None:
+        watch = EndWatch("7")
+        error = SchedulerCommandDeniedError("squeue", cluster="gpu", detail="x")
+        answer = _answer(answered=False, error=error)
+
+        with pytest.raises(JobOutcomeUnknownError) as info:
+            poll_until_terminal(
+                "7", lambda _j: watch.judge(answer), poll_interval=0, cluster="gpu"
+            )
+        assert (info.value.job_id, info.value.cluster) == ("7", "gpu")
+        assert "'squeue' is denied" in str(info.value)
+        assert info.value.__cause__ is error
 
     def test_several_clusters_end_the_monitor_naming_the_variable(self) -> None:
         watch = EndWatch("7")

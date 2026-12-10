@@ -1578,6 +1578,7 @@ class TestOwnClusterStatesInBash:
             return adapter
 
         setup.script = script  # type: ignore[attr-defined]
+        setup.bin = slurm_bin  # type: ignore[attr-defined]
         setup.sent = sent  # type: ignore[attr-defined]
         setup.calls = lambda: (  # type: ignore[attr-defined]
             log.read_text().splitlines() if log.exists() else []
@@ -1783,6 +1784,48 @@ class TestOwnClusterStatesInBash:
         assert EndWatch("7").judge(answer) not in END_STATES
 
     UNREACHABLE = "slurm_load_jobs error: Unable to contact slurm controller"
+
+    def test_denied_squeue_is_a_denial(self, cluster) -> None:
+        """Review of #299: squeue not executable for the user (the shell
+        exits 126); polling again cannot help."""
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster(sacct="7|COMPLETED|N/A|N/A|0:10|n1|0:0|train\n")
+        (cluster.bin / "squeue").chmod(0o644)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert isinstance(answer.squeue_error, SchedulerCommandDeniedError)
+        assert answer.squeue_error.cluster == "dgx"
+        assert "Permission denied" in str(answer.squeue_error)
+        with pytest.raises(SchedulerCommandDeniedError):
+            EndWatch("7").judge(answer)
+
+    def test_site_wrapper_refusing_squeue_is_a_denial(self, cluster) -> None:
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        adapter = cluster(squeue_err="/usr/bin/squeue: Permission denied", squeue_rc=1)
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert isinstance(answer.squeue_error, SchedulerCommandDeniedError)
+
+    def test_login_file_permission_denied_is_no_denial(self, cluster) -> None:
+        """Only squeue's own stderr counts, as for ``Invalid job id``."""
+        from srunx.common.exceptions import SchedulerCommandDeniedError
+
+        adapter = cluster(
+            profile="echo 'squeue: Permission denied' >&2\n",
+            squeue_err=self.UNREACHABLE,
+            squeue_rc=1,
+        )
+
+        answer = adapter.query_states(["7"], own_cluster=True)
+
+        assert not answer.squeue_answered
+        assert not isinstance(answer.squeue_error, SchedulerCommandDeniedError)
 
     @pytest.mark.parametrize("own_cluster", [True, False], ids=["monitor", "poller"])
     def test_login_file_printing_invalid_job_id_is_not_squeues_answer(

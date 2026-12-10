@@ -627,7 +627,12 @@ whether the job is still queued. In both cases the workflow stops watching the
 job right away and fails it without resubmitting it, with an error that names
 the job id, the cluster and the variable. Remove the `readonly` setting from
 your login files, or set `SLURM_CLUSTERS` to the one cluster the job runs on
-(or unset it).
+(or unset it). The same happens on a cluster that does not let your user run
+`squeue` (`Permission denied`): srunx cannot tell whether the job is still
+queued, so the workflow fails the job without resubmitting it, with an error
+that says `squeue` is denied. The Web server, which watches jobs for
+notifications and run status, uses `sacct`'s answers on such a cluster
+instead and logs one warning.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.

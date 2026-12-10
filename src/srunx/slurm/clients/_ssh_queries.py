@@ -467,12 +467,19 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
     Raises:
         AmbiguousQueryClustersError: ``SLURM_CLUSTERS`` names several
             clusters in the shell squeue ran in.
+        SchedulerCommandDeniedError: the cluster refuses squeue to this user
+            (not executable: the shell's exit 126, or a ``squeue:
+            Permission denied`` line).
         _NotInQueueError: squeue's exit status is not 0 and its stderr says
             ``Invalid job id``.
         RuntimeError: squeue did not answer: it failed otherwise or the line
             after it is missing.
     """
-    from srunx.common.exceptions import AmbiguousQueryClustersError
+    from srunx.common.exceptions import (
+        AmbiguousQueryClustersError,
+        SchedulerCommandDeniedError,
+        denied_reason,
+    )
     from srunx.slurm.parsing import (
         SQUEUE_TRAILER,
         is_invalid_job_id_error,
@@ -509,6 +516,13 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
             client._squeue_without_local = True  # noqa: SLF001
             local = False
             continue
+        reason = denied_reason("squeue", f"{rows}\n{stderr}", exit_code)
+        if reason is not None:
+            raise SchedulerCommandDeniedError(
+                "squeue",
+                cluster=client._profile_name,  # noqa: SLF001
+                detail=reason,
+            )
         message = f"Remote command failed ({exit_code}): {stderr.strip()}"
         if is_invalid_job_id_error(stderr):
             raise _NotInQueueError(message)

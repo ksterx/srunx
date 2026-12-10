@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
+from srunx.common.exceptions import SchedulerCommandDeniedError
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import base_job_id, has_positive_base, try_parse_job_id
 from srunx.observability.notifications.service import NotificationService
@@ -258,7 +259,8 @@ class ActiveWatchPoller:
     2. Loads every open watch.
     3. Batches a single ``query_states`` call per cluster against the
        SLURM backend; when ``squeue`` did not answer, ``sacct``'s answers
-       are skipped this cycle (:func:`_query_job_states`).
+       are skipped this cycle, except on a cluster that denies ``squeue``
+       to the user (:func:`_query_job_states`).
     4. For each observed transition, writes the transition row,
        updates ``jobs``, inserts the event, fans out to ``deliveries``,
        and closes the watch on terminal states — all inside a single
@@ -319,6 +321,8 @@ class ActiveWatchPoller:
             notification_service_factory or _default_notification_service_factory
         )
         self.interval_seconds = interval_seconds
+        # Clusters already warned about denying ``squeue`` (once each).
+        self._squeue_denied_warned: set[str] = set()
 
     # ------------------------------------------------------------------
     # Poller protocol entry point
@@ -408,7 +412,11 @@ class ActiveWatchPoller:
                     partial_result: dict[
                         str, JobSnapshot
                     ] = await anyio.to_thread.run_sync(
-                        _query_job_states, queue_client, job_ids, scheduler_key
+                        _query_job_states,
+                        queue_client,
+                        job_ids,
+                        scheduler_key,
+                        self._squeue_denied_warned,
                     )
                 except Exception as exc:  # noqa: BLE001 — transport failure
                     logger.warning(
@@ -782,7 +790,10 @@ class ActiveWatchPoller:
 
 
 def _query_job_states(
-    queue_client: Client, job_ids: list[str], scheduler_key: str
+    queue_client: Client,
+    job_ids: list[str],
+    scheduler_key: str,
+    denied_warned: set[str] | None = None,
 ) -> dict[str, JobSnapshot]:
     """The states of *job_ids* this cycle may act on.
 
@@ -792,12 +803,30 @@ def _query_job_states(
     accounting record can still show the finished run, and only ``squeue``
     says the job left the queue. One warning per cluster names them. A
     client without it (test doubles) answers through ``queue_by_ids``.
+
+    On a cluster that denies ``squeue`` to the user
+    (:class:`~srunx.common.exceptions.SchedulerCommandDeniedError`) it never
+    answers, so ``sacct``'s answers are used as they are (as before #304):
+    the poller only records and notifies, it never resubmits. That is
+    warned once per cluster (*denied_warned* holds the clusters warned).
     """
     query_states = getattr(queue_client, "query_states", None)
     if query_states is None:
         return queue_client.queue_by_ids(job_ids)
     answer: QueueAnswer = query_states(job_ids)
     if answer.squeue_answered:
+        return answer.states
+    if isinstance(answer.squeue_error, SchedulerCommandDeniedError):
+        if denied_warned is None or scheduler_key not in denied_warned:
+            logger.warning(
+                "squeue is denied on scheduler_key {!r} ({}); job watches there "
+                "use sacct's answers, which a requeued job's finished run can "
+                "still show",
+                scheduler_key,
+                answer.squeue_error,
+            )
+            if denied_warned is not None:
+                denied_warned.add(scheduler_key)
         return answer.states
     skipped = sorted(answer.from_accounting & answer.states.keys())
     if skipped:

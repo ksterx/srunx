@@ -14,7 +14,11 @@ from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from srunx.common.exceptions import SbatchIndeterminateError
+from srunx.common.exceptions import (
+    SbatchIndeterminateError,
+    SchedulerCommandDeniedError,
+    denied_reason,
+)
 from srunx.common.logging import get_logger
 from srunx.common.sbatch_answer import judge_sbatch_answer
 from srunx.common.slurm_env import QUERY_ENV_PREFIXES, without_env_prefixes
@@ -776,6 +780,7 @@ class LocalClient:
         # --- squeue: active (PENDING / RUNNING / etc.) ---
         local = own_cluster and not self._squeue_without_local
         squeue_failure: str | None = None
+        squeue_denied: SchedulerCommandDeniedError | None = None
         squeue_res: subprocess.CompletedProcess[str] | None = None
         while True:
             squeue_cmd = [
@@ -794,6 +799,11 @@ class LocalClient:
             except FileNotFoundError as exc:
                 squeue_res = None
                 squeue_failure = f"squeue not found: {exc}"
+            except PermissionError as exc:
+                squeue_res = None
+                squeue_denied = SchedulerCommandDeniedError(
+                    "squeue", detail=f"{exc.filename or 'squeue'}: {exc.strerror}"
+                )
             if (
                 local
                 and squeue_res is not None
@@ -813,6 +823,14 @@ class LocalClient:
                 f"squeue exit {squeue_res.returncode}: "
                 f"{(squeue_res.stderr or '').strip()}"
             )
+            # A site wrapper may print its refusal on stdout.
+            reason = denied_reason(
+                "squeue",
+                f"{squeue_res.stdout or ''}\n{squeue_res.stderr or ''}",
+                squeue_res.returncode,
+            )
+            if reason is not None:
+                squeue_denied = SchedulerCommandDeniedError("squeue", detail=reason)
 
         squeue_rows: list[tuple[str, JobSnapshot]] = []
         if squeue_res and squeue_res.returncode == 0:
@@ -908,7 +926,8 @@ class LocalClient:
             squeue_error=(
                 None
                 if squeue_answered
-                else RuntimeError(squeue_failure or "squeue did not answer")
+                else squeue_denied
+                or RuntimeError(squeue_failure or "squeue did not answer")
             ),
             from_accounting=frozenset(
                 j for j in asked_accounting if j in result and j not in probed

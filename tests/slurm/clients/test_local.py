@@ -1000,6 +1000,8 @@ class _LocalCluster:
             poll = self.polls[self.index]
             if poll.get("squeue_missing"):
                 raise FileNotFoundError(2, "No such file or directory", "squeue")
+            if poll.get("squeue_denied"):
+                raise PermissionError(13, "Permission denied", "/usr/bin/squeue")
             return _completed(
                 poll.get("squeue", ""),
                 returncode=poll.get("squeue_rc", 0),
@@ -1214,6 +1216,33 @@ class TestLocalMonitor:
         assert error is None
         assert job.status.value == "UNKNOWN"
         sink.on_terminal.assert_called_once_with(job)
+
+    @pytest.mark.parametrize(
+        "poll",
+        [
+            {"squeue_denied": True},
+            {"squeue_rc": 126, "squeue_err": "/usr/bin/squeue: Permission denied"},
+        ],
+        ids=["not-executable", "site-wrapper"],
+    )
+    def test_denied_squeue_ends_it_as_outcome_unknown(
+        self, poll: dict[str, Any]
+    ) -> None:
+        """Review of #299: squeue denied to the user never answers; the
+        monitor stops at once instead of polling forever, and the job is
+        not retried."""
+        from srunx.common.exceptions import (
+            JobOutcomeUnknownError,
+            SchedulerCommandDeniedError,
+        )
+
+        cluster = _LocalCluster(_queued("RUNNING"), {**poll, **_ended("FAILED")})
+        job, sink, error = self._monitor(cluster)
+        assert isinstance(error, JobOutcomeUnknownError)
+        assert error.job_id == "7"
+        assert "'squeue' is denied" in str(error)
+        assert isinstance(error.__cause__, SchedulerCommandDeniedError)
+        sink.on_terminal.assert_not_called()
 
     def test_monitor_by_id_asks_squeue_first(self) -> None:
         cluster = _LocalCluster(_queued("RUNNING"), _ended("COMPLETED"))

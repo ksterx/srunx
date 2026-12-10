@@ -14,7 +14,10 @@ per poll:
   said; the monitor keeps polling and warns at most every 5 minutes. A
   :class:`~srunx.common.exceptions.QueryEnvironmentError` (a read-only
   ``SQUEUE_*`` / ``SACCT_*`` variable, ``SLURM_CLUSTERS`` naming several
-  clusters) is raised instead: no later poll can answer either.
+  clusters) or a
+  :class:`~srunx.common.exceptions.SchedulerCommandDeniedError` (the
+  cluster refuses ``squeue`` to the user) is raised instead: no later poll
+  can answer either.
 * ``squeue`` answered: a state from its rows, or from ``sacct`` /
   ``scontrol`` for a job it no longer lists, is the job's state; an end
   state (:data:`END_STATES`) ends the monitor.
@@ -34,7 +37,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from srunx.common.exceptions import QueryEnvironmentError
+from srunx.common.exceptions import QueryEnvironmentError, SchedulerCommandDeniedError
 from srunx.common.logging import get_logger
 from srunx.domain import JobStatus
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
@@ -94,9 +97,14 @@ class EndWatch:
         Raises:
             QueryEnvironmentError: ``squeue`` could not run in the cluster's
                 environment and no later poll can change that.
+            SchedulerCommandDeniedError: the cluster refuses ``squeue`` to
+                this user.
         """
         if not answer.squeue_answered:
-            if isinstance(answer.squeue_error, QueryEnvironmentError):
+            if isinstance(
+                answer.squeue_error,
+                QueryEnvironmentError | SchedulerCommandDeniedError,
+            ):
                 raise answer.squeue_error
             self._warn(
                 "unanswered",
