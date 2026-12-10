@@ -14,8 +14,10 @@ Since ``squeue`` lists every unfinished job, a job it does not list has
 ended; if ``sacct`` still calls such a job unfinished, accounting has not
 recorded its end yet. That answer is kept out of the result
 (:attr:`JobStates.behind`), so it can neither be stored nor move the job
-backwards. When ``sacct`` is needed but fails, the ``squeue`` answers stand
-and only the ids that needed ``sacct`` are :attr:`JobStates.unavailable`.
+backwards. The rule lives in the shared resolver, which the clients'
+``queue_by_ids`` applies too (#297). When ``sacct`` is needed but fails, the
+``squeue`` answers stand and only the ids that needed ``sacct`` are
+:attr:`JobStates.unavailable`.
 
 Both answers go through :func:`srunx.slurm.array_state.resolve_queue_by_ids`,
 the resolver the clients' ``queue_by_ids`` uses, so array parents, task ids
@@ -161,12 +163,16 @@ def query_job_states(
             errors.append(exc)
             return None
 
+    # ``_active_rows`` raised unless squeue answered, so its rows list every
+    # unfinished job: the resolver's lagging-accounting rule applies.
+    behind: set[str] = set()
     states = resolve_queue_by_ids(
         ids,
         active,
         fetch_accounting=fetch_accounting,
         recorded_arrays=recorded_arrays,
         unreadable=unreadable,
+        behind=behind,
     )
     queued = frozenset(jid for jid in states if jid not in asked_accounting)
     if errors:
@@ -177,16 +183,8 @@ def query_job_states(
             unavailable=unavailable,
             accounting_error=errors[0],
         )
-    # ``UNKNOWN`` (a row that could not be read) is not an answer to judge.
-    behind = frozenset(
-        jid
-        for jid in asked_accounting
-        if jid in states
-        and states[jid].status not in TERMINAL_STATES
-        and states[jid].status != "UNKNOWN"
-    )
     return JobStates(
         {jid: snap for jid, snap in states.items() if jid not in behind},
         queued=queued,
-        behind=behind,
+        behind=frozenset(behind),
     )

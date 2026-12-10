@@ -15,9 +15,12 @@ those rows:
   ``UNKNOWN``, whatever the readable rows say.
 
 :func:`aggregate_parent_state` is pure. :func:`resolve_queue_by_ids` is the
-shared ``queue_by_ids`` driver for the local and SSH clients: it takes the
-already-parsed ``squeue`` rows and callables for the accounting and
-``scontrol`` fallbacks, so both transports apply the same rules.
+shared ``queue_by_ids`` driver for the local and SSH clients and the
+``srunx history`` refresh: it takes the already-parsed ``squeue`` rows and
+callables for the accounting and ``scontrol`` fallbacks, so every caller
+applies the same rules, including the one for a lagging accounting DB
+(#285, #297): a job ``squeue`` does not list has ended, so an unfinished
+``sacct`` answer for it is answered ``UNKNOWN``.
 """
 
 from __future__ import annotations
@@ -125,6 +128,7 @@ def resolve_queue_by_ids(
     probe: Callable[[str], JobSnapshot | None] | None = None,
     recorded_arrays: Collection[str] = frozenset(),
     unreadable: Collection[str] = frozenset(),
+    behind: set[str] | None = None,
 ) -> dict[str, JobSnapshot]:
     """Answer ``queue_by_ids`` from parsed rows.
 
@@ -143,6 +147,16 @@ def resolve_queue_by_ids(
     is read after ``fetch_accounting`` returned, so the fetcher may add to
     it. A requested bare id in it is answered ``UNKNOWN``: aggregating only
     the readable rows could call a still-running array finished.
+
+    Pass ``behind`` (an empty set) only when ``squeue_rows`` list every
+    unfinished requested job: ``squeue`` ran with its default state filter
+    and answered (exit 0, or ``Invalid job id`` when asked for one id). A job
+    it does not list has then ended, so an unfinished accounting answer
+    (aggregated or not) means accounting has not recorded the end yet: that
+    id is answered ``UNKNOWN`` (non-terminal, so it is neither stored nor
+    notified) and added to ``behind``. An ``UNKNOWN`` answer for another
+    reason and a ``probe`` answer (the controller's) are left alone. With
+    ``behind=None`` (``squeue`` failed) accounting's answers stand.
     """
     results: dict[str, JobSnapshot] = {}
     needs_accounting: list[str] = []
@@ -168,6 +182,7 @@ def resolve_queue_by_ids(
         return _fail_closed(results, job_ids, unreadable)
 
     accounting = fetch_accounting(needs_accounting)
+    from_accounting: list[str] = []
 
     for jid in needs_accounting:
         exact_ac = _exact(accounting or [], jid)
@@ -186,16 +201,37 @@ def resolve_queue_by_ids(
                     agg = JobSnapshot(status="UNKNOWN")
                 if agg is not None:
                     results[jid] = agg
+                    from_accounting.append(jid)
                 continue
         if exact_ac is not None:
             results[jid] = exact_ac
+            from_accounting.append(jid)
             continue
         if probe is not None:
             probed = probe(jid)
             if probed is not None:
                 results[jid] = probed
 
-    return _fail_closed(results, job_ids, unreadable)
+    results = _fail_closed(results, job_ids, unreadable)
+    if behind is not None:
+        _mark_behind(results, from_accounting, behind)
+    return results
+
+
+def _mark_behind(
+    results: dict[str, JobSnapshot], from_accounting: Sequence[str], behind: set[str]
+) -> None:
+    """Answer an unfinished accounting answer ``UNKNOWN`` (see
+    :func:`resolve_queue_by_ids`); its states and times are the lagging
+    ones, so only the name and the range flag are kept."""
+    for jid in from_accounting:
+        snap = results[jid]
+        if snap.status in TERMINAL_STATES or snap.status == "UNKNOWN":
+            continue
+        results[jid] = JobSnapshot(
+            status="UNKNOWN", name=snap.name, is_array_range=snap.is_array_range
+        )
+        behind.add(jid)
 
 
 def _fail_closed(

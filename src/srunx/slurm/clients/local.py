@@ -691,6 +691,11 @@ class LocalClient:
         ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
         array that still cannot be read makes the parent ``UNKNOWN``.
 
+        ``squeue`` lists every unfinished job, so when it answered, a job it
+        did not list has ended. If ``sacct`` still calls such a job
+        unfinished, accounting has not recorded the end yet, and the job is
+        answered ``UNKNOWN`` (#297).
+
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
             strict: Raise :class:`~srunx.common.exceptions.SchedulerUnavailableError`
@@ -750,6 +755,12 @@ class LocalClient:
             squeue_rows = parse_squeue_status_rows(
                 squeue_res.stdout, unreadable=unreadable
             )
+        # Asked for several ids, squeue omits unknown ones and exits 0, so
+        # ``Invalid job id`` then does not say which jobs left the queue.
+        squeue_answered = squeue_res is not None and (
+            squeue_res.returncode == 0
+            or (len(ids) == 1 and is_invalid_job_id_error(squeue_res.stderr))
+        )
 
         accounting_down: list[str] = []
 
@@ -793,6 +804,7 @@ class LocalClient:
             fetch_accounting=fetch_accounting,
             recorded_arrays=recorded,
             unreadable=unreadable,
+            behind=set() if squeue_answered else None,
         )
         # Neither source could be asked: "no rows" would be a guess.
         if strict and squeue_failure is not None and accounting_down:

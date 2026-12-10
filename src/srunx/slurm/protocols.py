@@ -241,7 +241,10 @@ class Client(Protocol):
         Active jobs are looked up via ``squeue``; jobs that are no longer
         in the queue fall back to ``sacct``. Jobs that cannot be found in
         either source are omitted from the returned dict. An empty
-        ``job_ids`` list yields an empty dict.
+        ``job_ids`` list yields an empty dict. When ``squeue`` answered, the
+        built-in clients answer ``UNKNOWN`` for a job it did not list while
+        ``sacct`` still calls it unfinished (accounting has not recorded its
+        end yet).
 
         The built-in clients also accept ``strict=True`` (not part of this
         protocol, so stub clients stay valid): it raises

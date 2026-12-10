@@ -649,7 +649,7 @@ class TestUnsetChainInBash:
     joined with ``&&``, so the command never runs with an inherited
     ``SQUEUE_*`` / ``SACCT_*`` variable still set (#285, #291 review)."""
 
-    def _run(self, client, tmp_path, profile: str):
+    def _run(self, client, tmp_path, profile: str, **options):
         import shutil
         import subprocess
 
@@ -673,7 +673,7 @@ class TestUnsetChainInBash:
 
         client.slurm._conn.execute_command = capture
         client.slurm.execute_slurm_command(
-            "squeue --jobs 1", unset_env_prefixes=("SQUEUE_", "SACCT_")
+            "squeue --jobs 1", unset_env_prefixes=("SQUEUE_", "SACCT_"), **options
         )
         (cmd,) = sent
         wrapper = shlex.split(cmd)
@@ -713,6 +713,45 @@ class TestUnsetChainInBash:
         assert done.returncode == 1
         assert "ran" not in done.stdout.splitlines()
 
+    def test_read_only_profile_variable_stops_before_the_answer_marker(
+        self, client, tmp_path, real_subprocess
+    ):
+        """#291 + #297: the unset loop's ``exit 1`` comes before the marker, so
+        ``queue_by_ids`` reads the call as "no answer", never as squeue's."""
+        from srunx.ssh.core.slurm import UNSET_FAILED_MARKER
+
+        marker = "0123456789abcdef"
+        done = self._run(
+            client,
+            tmp_path,
+            "export SQUEUE_STATES=PENDING\nreadonly SQUEUE_STATES\n",
+            begin_marker=marker,
+        )
+        assert done.returncode == 1
+        assert marker not in done.stdout.split("\n")
+        assert "ran" not in done.stdout.splitlines()
+        assert f"{UNSET_FAILED_MARKER}=SQUEUE_STATES" in done.stderr.splitlines()
+
+    @pytest.mark.parametrize("banner", ["Welcome to dgx", "Welcome to dgx\\n"])
+    def test_marker_line_separates_login_output_from_the_command(
+        self, client, tmp_path, real_subprocess, banner
+    ):
+        """#297: login output without a final newline cannot glue onto the
+        command's first line; the marker starts a line of its own."""
+        marker = "0123456789abcdef"
+        done = self._run(
+            client,
+            tmp_path,
+            f"printf '{banner}'\nexport SQUEUE_STATES=PENDING\n",
+            begin_marker=marker,
+        )
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.split("\n")
+        assert lines[0] == "Welcome to dgx"
+        after = lines[lines.index(marker) + 1 :]
+        assert after[0] == "ran"
+        assert not [line for line in after if line.startswith("SQUEUE_STATES=")]
+
     def test_loop_and_command_are_joined_with_and(self, client):
         sent: list[str] = []
 
@@ -736,6 +775,32 @@ class TestUnsetChainInBash:
         assert (
             f"export SLURM_BITSTR_LEN='0' && {loop} && /opt/slurm/bin/squeue --jobs 1"
         ) in inner
+
+    def test_marker_follows_the_loop_and_precedes_the_rewritten_command(self, client):
+        sent: list[str] = []
+
+        def capture(cmd: str, **_kw):
+            sent.append(cmd)
+            return ("", "", 0)
+
+        client.slurm._slurm_path = "/opt/slurm/bin"
+        client.slurm._conn.execute_command = capture
+        client.slurm.execute_slurm_command(
+            "squeue --jobs 1",
+            unset_env_prefixes=("SQUEUE_",),
+            begin_marker="0123456789abcdef",
+        )
+        inner = shlex.split(sent[0])[3]
+        assert inner.endswith(
+            "esac; done && printf '\\n%s\\n' 0123456789abcdef && "
+            "/opt/slurm/bin/squeue --jobs 1"
+        )
+        assert re.search(r"!\S", sent[0]) is None
+
+    @pytest.mark.parametrize("bad", ["", "a b", "x;rm", "ab'c"])
+    def test_marker_must_be_letters_and_digits(self, client, bad):
+        with pytest.raises(ValueError, match="marker"):
+            client.slurm.execute_slurm_command("squeue", begin_marker=bad)
 
 
 class TestJobStatusInBash:
