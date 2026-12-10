@@ -1,26 +1,38 @@
 """Transport-agnostic SLURM log discovery and bounded log reading.
 
+The one place that knows how to find and read a job's log; CLI ``tail``, the
+Web log view, MCP ``get_job_logs`` and the workflow runner's failure output
+all go through it.
+
 ``resolve_log_paths`` finds a job's real ``StdOut`` / ``StdErr`` through
 scontrol, squeue, sacct, a search under the job's ``WorkDir`` and finally a
 filename-pattern search. ``read_log`` reads one file with a byte cap applied
 on the machine that holds the file, so a multi-GB log never crosses the wire.
+``read_tail_lines`` and ``read_job_logs`` build ``tail -n`` and incremental
+(follow) reads on top of them.
 
-Both take a :data:`RunCmd`: a callable that runs an argv list and returns
+All take a :data:`RunCmd`: a callable that runs an argv list and returns
 ``(stdout, stderr, exit_code)``. The local runner passes the argv to
 ``subprocess`` without a shell and the SSH runner joins it with
 ``shlex.quote``, so a path that came from another user's job record is never
-interpreted by a shell.
+interpreted by a shell. A runner that raises
+:class:`~srunx.common.exceptions.TransportError` means the cluster gave no
+answer; that error propagates instead of being reported as a missing or
+unreadable log.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import re
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import array_task, base_job_id, normalize_job_id
 
@@ -71,6 +83,29 @@ class LogRead:
 
 
 @dataclass(frozen=True)
+class SearchDir:
+    """A directory for the filename-pattern fallback.
+
+    ``path`` is absolute, or starts with ``~`` (expanded to the home directory
+    of the machine that holds the logs). ``depth`` is ``find -maxdepth``.
+    """
+
+    path: str
+    depth: int = 1
+
+
+@dataclass(frozen=True)
+class JobLogChunk:
+    """New log content of a job and the byte offsets to continue from."""
+
+    stdout: str
+    stderr: str
+    stdout_offset: int
+    stderr_offset: int
+    location: LogLocation
+
+
+@dataclass(frozen=True)
 class _JobFacts:
     """What a source told us about the job (all optional)."""
 
@@ -92,9 +127,15 @@ def _clean(value: str | None) -> str | None:
 
 
 def _run(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, int]:
-    """Run *argv*; a runner exception counts as a failed command."""
+    """Run *argv*; a runner exception counts as a failed command.
+
+    Except a :class:`TransportError`: the cluster gave no answer at all, and
+    going on would end in "no log found" (#282).
+    """
     try:
         out, _, rc = run_cmd(argv)
+    except TransportError:
+        raise
     except Exception as exc:  # noqa: BLE001 - a broken runner must not abort the chain
         logger.debug("log resolution command {} failed: {}", argv[0], exc)
         return "", 1
@@ -281,9 +322,9 @@ def _find_newest(
             argv.append("-o")
         argv += ["-name", name]
     argv += [")", "-exec", "ls", "-t", "{}", "+"]
-    out, rc = _run(run_cmd, argv)
-    if rc != 0:
-        return []
+    # The exit status is not checked: find exits 1 when one subdirectory is
+    # unreadable, and the matches it printed are still real files.
+    out, _ = _run(run_cmd, argv)
     return [line for line in out.splitlines() if line.startswith("/")]
 
 
@@ -307,19 +348,88 @@ def _split_streams(files: list[str]) -> tuple[str | None, str | None]:
     return stdout, stderr
 
 
+_HOME_SCRIPT = 'printf "srunx-home=%s\\n" "$HOME"'
+_HOME_MARKER = "srunx-home="
+
+
+def _home_dir(run_cmd: RunCmd) -> str | None:
+    """``$HOME`` of the machine *run_cmd* runs on.
+
+    Read from a marker line, so output of a login profile cannot mix in.
+    """
+    out, rc = _run(run_cmd, ["sh", "-c", _HOME_SCRIPT])
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        if line.startswith(_HOME_MARKER):
+            home = line[len(_HOME_MARKER) :]
+            return (home.rstrip("/") or "/") if home.startswith("/") else None
+    return None
+
+
+def _absolute_dirs(
+    search_dirs: Sequence[str | SearchDir], run_cmd: RunCmd
+) -> tuple[list[SearchDir], bool]:
+    """*search_dirs* with ``~`` expanded; the flag is true when it could not be.
+
+    ``$HOME`` is asked at most once. Entries that are neither absolute nor
+    ``~`` / ``~/...`` are dropped.
+    """
+    home: str | None = None
+    home_unknown = False
+    dirs: list[SearchDir] = []
+    for entry in search_dirs:
+        d = entry if isinstance(entry, SearchDir) else SearchDir(entry)
+        path = d.path
+        if path == "~" or path.startswith("~/"):
+            if home is None and not home_unknown:
+                home = _home_dir(run_cmd)
+                home_unknown = home is None
+            if home is None:
+                continue
+            path = home if path == "~" else home.rstrip("/") + path[1:]
+        if path.startswith("/"):
+            dirs.append(SearchDir(path, d.depth))
+    return dirs, home_unknown
+
+
+def default_search_dirs(transport_type: Literal["local", "ssh"]) -> list[SearchDir]:
+    """Directories for the filename-pattern fallback on *transport_type*.
+
+    ``$SLURM_LOG_DIR`` when it is absolute (the job template's default
+    ``--output`` directory), then the current directory for a local cluster or
+    the home directory, three levels deep, on an SSH cluster. ``/tmp`` is
+    never searched: another user can plant ``*_<id>.log`` there.
+    """
+    dirs: list[SearchDir] = []
+    log_dir = os.environ.get("SLURM_LOG_DIR", "")
+    if log_dir.startswith("/"):
+        dirs.append(SearchDir(log_dir))
+    if transport_type == "local":
+        with contextlib.suppress(OSError):  # the cwd was deleted
+            dirs.append(SearchDir(os.getcwd()))
+    else:
+        dirs.append(SearchDir("~", 3))
+    return dirs
+
+
 def resolve_log_paths(
     job_id: str,
     run_cmd: RunCmd,
     *,
     job_name: str | None = None,
-    search_dirs: Sequence[str] = (),
+    search_dirs: Sequence[str | SearchDir] = (),
+    find_run_cmd: RunCmd | None = None,
 ) -> LogLocation:
     """Find the stdout / stderr paths of *job_id*.
 
     Tries scontrol, squeue, sacct, a search under the job's ``WorkDir`` and
-    finally filename patterns in *search_dirs* (absolute directories only).
+    finally filename patterns in *search_dirs* (a bare string is depth 1; see
+    :class:`SearchDir`). ``find_run_cmd`` (default *run_cmd*) runs the
+    ``find`` searches, so a caller can give them a longer timeout.
     Raises :class:`LogNotFoundError` listing every source consulted.
     """
+    find_run = find_run_cmd or run_cmd
     job_id = normalize_job_id(job_id)
     safe_name = job_name if job_name and _SAFE_NAME.fullmatch(job_name) else None
     tried: list[str] = []
@@ -345,7 +455,7 @@ def resolve_log_paths(
         tried.append(f"{source}: record has no StdOut/StdErr")
 
     if workdir and workdir.startswith("/"):
-        files = _find_newest(run_cmd, workdir, _id_names(job_id, own_id), depth=3)
+        files = _find_newest(find_run, workdir, _id_names(job_id, own_id), depth=3)
         stdout, stderr = _split_streams(files)
         if stdout or stderr:
             return LogLocation(stdout, stderr, "workdir", workdir)
@@ -353,21 +463,22 @@ def resolve_log_paths(
     else:
         tried.append("workdir: unknown")
 
-    dirs = [d for d in search_dirs if d.startswith("/")]
+    dirs, home_unknown = _absolute_dirs(search_dirs, run_cmd)
+    note = "; home directory unknown" if home_unknown else ""
     if dirs:
         ident = own_id or job_id
         names = [f"*_{ident}.log", f"*_{ident}.out", f"slurm-{ident}.out"]
         names += [f"slurm-{ident}.err", f"job_{ident}.log", f"{ident}.log"]
         if safe_name:
             names = [f"{safe_name}_{ident}.log", f"{safe_name}_{ident}.out", *names]
-        for directory in dirs:
-            files = _find_newest(run_cmd, directory, names, depth=1)
+        for d in dirs:
+            files = _find_newest(find_run, d.path, names, depth=d.depth)
             stdout, stderr = _split_streams(files)
             if stdout or stderr:
                 return LogLocation(stdout, stderr, "pattern", workdir)
-        tried.append("pattern: no match in " + ", ".join(dirs))
+        tried.append("pattern: no match in " + ", ".join(d.path for d in dirs) + note)
     else:
-        tried.append("pattern: no search directories")
+        tried.append("pattern: no search directories" + note)
 
     raise LogNotFoundError(job_id, tried)
 
@@ -382,8 +493,24 @@ _WINDOW_SCRIPT = 'tail -c "+$1" -- "$2" | head -c "$3"'
 def _checked(run_cmd: RunCmd, argv: Sequence[str]) -> tuple[str, str, int]:
     try:
         return run_cmd(argv)
+    except TransportError:
+        raise  # no answer from the cluster: not a fact about the file
     except Exception as exc:  # noqa: BLE001 - surfaced as unreadable by the caller
         return "", str(exc), 1
+
+
+def _split_lines(text: str) -> list[str]:
+    """*text* cut after each ``\\n``.
+
+    Only ``\\n`` ends a line, as for ``tail -n``: a progress bar redrawn with
+    ``\\r`` stays one line.
+    """
+    lines = text.split("\n")
+    last = lines.pop()
+    out = [line + "\n" for line in lines]
+    if last:
+        out.append(last)
+    return out
 
 
 def _read_local(
@@ -405,13 +532,13 @@ def _read_local(
                 f.seek(max(0, size - max_bytes))
                 # Bounded to the measured size: bytes appended since belong
                 # to the next call (next_offset is ``size``).
-                data = f.read(min(max_bytes, size))
+                text = f.read(min(max_bytes, size)).decode("utf-8", "replace")
                 cut = size > max_bytes
-                lines = data.splitlines(keepends=True)
+                lines = _split_lines(text)
                 if len(lines) > tail_lines:
-                    data = b"".join(lines[-tail_lines:])
+                    text = "".join(lines[-tail_lines:])
                     cut = True
-                return LogRead(data.decode("utf-8", "replace"), size, cut, size)
+                return LogRead(text, size, cut, size)
             if offset >= size:
                 return LogRead("", size, False, size)
             f.seek(offset)
@@ -487,7 +614,7 @@ def read_log(
         if rc != 0:
             raise LogUnreadableError(path, err.strip())
         truncated = size > max_bytes
-        lines = content.splitlines(keepends=True)
+        lines = _split_lines(content)
         if len(lines) > tail_lines:
             content = "".join(lines[-tail_lines:])
             truncated = True
@@ -511,3 +638,104 @@ def read_log(
         raise LogUnreadableError(path, err.strip())
     next_offset = offset + min(max_bytes, size - offset)
     return LogRead(content, next_offset, next_offset < size, size)
+
+
+_TAIL_WINDOW = 64 * 1024
+TAIL_CAP = 16 * 1024 * 1024
+
+
+def read_tail_lines(
+    path: str, run_cmd: RunCmd, lines: int, *, local: bool, cap: int = TAIL_CAP
+) -> LogRead:
+    """The last *lines* lines of *path*, reading at most *cap* bytes.
+
+    Starts with a 64 KiB window at the end of the file and widens it 16 times
+    at a time (up to *cap*) while it holds fewer lines than asked and does not
+    reach the start of the file. One line more than asked is read, so a
+    first line cut by the window edge is never returned. ``next_offset`` is
+    the file size measured for the read.
+    """
+    if lines <= 0:
+        raise ValueError("lines must be positive")
+    window = min(_TAIL_WINDOW, cap)
+    while True:
+        r = read_log(path, run_cmd, tail_lines=lines + 1, max_bytes=window, local=local)
+        got = _split_lines(r.content)
+        if len(got) > lines:
+            return LogRead("".join(got[-lines:]), r.next_offset, True, r.size)
+        if r.size is None or r.size <= window:
+            return LogRead(r.content, r.next_offset, False, r.size)
+        if window >= cap:
+            # The window starts inside a line; keep it only if it is all there is.
+            kept = got[1:] if len(got) > 1 else got
+            return LogRead("".join(kept), r.next_offset, True, r.size)
+        window = min(window * 16, cap)
+
+
+def read_job_logs(
+    job_id: str,
+    run_cmd: RunCmd,
+    *,
+    local: bool,
+    job_name: str | None = None,
+    search_dirs: Sequence[str | SearchDir] = (),
+    find_run_cmd: RunCmd | None = None,
+    read_run_cmd: RunCmd | None = None,
+    stdout_offset: int = 0,
+    stderr_offset: int = 0,
+    last_n: int | None = None,
+    location: LogLocation | None = None,
+) -> JobLogChunk:
+    """Find *job_id*'s log (unless *location* is given) and read what is new.
+
+    With both offsets 0 and *last_n* set, the last *last_n* lines of each
+    stream are returned; otherwise everything from the offset to the end of
+    the file, through *read_run_cmd* (default *run_cmd*), so a caller can give
+    an unbounded read a longer timeout. The returned offsets are the file
+    sizes measured for the reads. stderr is read only when its path differs
+    from stdout's; otherwise it is ``""`` and its offset is unchanged.
+
+    A stream that cannot be read is ``""`` with its offset unchanged;
+    :class:`LogUnreadableError` is raised only when every stream with a path
+    failed. :class:`LogNotFoundError` and transport errors propagate.
+    """
+    if location is None:
+        location = resolve_log_paths(
+            job_id,
+            run_cmd,
+            job_name=job_name,
+            search_dirs=search_dirs,
+            find_run_cmd=find_run_cmd,
+        )
+    tail = last_n if stdout_offset == 0 and stderr_offset == 0 else None
+    forward_run = read_run_cmd or run_cmd
+
+    def read(path: str, offset: int) -> LogRead:
+        if tail is not None:
+            return read_tail_lines(path, run_cmd, tail, local=local)
+        return read_log(
+            path, forward_run, offset=offset, max_bytes=sys.maxsize, local=local
+        )
+
+    streams = [(location.stdout, stdout_offset)]
+    if location.stderr != location.stdout:
+        streams.append((location.stderr, stderr_offset))
+    results: list[tuple[str, int]] = []
+    failures: list[LogUnreadableError] = []
+    for path, offset in streams:
+        if path is None:
+            results.append(("", offset))
+            continue
+        try:
+            r = read(path, offset)
+        except LogUnreadableError as exc:
+            failures.append(exc)
+            results.append(("", offset))
+            continue
+        results.append((r.content, r.next_offset))
+    if failures and len(failures) == sum(1 for p, _ in streams if p is not None):
+        raise failures[0]
+
+    (stdout, out_offset), *rest = results
+    stderr, err_offset = rest[0] if rest else ("", stderr_offset)
+    return JobLogChunk(stdout, stderr, out_offset, err_offset, location)

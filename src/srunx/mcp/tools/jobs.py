@@ -10,7 +10,6 @@ shell calls.
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -41,7 +40,12 @@ from srunx.runtime.sbatch.plan import (
 )
 from srunx.runtime.sbatch.request import SbatchPlan, SbatchRequest
 from srunx.runtime.sbatch.submit import submit_sbatch
-from srunx.slurm.logs import LogNotFoundError, read_log, resolve_log_paths
+from srunx.slurm.logs import (
+    LogNotFoundError,
+    default_search_dirs,
+    read_log,
+    resolve_log_paths,
+)
 from srunx.slurm.protocols import JobSnapshot
 from srunx.slurm.queue_filters import (
     compile_patterns,
@@ -610,14 +614,6 @@ def _check_log_args(
     return None
 
 
-def _log_search_dirs(transport_type: str) -> list[str]:
-    """Absolute directories for the filename-pattern fallback (local only)."""
-    if transport_type != "local":
-        return []
-    dirs = [os.environ.get("SLURM_LOG_DIR", ""), os.getcwd()]
-    return [d for d in dirs if d.startswith("/")]
-
-
 @blocking_tool()
 def get_job_logs(
     job_id: str,
@@ -668,7 +664,7 @@ def get_job_logs(
                 job_id,
                 run,
                 job_name=job_name,
-                search_dirs=_log_search_dirs(rt.transport_type),
+                search_dirs=default_search_dirs(rt.transport_type),
             )
             wanted = ("stdout", "stderr") if stream == "both" else (stream,)
             paths = {"stdout": loc.stdout, "stderr": loc.stderr}

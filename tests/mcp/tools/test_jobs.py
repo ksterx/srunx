@@ -1321,6 +1321,64 @@ class TestGetJobLogsNotFound:
             r = get_job_logs(job_id="55", cluster="prod", stream="stderr")
         assert r["error_code"] == "log_not_found"
 
+    def test_ssh_pattern_stage_searches_home_and_slurm_log_dir(
+        self, tmp_path, monkeypatch
+    ):
+        """Before #272 an SSH cluster had no fallback directories at all."""
+        home = tmp_path / "home"
+        (home / "proj" / "logs").mkdir(parents=True)
+        log = home / "proj" / "logs" / "slurm-55.out"
+        log.write_text("found in home\n")
+        monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path / "slurm-logs"))
+        finds: list[list[str]] = []
+
+        def fake(argv):
+            if argv[0] in {"scontrol", "squeue", "sacct"}:
+                return "", "", 1
+            if argv[:2] == ["sh", "-c"] and "$HOME" in argv[2]:
+                return f"srunx-home={home}\n", "", 0
+            if argv[0] == "find":
+                finds.append(list(argv[1:4]))
+            return None
+
+        with _patch_logs(_make_rt("ssh"), _real_runner_with(fake)):
+            r = get_job_logs(job_id="55", cluster="prod", stream="stdout")
+        assert r["success"] is True, r
+        assert r["source"] == "pattern"
+        assert r["stdout"]["path"] == str(log)
+        assert finds == [
+            [str(tmp_path / "slurm-logs"), "-maxdepth", "1"],
+            [str(home), "-maxdepth", "3"],
+        ]
+
+    def test_ssh_not_found_names_the_searched_dirs(self, monkeypatch):
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+
+        def fake(argv):
+            if argv[:2] == ["sh", "-c"] and "$HOME" in argv[2]:
+                return "srunx-home=/home/alice\n", "", 0
+            return "", "", 1
+
+        with _patch_logs(_make_rt("ssh"), fake):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["error_code"] == "log_not_found"
+        assert r["tried"][-1] == "pattern: no match in /home/alice"
+
+    def test_unreachable_cluster_is_unavailable_not_not_found(self):
+        from srunx.common.exceptions import SSHConnectError
+
+        calls: list[list[str]] = []
+
+        def down(argv):
+            calls.append(list(argv))
+            raise SSHConnectError("SSH connection failed: refused")
+
+        with _patch_logs(_make_rt("ssh"), down):
+            r = get_job_logs(job_id="55", cluster="prod")
+        assert r["success"] is False
+        assert r["error_code"] == "unavailable", r
+        assert len(calls) == 1
+
     def test_error_mapping_for_log_errors(self):
         from srunx.mcp.helpers import error_from_exception
         from srunx.slurm.logs import LogNotFoundError, LogUnreadableError

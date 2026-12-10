@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 
 import pytest
@@ -169,6 +170,200 @@ class TestResolveArrayLogPaths:
         out = "   StdOut=/w/%j.out\n   WorkDir=/w\n"
         loc = resolve_log_paths("123_4", FakeRunner((_is("scontrol"), out, 0)))
         assert loc.stdout == "/w/%j.out"
+
+    def test_pattern_search_finds_default_array_name(self):
+        # Nothing answers for the task, so its own id is unknown: the default
+        # ``slurm-%A_%a.out`` name is searched under the requested id.
+        run = FakeRunner(
+            (
+                lambda a: a[0] == "find" and "slurm-123_4.out" in a,
+                "/l/slurm-123_4.out\n",
+                0,
+            )
+        )
+        loc = resolve_log_paths("123_4", run, search_dirs=["/l"])
+        assert (loc.source, loc.stdout) == ("pattern", "/l/slurm-123_4.out")
+
+
+class TestResolverFieldParsing:
+    """Cases that used to be covered only through the SSH log reader."""
+
+    def test_squeue_padding_is_stripped(self):
+        run = FakeRunner(
+            (_squeue_field("StdOut"), "/x/y/z.log" + " " * 2038 + "\n", 0),
+            (_squeue_field("StdErr"), "(null)" + " " * 2042 + "\n", 0),
+        )
+        loc = resolve_log_paths("42", run)
+        assert (loc.stdout, loc.stderr) == ("/x/y/z.log", None)
+
+    def test_stderr_only_path_is_a_result(self):
+        run = FakeRunner(
+            (_squeue_field("StdOut"), "(null)\n", 0),
+            (_squeue_field("StdErr"), "/d/run.err\n", 0),
+        )
+        loc = resolve_log_paths("77", run)
+        assert (loc.source, loc.stdout, loc.stderr) == ("squeue", None, "/d/run.err")
+        assert not any(c[0] == "find" for c in run.calls)
+
+    def test_scontrol_path_with_spaces(self):
+        out = SCONTROL_PLAIN.replace(
+            "/home/alice/proj/logs/train_55.out", "/home/alice/my proj/o.out"
+        )
+        loc = resolve_log_paths("55", FakeRunner((_is("scontrol"), out, 0)))
+        assert loc.stdout == "/home/alice/my proj/o.out"
+
+
+HOME_CMD = ["sh", "-c", 'printf "srunx-home=%s\\n" "$HOME"']
+
+
+def _home(path: str) -> tuple[Callable[[Sequence[str]], bool], str, int]:
+    return (lambda a: list(a) == HOME_CMD, f"Welcome!\nsrunx-home={path}\n", 0)
+
+
+class TestSearchDirs:
+    def test_bare_string_is_depth_one(self):
+        run = FakeRunner()
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run, search_dirs=["/logs"])
+        (find,) = [c for c in run.calls if c[0] == "find"]
+        assert find[1:4] == ["/logs", "-maxdepth", "1"]
+
+    def test_search_dir_depth(self):
+        from srunx.slurm.logs import SearchDir
+
+        run = FakeRunner()
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run, search_dirs=[SearchDir("/logs", 3)])
+        (find,) = [c for c in run.calls if c[0] == "find"]
+        assert find[1:4] == ["/logs", "-maxdepth", "3"]
+
+    def test_home_expanded_once_where_the_logs_live(self):
+        from srunx.slurm.logs import SearchDir
+
+        run = FakeRunner(_home("/home/alice"))
+        with pytest.raises(LogNotFoundError) as ei:
+            resolve_log_paths(
+                "55", run, search_dirs=[SearchDir("~/logs"), SearchDir("~", 3)]
+            )
+        assert run.calls.count(HOME_CMD) == 1
+        finds = [c[1:4] for c in run.calls if c[0] == "find"]
+        assert finds == [
+            ["/home/alice/logs", "-maxdepth", "1"],
+            ["/home/alice", "-maxdepth", "3"],
+        ]
+        assert "/home/alice/logs, /home/alice" in ei.value.tried[-1]
+
+    def test_home_not_asked_when_an_earlier_source_answers(self):
+        from srunx.slurm.logs import SearchDir
+
+        run = FakeRunner((_is("scontrol"), SCONTROL_PLAIN, 0), _home("/h"))
+        resolve_log_paths("55", run, search_dirs=[SearchDir("~", 3)])
+        assert HOME_CMD not in run.calls
+
+    def test_unknown_home_skips_tilde_dirs(self):
+        from srunx.slurm.logs import SearchDir
+
+        run = FakeRunner((lambda a: list(a) == HOME_CMD, "no marker\n", 0))
+        with pytest.raises(LogNotFoundError) as ei:
+            resolve_log_paths("55", run, search_dirs=[SearchDir("~", 3), "/abs"])
+        finds = [c[1] for c in run.calls if c[0] == "find"]
+        assert finds == ["/abs"]
+        assert "home directory unknown" in ei.value.tried[-1]
+
+    def test_find_run_cmd_runs_every_find(self):
+        old_row = "/w|job|bob|55|55\n"
+        run = FakeRunner(
+            (lambda a: a[0] == "sacct" and a[-1].startswith("WorkDir"), old_row, 0)
+        )
+        slow = FakeRunner()
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run, search_dirs=["/logs"], find_run_cmd=slow)
+        assert not any(c[0] == "find" for c in run.calls)
+        assert [c[1] for c in slow.calls] == ["/w", "/logs"]
+        assert all(c[0] == "find" for c in slow.calls)
+
+
+class TestDefaultSearchDirs:
+    def test_local_uses_slurm_log_dir_and_cwd(self, monkeypatch, tmp_path):
+        from srunx.slurm.logs import SearchDir, default_search_dirs
+
+        monkeypatch.setenv("SLURM_LOG_DIR", "/var/slurm-logs")
+        monkeypatch.chdir(tmp_path)
+        assert default_search_dirs("local") == [
+            SearchDir("/var/slurm-logs", 1),
+            SearchDir(os.getcwd(), 1),
+        ]
+
+    def test_ssh_uses_slurm_log_dir_and_home_depth_three(self, monkeypatch):
+        from srunx.slurm.logs import SearchDir, default_search_dirs
+
+        monkeypatch.setenv("SLURM_LOG_DIR", "/var/slurm-logs")
+        assert default_search_dirs("ssh") == [
+            SearchDir("/var/slurm-logs", 1),
+            SearchDir("~", 3),
+        ]
+
+    @pytest.mark.parametrize("value", ["", "logs/slurm", "~/logs/slurm"])
+    def test_non_absolute_slurm_log_dir_is_ignored(self, monkeypatch, value):
+        from srunx.slurm.logs import SearchDir, default_search_dirs
+
+        monkeypatch.setenv("SLURM_LOG_DIR", value)
+        assert default_search_dirs("ssh") == [SearchDir("~", 3)]
+
+    @pytest.mark.parametrize("transport", ["local", "ssh"])
+    def test_tmp_is_never_a_default(self, monkeypatch, transport):
+        from srunx.slurm.logs import default_search_dirs
+
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        paths = [d.path for d in default_search_dirs(transport)]
+        assert not any(p == "/tmp" or p.startswith("/tmp/") for p in paths)
+        assert "/var/log/slurm" not in paths
+
+    def test_ssh_lookup_searches_home_not_tmp(self, monkeypatch):
+        from srunx.slurm.logs import default_search_dirs
+
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        run = FakeRunner(_home("/home/alice"))
+        with pytest.raises(LogNotFoundError):
+            resolve_log_paths("55", run, search_dirs=default_search_dirs("ssh"))
+        finds = [c[1:4] for c in run.calls if c[0] == "find"]
+        assert finds == [["/home/alice", "-maxdepth", "3"]]
+
+
+class TestTransportFailures:
+    """No answer from the cluster is not "no log" (#282)."""
+
+    def test_connection_error_stops_the_lookup(self):
+        from srunx.common.exceptions import TransportConnectionError
+
+        calls: list[list[str]] = []
+
+        def down(argv: Sequence[str]) -> tuple[str, str, int]:
+            calls.append(list(argv))
+            raise TransportConnectionError("SSH connection failed")
+
+        with pytest.raises(TransportConnectionError):
+            resolve_log_paths("55", down, search_dirs=["/logs"])
+        assert len(calls) == 1
+
+    def test_timeout_during_a_find_is_raised(self):
+        from srunx.common.exceptions import TransportTimeoutError
+
+        def slow(argv: Sequence[str]) -> tuple[str, str, int]:
+            raise TransportTimeoutError("SSH command timed out")
+
+        with pytest.raises(TransportTimeoutError):
+            resolve_log_paths("55", FakeRunner(), search_dirs=["/l"], find_run_cmd=slow)
+
+    def test_read_raises_transport_error_not_unreadable(self):
+        from srunx.common.exceptions import TransportTimeoutError
+        from srunx.slurm.logs import read_log
+
+        def slow(argv: Sequence[str]) -> tuple[str, str, int]:
+            raise TransportTimeoutError("SSH command timed out")
+
+        with pytest.raises(TransportTimeoutError):
+            read_log("/x", slow)
 
 
 def test_expand_slurm_filename():
@@ -528,3 +723,212 @@ class TestReadLogGrowingFile:
             str(f), lambda a: ("", "", 1), local=True, tail_lines=10, max_bytes=100
         )
         assert (r.content, r.next_offset) == ("a\nb\nc\n", 6)
+
+
+def _local_runner(calls: list[list[str]] | None = None):
+    import subprocess
+
+    def run(argv: Sequence[str]) -> tuple[str, str, int]:
+        if calls is not None:
+            calls.append(list(argv))
+        # Popen: the autouse conftest fixture replaces subprocess.run.
+        p = subprocess.Popen(
+            list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        out, err = p.communicate()
+        return out, err, p.returncode
+
+    return run
+
+
+class TestReadTailLines:
+    @pytest.mark.parametrize("local", [True, False])
+    def test_exact_line_count_and_offset_at_size(self, tmp_path, local):
+        from srunx.slurm.logs import read_tail_lines
+
+        f = tmp_path / "a.out"
+        f.write_text("".join(f"line{i}\n" for i in range(100)))
+        r = read_tail_lines(str(f), _local_runner(), 3, local=local)
+        assert r.content == "line97\nline98\nline99\n"
+        assert r.truncated is True
+        assert r.next_offset == r.size == f.stat().st_size
+
+    def test_small_tail_is_one_window_read(self, tmp_path):
+        from srunx.slurm.logs import read_tail_lines
+
+        f = tmp_path / "a.out"
+        f.write_text("".join(f"line{i}\n" for i in range(10_000)))
+        calls: list[list[str]] = []
+        read_tail_lines(str(f), _local_runner(calls), 10, local=False)
+        assert [c[0] for c in calls] == ["wc", "sh"]
+        # The window is 64 KiB, not the whole file.
+        assert calls[1][-1] == str(64 * 1024)
+
+    @pytest.mark.parametrize("local", [True, False])
+    def test_fewer_lines_than_asked_is_the_whole_file(self, tmp_path, local):
+        from srunx.slurm.logs import read_tail_lines
+
+        f = tmp_path / "a.out"
+        f.write_text("a\nb\n")
+        r = read_tail_lines(str(f), _local_runner(), 10, local=local)
+        assert (r.content, r.truncated, r.next_offset) == ("a\nb\n", False, 4)
+
+    @pytest.mark.parametrize("local", [True, False])
+    def test_window_grows_for_long_lines(self, tmp_path, local):
+        from srunx.slurm.logs import read_tail_lines
+
+        long_a, long_b = "A" * 100_000, "B" * 100_000
+        f = tmp_path / "a.out"
+        f.write_text(f"{long_a}\n{long_b}\n")
+        r = read_tail_lines(str(f), _local_runner(), 1, local=local)
+        assert r.content == f"{long_b}\n"
+        r = read_tail_lines(str(f), _local_runner(), 2, local=local)
+        assert r.content == f"{long_a}\n{long_b}\n"
+        assert r.truncated is False
+
+    @pytest.mark.parametrize("local", [True, False])
+    def test_cap_bounds_the_read_and_drops_the_partial_line(self, tmp_path, local):
+        from srunx.slurm.logs import read_tail_lines
+
+        f = tmp_path / "a.out"
+        f.write_text("".join(f"L{i:04d}" + "x" * 1000 + "\n" for i in range(200)))
+        r = read_tail_lines(str(f), _local_runner(), 100, local=local, cap=32 * 1024)
+        assert len(r.content.encode()) <= 32 * 1024
+        assert r.content.startswith("L")  # no partial first line
+        assert r.content.endswith("L0199" + "x" * 1000 + "\n")
+        assert r.truncated is True
+        assert r.next_offset == f.stat().st_size
+
+    def test_empty_file(self, tmp_path):
+        from srunx.slurm.logs import read_tail_lines
+
+        f = tmp_path / "a.out"
+        f.write_text("")
+        r = read_tail_lines(str(f), _local_runner(), 5, local=True)
+        assert (r.content, r.next_offset, r.size) == ("", 0, 0)
+
+
+def _located(stdout: str | None, stderr: str | None):
+    from srunx.slurm.logs import LogLocation
+
+    return LogLocation(stdout, stderr, "scontrol", "/w")
+
+
+def _never(argv: Sequence[str]) -> tuple[str, str, int]:
+    raise AssertionError(f"unexpected command: {argv}")
+
+
+class TestReadJobLogs:
+    def test_resolves_and_reads_both_streams(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        out, err = tmp_path / "o.out", tmp_path / "o.err"
+        out.write_text("hello\n")
+        err.write_text("oops\n")
+        scontrol = f"JobId=55 JobName=t\n   StdOut={out}\n   StdErr={err}\n"
+        run = FakeRunner((_is("scontrol"), scontrol, 0))
+        chunk = read_job_logs("55", run, local=True)
+        assert (chunk.stdout, chunk.stderr) == ("hello\n", "oops\n")
+        assert (chunk.stdout_offset, chunk.stderr_offset) == (6, 5)
+        assert chunk.location.source == "scontrol"
+
+    def test_supplied_location_skips_the_lookup(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("0123456789")
+        chunk = read_job_logs(
+            "55",
+            _never,
+            local=True,
+            stdout_offset=4,
+            location=_located(str(out), None),
+        )
+        assert (chunk.stdout, chunk.stdout_offset) == ("456789", 10)
+        assert (chunk.stderr, chunk.stderr_offset) == ("", 0)
+
+    def test_same_path_stderr_is_not_read_twice(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("merged\n")
+        loc = _located(str(out), str(out))
+        chunk = read_job_logs("55", _never, local=True, stderr_offset=3, location=loc)
+        assert (chunk.stdout, chunk.stderr) == ("merged\n", "")
+        assert chunk.stderr_offset == 3
+
+    def test_last_n_only_when_both_offsets_are_zero(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("a\nb\nc\n")
+        loc = _located(str(out), None)
+        first = read_job_logs("55", _never, local=True, last_n=1, location=loc)
+        assert (first.stdout, first.stdout_offset) == ("c\n", 6)
+        later = read_job_logs(
+            "55", _never, local=True, last_n=1, stdout_offset=2, location=loc
+        )
+        assert later.stdout == "b\nc\n"
+
+    def test_one_unreadable_stream_keeps_its_offset(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("ok\n")
+        loc = _located(str(out), str(tmp_path / "missing.err"))
+        chunk = read_job_logs("55", _never, local=True, stderr_offset=7, location=loc)
+        assert (chunk.stdout, chunk.stderr, chunk.stderr_offset) == ("ok\n", "", 7)
+
+    def test_every_stream_unreadable_raises(self, tmp_path):
+        from srunx.slurm.logs import LogUnreadableError, read_job_logs
+
+        loc = _located(str(tmp_path / "a"), str(tmp_path / "b"))
+        with pytest.raises(LogUnreadableError):
+            read_job_logs("55", _never, local=True, location=loc)
+
+    def test_not_found_propagates(self):
+        from srunx.slurm.logs import read_job_logs
+
+        with pytest.raises(LogNotFoundError):
+            read_job_logs("55", FakeRunner(), local=True)
+
+    def test_runners_split_lookup_search_and_unbounded_reads(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        log = tmp_path / "x_55.log"
+        log.write_text("data\n")
+        quick: list[list[str]] = []
+        slow: list[list[str]] = []
+
+        def fake_quick(argv: Sequence[str]) -> tuple[str, str, int]:
+            quick.append(list(argv))
+            return "", "", 1
+
+        chunk = read_job_logs(
+            "55",
+            fake_quick,
+            local=False,
+            search_dirs=[str(tmp_path)],
+            find_run_cmd=_local_runner(slow),
+            read_run_cmd=_local_runner(slow),
+        )
+        assert chunk.stdout == "data\n"
+        assert {c[0] for c in quick} == {"scontrol", "squeue", "sacct"}
+        assert [c[0] for c in slow] == ["find", "wc", "sh"]
+
+    def test_tail_reads_use_the_quick_runner(self, tmp_path):
+        from srunx.slurm.logs import read_job_logs
+
+        out = tmp_path / "o.out"
+        out.write_text("a\nb\n")
+        quick: list[list[str]] = []
+        chunk = read_job_logs(
+            "55",
+            _local_runner(quick),
+            local=False,
+            last_n=1,
+            read_run_cmd=_never,
+            location=_located(str(out), None),
+        )
+        assert chunk.stdout == "b\n"
+        assert [c[0] for c in quick] == ["wc", "sh"]
