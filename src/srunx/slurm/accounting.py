@@ -350,7 +350,9 @@ STATE_QUERY_TIMEOUT = 20
 # (unsetting it does nothing), never an invalid name (an error that ends
 # ``sh``), and a name holds no blank or glob character. No ``!``: a csh /
 # tcsh login shell expands it as a history event even inside single quotes
-# (#272). A variable that cannot be unset (read-only) ends the command, exit 1.
+# (#272). The ``sh`` is a new process, so a variable a login profile made
+# read-only reaches it as a plain exported one and is unset as well; the
+# ``|| exit 1`` is only a guard and does not trigger in practice.
 _DROP_QUERY_ENV = (
     'for v in $(env | grep -E "^('
     + "|".join(QUERY_ENV_PREFIXES)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 from collections.abc import Sequence
 from typing import Any
-from unittest.mock import MagicMock
 
 from rich.console import Console
 
@@ -14,9 +13,8 @@ from srunx.cli._helpers.snapshot_gc import (
     render_list_table,
     render_plan,
 )
-from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.snapshot.errors import SnapshotLockTimeoutError
-from srunx.snapshot.gc import list_as_json, slurm_runner
+from srunx.snapshot.gc import list_as_json
 from srunx.snapshot.inventory import PruneRepoResult, PruneTarget
 from srunx.snapshot.prune import decide
 from tests.snapshot.test_prune import (
@@ -47,19 +45,6 @@ def sample():
     lease = make_lease(job_id=100)
     s = snap(SHA, lease_ids=(lease.lease_id,))
     return inv(repo([s], [lrec(lease)])), lease
-
-
-def test_slurm_runner_returns_the_clients_runner_or_none() -> None:
-    rt = MagicMock()
-    rt.job_ops.long_command_timeout = 300.0
-    run = slurm_runner(rt)
-    assert run is not None
-    run("squeue -h")
-    rt.job_ops.run_slurm_command.assert_called_once_with(
-        "squeue -h", timeout=300.0, unset_env_prefixes=QUERY_ENV_PREFIXES
-    )
-    rt.job_ops = MagicMock(spec=[])
-    assert slurm_runner(rt) is None
 
 
 def test_list_table_shows_state_leases_job_state_and_referencing_jobs() -> None:

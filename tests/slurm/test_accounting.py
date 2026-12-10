@@ -168,21 +168,28 @@ class TestStateQueryEnvLoop:
         assert "\n" not in argv[2]
 
     @staticmethod
-    def _run(shell: str, tmp_path, prefix: str = ""):
+    def _run(shell: str, tmp_path, parent: str = ""):
+        """Run the query's ``sh -c`` under ``shell``; with ``parent``, as a
+        child of a bash that ran ``parent`` first (a login profile)."""
+        import shlex
         import shutil
         import subprocess
 
         from srunx.slurm.accounting import state_query_argv
 
         path = shutil.which(shell)
-        if path is None:
-            pytest.skip(f"{shell} is not installed")
+        bash = shutil.which("bash")
+        if path is None or bash is None:
+            pytest.skip(f"{shell} or bash is not installed")
         shim = tmp_path / "squeue"
         shim.write_text(_SHOW_ENV)
         shim.chmod(0o755)
         argv = state_query_argv("squeue", ["--noheader"])
+        cmd = [path, "-c", argv[2], *argv[3:]]
+        if parent:
+            cmd = [bash, "-c", parent + shlex.join(cmd)]
         return subprocess.run(
-            [path, "-c", prefix + argv[2], *argv[3:]],
+            cmd,
             env={
                 "PATH": f"{tmp_path}:/usr/bin:/bin",
                 "SQUEUE_STATES": "PENDING",
@@ -209,10 +216,13 @@ class TestStateQueryEnvLoop:
         assert "ML=a" in lines  # the multi-line value is passed on unchanged
 
     @pytest.mark.parametrize("shell", ["sh", "dash", "bash"])
-    def test_read_only_variable_stops_the_command(
+    def test_variable_read_only_in_the_profile_is_dropped(
         self, shell: str, tmp_path, real_subprocess: None
     ) -> None:
-        done = self._run(shell, tmp_path, prefix="readonly SQUEUE_STATES; ")
+        # A profile's ``readonly`` holds in the login shell only: the query's
+        # ``sh`` is a new process, where the variable is a plain exported one.
+        done = self._run(shell, tmp_path, parent="readonly SQUEUE_STATES; ")
 
-        assert done.returncode != 0
-        assert "STATES=" not in done.stdout
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.splitlines()
+        assert {"STATES=unset", "LOCAL=unset", "KEEP=1"} <= set(lines)
