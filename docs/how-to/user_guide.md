@@ -564,6 +564,11 @@ at `sbatch`'s own output and exit code (login-script output does not count):
   `srunx sbatch` exits 1, and a workflow does not retry that job: check
   `srunx squeue` before you submit it again.
 
+A local cluster's `sbatch` follows the same rule. srunx runs it with
+`--parsable`, so a line with only the job id (`<id>`, or `<id>;<cluster>` in a
+federation) takes the place of `Submitted batch job <id>`. If `sbatch` cannot
+be started (for example it is not installed), nothing was submitted.
+
 A job that is already running is not resubmitted when the cluster stops
 answering: the workflow keeps polling its state until the cluster answers
 again.
