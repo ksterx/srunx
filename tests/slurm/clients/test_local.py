@@ -744,6 +744,101 @@ SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
 SACCT_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,...]"
 
 
+class TestAccountingBehind:
+    """#297: squeue lists every unfinished job, so a job it did not list has
+    ended. When sacct still calls it unfinished, accounting has not recorded
+    the end yet: the id is answered ``UNKNOWN``, which the poller skips."""
+
+    @staticmethod
+    def _run(
+        *,
+        squeue: str = "",
+        squeue_rc: int = 0,
+        squeue_err: str = "",
+        squeue_missing: bool = False,
+        sacct: str = "",
+        ids: list[str],
+    ):
+        def fake(cmd: list[str], **_kw: object) -> MagicMock:
+            if cmd[0] == "squeue":
+                if squeue_missing:
+                    raise FileNotFoundError(2, "No such file or directory", "squeue")
+                return _completed(squeue, returncode=squeue_rc, stderr=squeue_err)
+            return _completed(sacct)
+
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake),
+            patch(
+                "srunx.observability.storage.cli_helpers.recorded_array_ids",
+                side_effect=lambda _ids, *, scheduler_key: set(),
+            ),
+        ):
+            return LocalClient().queue_by_ids(ids)
+
+    @pytest.mark.parametrize("lagging", ["PENDING", "RUNNING"])
+    def test_unfinished_in_sacct_but_gone_from_squeue_is_unknown(
+        self, lagging: str
+    ) -> None:
+        result = self._run(
+            squeue="8|RUNNING|2026-01-01T00:00:00|0:10|n1\n",
+            sacct=f"7|{lagging}|N/A|N/A|0:10|n1\n",
+            ids=["7", "8"],
+        )
+        assert result["7"].status == "UNKNOWN"
+        assert result["8"].status == "RUNNING"
+
+    def test_single_id_invalid_job_id_is_a_complete_answer(self) -> None:
+        result = self._run(
+            squeue_rc=1,
+            squeue_err="slurm_load_jobs error: Invalid job id specified",
+            sacct="7|RUNNING|N/A|N/A|0:10|n1\n",
+            ids=["7"],
+        )
+        assert result["7"].status == "UNKNOWN"
+
+    def test_finished_in_sacct_stands(self) -> None:
+        result = self._run(sacct="7|COMPLETED|N/A|N/A|0:10|n1\n", ids=["7"])
+        assert result["7"].status == "COMPLETED"
+
+    @pytest.mark.parametrize(
+        ("squeue_rc", "squeue_err", "squeue_missing"),
+        [
+            (1, "slurm_load_jobs error: Unable to contact slurm controller", False),
+            # Several ids: squeue omits unknown ids and exits 0, so this error
+            # does not say which jobs left the queue.
+            (1, "slurm_load_jobs error: Invalid job id specified", False),
+            (0, "", True),
+        ],
+    )
+    def test_without_a_squeue_answer_sacct_stands(
+        self, squeue_rc: int, squeue_err: str, squeue_missing: bool
+    ) -> None:
+        result = self._run(
+            squeue_rc=squeue_rc,
+            squeue_err=squeue_err,
+            squeue_missing=squeue_missing,
+            sacct="7|RUNNING|N/A|N/A|0:10|n1\n8|PENDING|N/A|N/A|0:00|\n",
+            ids=["7", "8"],
+        )
+        assert result["7"].status == "RUNNING"
+        assert result["8"].status == "PENDING"
+
+    def test_array_parent_unfinished_only_in_sacct_is_unknown(self) -> None:
+        result = self._run(
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n123_2|RUNNING|N/A|N/A|0:10|n1\n",
+            ids=["123"],
+        )
+        assert result["123"].status == "UNKNOWN"
+
+    def test_task_id_unfinished_only_in_sacct_is_unknown(self) -> None:
+        result = self._run(
+            squeue="123_[5-6]|PENDING|N/A|0:00|\n",
+            sacct="123_4|RUNNING|N/A|N/A|0:10|n1\n",
+            ids=["123_4"],
+        )
+        assert result["123_4"].status == "UNKNOWN"
+
+
 class TestLocalStatusArrayParent:
     """``status("123")`` for an array uses the same aggregation as SSH."""
 

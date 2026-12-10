@@ -261,6 +261,11 @@ def queue_by_ids(
     ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
     array that still cannot be read makes the parent ``UNKNOWN``.
 
+    ``squeue`` lists every unfinished job, so when it answered, a job it
+    did not list has ended. If ``sacct`` still calls such a job
+    unfinished, accounting has not recorded the end yet, and the job is
+    answered ``UNKNOWN`` (#297).
+
     With ``strict=True``, a ``squeue`` that failed (other than "Invalid job
     id") together with an unavailable ``sacct`` raises
     :class:`~srunx.common.exceptions.SchedulerUnavailableError` instead of
@@ -279,6 +284,7 @@ def queue_by_ids(
 
     # --- squeue: active jobs ---
     squeue_failure: str | None = None
+    squeue_answered = True
     try:
         squeue_out = _run_slurm_cmd(
             client,
@@ -295,8 +301,12 @@ def queue_by_ids(
         # squeue may fail if NO job IDs are currently in the queue;
         # this is normal when all queried jobs have already completed.
         squeue_out = ""
-        if not is_invalid_job_id_error(str(exc)):
+        invalid_id = is_invalid_job_id_error(str(exc))
+        if not invalid_id:
             squeue_failure = str(exc)
+        # Asked for several ids, squeue omits unknown ones and exits 0, so
+        # ``Invalid job id`` then does not say which jobs left the queue.
+        squeue_answered = invalid_id and len(ids) == 1
 
     squeue_rows = parse_squeue_status_rows(squeue_out, unreadable=unreadable)
 
@@ -360,6 +370,7 @@ def queue_by_ids(
         probe=probe,
         recorded_arrays=recorded,
         unreadable=unreadable,
+        behind=set() if squeue_answered else None,
     )
     # Neither source could be asked (and scontrol found nothing either).
     if strict and squeue_failure is not None and accounting_down and not result:

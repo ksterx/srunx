@@ -987,6 +987,118 @@ class TestArrayParentState:
         assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
 
 
+class TestAccountingBehindOverSsh:
+    """#297: a job squeue did not list has ended; sacct still calling it
+    unfinished is a lagging accounting DB, answered ``UNKNOWN``."""
+
+    @staticmethod
+    def _client(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        squeue: str | Exception = "",
+        sacct: str = "",
+        scontrol: str | None = None,
+    ) -> SlurmSSHClient:
+        def fake(_a: object, cmd: str, **_kw: object) -> str:
+            if cmd.startswith("squeue"):
+                if isinstance(squeue, Exception):
+                    raise squeue
+                return squeue
+            if cmd.startswith("sacct"):
+                return sacct
+            if scontrol is None:
+                raise RuntimeError("no scontrol record")
+            return scontrol
+
+        monkeypatch.setattr("srunx.slurm.clients._ssh_queries._run_slurm_cmd", fake)
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: set(),
+        )
+        adapter = object.__new__(SlurmSSHClient)
+        adapter._profile_name = "dgx"  # type: ignore[attr-defined]
+        return adapter
+
+    @pytest.mark.parametrize("lagging", ["PENDING", "RUNNING"])
+    def test_unfinished_in_sacct_but_gone_from_squeue_is_unknown(
+        self, monkeypatch: pytest.MonkeyPatch, lagging: str
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            squeue="8|RUNNING|2026-01-01T00:00:00|0:10|n1\n",
+            sacct=f"7|{lagging}|N/A|N/A|0:10|n1|0:0|train\n",
+        )
+        result = adapter.queue_by_ids(["7", "8"])
+        assert result["7"].status == "UNKNOWN"
+        assert result["7"].name == "train"
+        assert result["8"].status == "RUNNING"
+
+    def test_single_id_invalid_job_id_is_a_complete_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            squeue=RuntimeError(
+                "Remote command failed (1): slurm_load_jobs error: Invalid job id"
+            ),
+            sacct="7|RUNNING|N/A|N/A|0:10|n1\n",
+        )
+        assert adapter.queue_by_ids(["7"])["7"].status == "UNKNOWN"
+
+    def test_finished_in_sacct_stands(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = self._client(monkeypatch, sacct="7|COMPLETED|N/A|N/A|0:10|n1\n")
+        assert adapter.queue_by_ids(["7"])["7"].status == "COMPLETED"
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            "Remote command failed (1): Unable to contact slurm controller",
+            # Several ids: squeue omits unknown ids and exits 0, so this error
+            # does not say which jobs left the queue.
+            "Remote command failed (1): slurm_load_jobs error: Invalid job id",
+        ],
+    )
+    def test_without_a_squeue_answer_sacct_stands(
+        self, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            squeue=RuntimeError(failure),
+            sacct="7|RUNNING|N/A|N/A|0:10|n1\n8|PENDING|N/A|N/A|0:00|\n",
+        )
+        result = adapter.queue_by_ids(["7", "8"])
+        assert result["7"].status == "RUNNING"
+        assert result["8"].status == "PENDING"
+
+    def test_scontrol_answer_for_a_job_sacct_lacks_still_stands(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """scontrol asks the controller, not the accounting DB."""
+        adapter = self._client(
+            monkeypatch, scontrol="JobId=7 JobState=PENDING Reason=BeginTime"
+        )
+        assert adapter.queue_by_ids(["7"])["7"].status == "PENDING"
+
+    def test_array_parent_unfinished_only_in_sacct_is_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            sacct="123_1|COMPLETED|N/A|N/A|0:10|n1\n123_[2-4]|PENDING|N/A|N/A|0:00|\n",
+        )
+        assert adapter.queue_by_ids(["123"])["123"].status == "UNKNOWN"
+
+    def test_task_id_unfinished_only_in_sacct_is_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = self._client(
+            monkeypatch,
+            squeue="123_[5-6]|PENDING|N/A|0:00|\n",
+            sacct="123_4|RUNNING|N/A|N/A|0:10|n1\n",
+        )
+        assert adapter.queue_by_ids(["123_4"])["123_4"].status == "UNKNOWN"
+
+
 # Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
 # unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).
 SQUEUE_CUT = "123_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"

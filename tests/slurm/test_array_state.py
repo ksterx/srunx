@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
+
+import pytest
 
 from srunx.slurm.array_state import (
     SEVERITY,
@@ -255,3 +258,139 @@ class TestResolveQueueByIds:
         )
         assert got["123_1"].status == "COMPLETED"
         assert got["124"].status == "RUNNING"
+
+
+def _rows(
+    *rows: tuple[str, str],
+) -> Callable[[list[str]], list[tuple[str, JobSnapshot]] | None]:
+    return lambda _ids: [(rid, _snap(status, name="train")) for rid, status in rows]
+
+
+class TestAccountingBehind:
+    """#297: with a ``squeue`` answer that lists every unfinished job, an
+    unfinished accounting answer for a job it did not list is a lagging
+    accounting DB, answered ``UNKNOWN`` and reported in ``behind``."""
+
+    @pytest.mark.parametrize("lagging", ["PENDING", "RUNNING", "SUSPENDED"])
+    def test_unfinished_accounting_answer_is_unknown(self, lagging: str) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["7", "8"],
+            [("8", _snap("RUNNING"))],
+            fetch_accounting=_rows(("7", lagging)),
+            behind=behind,
+        )
+        assert got["7"].status == "UNKNOWN"
+        assert got["7"].name == "train"
+        assert got["8"].status == "RUNNING"
+        assert behind == {"7"}
+
+    def test_finished_accounting_answer_stands(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["7"], [], fetch_accounting=_rows(("7", "COMPLETED")), behind=behind
+        )
+        assert got["7"].status == "COMPLETED"
+        assert behind == set()
+
+    def test_without_a_complete_queue_answer_accounting_stands(self) -> None:
+        """``squeue`` failed: nothing says the job has ended."""
+        got = resolve_queue_by_ids(["7"], [], fetch_accounting=_rows(("7", "RUNNING")))
+        assert got["7"].status == "RUNNING"
+
+    def test_probe_answer_is_the_controllers_and_stands(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["7"],
+            [],
+            fetch_accounting=lambda _i: [],
+            probe=lambda _j: _snap("PENDING"),
+            behind=behind,
+        )
+        assert got["7"].status == "PENDING"
+        assert behind == set()
+
+    def test_parent_with_unfinished_tasks_only_in_accounting_is_unknown(
+        self,
+    ) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123"],
+            [],
+            fetch_accounting=_rows(("123_1", "COMPLETED"), ("123_[2-5]", "PENDING")),
+            behind=behind,
+        )
+        assert got["123"].status == "UNKNOWN"
+        assert behind == {"123"}
+
+    def test_parent_whose_listed_tasks_are_finished_is_unknown(self) -> None:
+        """A finished task row in ``squeue`` does not keep the array queued."""
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123"],
+            [("123_1", _snap("COMPLETED"))],
+            fetch_accounting=_rows(("123_1", "COMPLETED"), ("123_2", "RUNNING")),
+            behind=behind,
+        )
+        assert got["123"].status == "UNKNOWN"
+        assert behind == {"123"}
+
+    def test_parent_with_a_listed_unfinished_task_is_not_behind(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123"],
+            [("123_2", _snap("RUNNING"))],
+            fetch_accounting=_rows(("123_2", "PENDING")),
+            behind=behind,
+        )
+        assert got["123"].status == "RUNNING"
+        assert behind == set()
+
+    def test_finished_parent_stands(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123"],
+            [],
+            fetch_accounting=_rows(("123_1", "COMPLETED"), ("123_2", "FAILED")),
+            behind=behind,
+        )
+        assert got["123"].status == "FAILED"
+        assert behind == set()
+
+    def test_task_id_not_listed_itself_is_unknown(self) -> None:
+        """A range row of the array is not the task's own row."""
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123_4"],
+            [("123_[5-6]", _snap("PENDING", is_array_range=True))],
+            fetch_accounting=_rows(("123_4", "RUNNING")),
+            behind=behind,
+        )
+        assert got["123_4"].status == "UNKNOWN"
+        assert behind == {"123_4"}
+
+    def test_unreadable_and_unknown_answers_are_not_behind(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123", "124"],
+            [],
+            fetch_accounting=_rows(("123_1", "RUNNING")),
+            recorded_arrays={"124"},
+            unreadable={"123"},
+            behind=behind,
+        )
+        assert got["123"].status == "UNKNOWN"
+        assert got["124"].status == "UNKNOWN"
+        assert behind == set()
+
+    def test_accounting_unavailable_is_not_behind(self) -> None:
+        behind: set[str] = set()
+        got = resolve_queue_by_ids(
+            ["123", "7"],
+            [],
+            fetch_accounting=_no_accounting,
+            recorded_arrays={"123"},
+            behind=behind,
+        )
+        assert got == {"123": JobSnapshot(status="UNKNOWN")}
+        assert behind == set()
