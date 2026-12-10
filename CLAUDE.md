@@ -138,9 +138,9 @@ spelling, same meaning, everywhere:
   `sbatch --snapshot` (`slurm_runner` in `src/srunx/snapshot/gc.py`), and the
   scontrol / squeue / sacct calls of the log lookup (CLI `tail`, Web, MCP
   `get_job_logs`). The runner that drops them also runs other commands of the
-  lookup: for CLI `tail` and Web, locally every command (`find` included) and
-  over SSH the `$HOME` lookup and tail reads (there `find` and forward reads
-  keep the variables); for MCP `get_job_logs`, the `$HOME` lookup and over SSH
+  lookup: for CLI `tail` on a local cluster every command (`find` included);
+  for CLI `tail` and Web over SSH the `$HOME` lookup and tail reads (`find` and
+  forward reads keep the variables); for MCP `get_job_logs`, the `$HOME` lookup and over SSH
   every read (tail and forward), while its `find` keeps them, locally too.
   Over SSH a read-only variable fails every command of that runner. The
   user-facing `srunx squeue` / `srunx sacct` / `srunx sinfo` keep the user's
