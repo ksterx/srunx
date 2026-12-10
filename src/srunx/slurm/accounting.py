@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import subprocess
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -27,7 +27,7 @@ from srunx.domain.job_ids import (
     normalize_job_id,
     try_parse_job_id,
 )
-from srunx.slurm.parsing import STEP_ID_RE
+from srunx.slurm.parsing import FULL_ARRAY_ENV, QUERY_ENV_PREFIXES, STEP_ID_RE
 from srunx.slurm.protocols import JobSnapshot, parse_slurm_duration
 
 if TYPE_CHECKING:
@@ -332,6 +332,7 @@ def filter_out_steps(rows: Iterable[SacctRow]) -> list[SacctRow]:
 
 
 # --- Batched state query (``srunx history`` refresh, #257) -----------------
+# The ``sacct`` half; :mod:`srunx.slurm.state_query` asks ``squeue`` first.
 
 SlurmRunner = Callable[[Sequence[str]], tuple[str, str, int]]
 """Argv runner returning ``(stdout, stderr, exit code)``; see
@@ -342,24 +343,38 @@ _STATE_QUERY_FORMAT = "JobID,State,Start,End,Elapsed"
 
 
 STATE_QUERY_TIMEOUT = 20
-# Run the command under coreutils ``timeout`` when the machine has it (the
-# snapshot code does the same); without it the command runs unbounded here
-# and only the caller's own deadline applies.
-_BOUNDED = (
+# POSIX sh (the local runner has no shell of its own, so no ``compgen``):
+# unset every exported :data:`QUERY_ENV_PREFIXES` variable. ``set -f`` and
+# the name check keep a line of a multi-line value from globbing or from
+# reaching ``unset`` as an invalid name (an error that ends ``sh``).
+_DROP_QUERY_ENV = (
+    "set -f; for v in $(env | cut -d= -f1); do case $v in "
+    "*[!A-Za-z0-9_]*) ;; "
+    + "|".join(f"{prefix}*" for prefix in QUERY_ENV_PREFIXES)
+    + ') unset "$v";; esac; done; set +f; '
+)
+# Then run the command under coreutils ``timeout`` when the machine has it
+# (the snapshot code does the same); without it the command runs unbounded
+# here and only the caller's own deadline applies.
+_BOUNDED = _DROP_QUERY_ENV + (
     "if command -v timeout >/dev/null 2>&1; "
     f'then exec timeout {STATE_QUERY_TIMEOUT} "$@"; else exec "$@"; fi'
 )
 
 
-def build_state_query_argv(job_ids: Sequence[str]) -> list[str]:
-    """``sacct`` argv asking for the state of *job_ids* in one call.
+def state_query_argv(command: str, args: Sequence[str]) -> list[str]:
+    """Argv running SLURM *command* for a state query.
 
-    ``SLURM_TIME_FORMAT=%s`` makes ``Start`` / ``End`` epoch seconds, so the
-    times do not depend on the cluster's time zone. ``--allocations`` drops
-    job steps; array tasks are allocations of their own and stay. The command
-    is limited to :data:`STATE_QUERY_TIMEOUT` seconds (exit 124) where
-    ``timeout`` exists.
+    Limited to :data:`STATE_QUERY_TIMEOUT` seconds (exit 124) where
+    ``timeout`` exists. Inherited ``SQUEUE_*`` / ``SACCT_*`` variables
+    (:data:`~srunx.common.slurm_env.QUERY_ENV_PREFIXES`) are removed first, so
+    a login profile cannot filter the rows. ``SLURM_TIME_FORMAT=%s`` prints times as epoch
+    seconds, so they do not depend on the cluster's time zone, and
+    :data:`~srunx.common.slurm_env.FULL_ARRAY_ENV` prints array task
+    expressions (``123_[5-9,...]``) in full; a cut expression no longer
+    parses.
     """
+    env = [f"{key}={value}" for key, value in FULL_ARRAY_ENV.items()]
     return [
         "sh",
         "-c",
@@ -367,17 +382,30 @@ def build_state_query_argv(job_ids: Sequence[str]) -> list[str]:
         "sh",
         "env",
         "SLURM_TIME_FORMAT=%s",
-        # Otherwise sacct cuts array task expressions (``123_[5-9,...]``) at
-        # 64 bytes and the row no longer parses.
-        "SLURM_BITSTR_LEN=0",
-        "sacct",
-        "--noheader",
-        "--parsable2",
-        "--allocations",
-        "--jobs",
-        ",".join(normalize_job_id(j) for j in job_ids),
-        f"--format={_STATE_QUERY_FORMAT}",
+        *env,
+        command,
+        *args,
     ]
+
+
+def build_state_query_argv(job_ids: Sequence[str]) -> list[str]:
+    """``sacct`` argv asking for the state of *job_ids* in one call.
+
+    See :func:`state_query_argv` (``Start`` / ``End`` as epoch seconds).
+    ``--allocations`` drops job steps; array tasks are allocations of their
+    own and stay.
+    """
+    return state_query_argv(
+        "sacct",
+        [
+            "--noheader",
+            "--parsable2",
+            "--allocations",
+            "--jobs",
+            ",".join(normalize_job_id(j) for j in job_ids),
+            f"--format={_STATE_QUERY_FORMAT}",
+        ],
+    )
 
 
 def _epoch(value: str) -> datetime | None:
@@ -435,49 +463,30 @@ def parse_state_rows(
     return rows
 
 
-def query_job_states(
-    run: SlurmRunner,
-    job_ids: Sequence[str],
-    *,
-    recorded_arrays: Collection[str] = frozenset(),
-) -> dict[str, JobSnapshot]:
-    """Ask ``sacct`` for the state of *job_ids*: one command per 500 ids.
+def fetch_state_rows(
+    run: SlurmRunner, job_ids: Sequence[str], *, unreadable: set[str]
+) -> list[tuple[str, JobSnapshot]]:
+    """Ask ``sacct`` for *job_ids*: one command per 500 ids.
 
-    Keys are the requested ids that accounting reported; an id it does not
-    report is absent. An array parent id is answered from its task and range
-    rows (:mod:`srunx.slurm.array_state`). A requested id that is not a task
-    id gets ``UNKNOWN`` when a row starting with it could not be read:
-    aggregating only the readable rows could call a still-running array
-    finished.
+    Returns the parsed allocation rows (task and range rows of an array
+    included; folding them into a parent is the resolver's job, see
+    :func:`srunx.slurm.state_query.query_job_states`). A row that cannot be
+    read adds its job id to *unreadable*.
 
     Raises:
         SchedulerUnavailableError: ``sacct`` exited non-zero (not installed,
-            no slurmdbd, permission denied). Nothing is guessed then.
+            no slurmdbd, permission denied, timed out). Nothing is guessed
+            then.
     """
-    from srunx.slurm.array_state import resolve_queue_by_ids
-
-    if not job_ids:
-        return {}
     ids = [normalize_job_id(j) for j in job_ids]
-    unreadable: set[str] = set()
-
-    def fetch(missing: list[str]) -> list[tuple[str, JobSnapshot]]:
-        rows: list[tuple[str, JobSnapshot]] = []
-        for start in range(0, len(missing), STATE_QUERY_CHUNK):
-            chunk = missing[start : start + STATE_QUERY_CHUNK]
-            stdout, stderr, rc = run(build_state_query_argv(chunk))
-            if rc != 0:
-                raise SchedulerUnavailableError(
-                    "SLURM accounting (sacct) is unavailable",
-                    detail=(stderr or "").strip() or f"sacct exit {rc}",
-                )
-            rows.extend(parse_state_rows(stdout, unreadable=unreadable))
-        return rows
-
-    return resolve_queue_by_ids(
-        ids,
-        [],
-        fetch_accounting=fetch,
-        recorded_arrays=recorded_arrays,
-        unreadable=unreadable,
-    )
+    rows: list[tuple[str, JobSnapshot]] = []
+    for start in range(0, len(ids), STATE_QUERY_CHUNK):
+        chunk = ids[start : start + STATE_QUERY_CHUNK]
+        stdout, stderr, rc = run(build_state_query_argv(chunk))
+        if rc != 0:
+            raise SchedulerUnavailableError(
+                "SLURM accounting (sacct) is unavailable",
+                detail=(stderr or "").strip() or f"sacct exit {rc}",
+            )
+        rows.extend(parse_state_rows(stdout, unreadable=unreadable))
+    return rows

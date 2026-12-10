@@ -711,6 +711,30 @@ class TestArrayParentState:
             assert env["PATH"] == os.environ["PATH"]
         assert "SLURM_BITSTR_LEN" not in os.environ
 
+    def test_inherited_squeue_and_sacct_variables_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``SQUEUE_STATES=PENDING`` would hide a running task and make its
+        array look pending; ``SACCT_FEDERATION`` adds other clusters' rows."""
+        monkeypatch.setenv("SQUEUE_STATES", "PENDING")
+        monkeypatch.setenv("SACCT_FEDERATION", "1")
+        monkeypatch.setenv("SLURM_CONF", "/etc/slurm/slurm.conf")
+        envs: dict[str, object] = {}
+
+        def fake(cmd: list[str], **kw: object) -> MagicMock:
+            envs[cmd[0]] = kw.get("env")
+            return _completed("")
+
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
+            LocalClient().queue_by_ids(["123"])
+
+        assert set(envs) == {"squeue", "sacct"}
+        for env in envs.values():
+            assert isinstance(env, dict)
+            assert not [k for k in env if k.startswith(("SQUEUE_", "SACCT_"))]
+            assert env["SLURM_CONF"] == "/etc/slurm/slurm.conf"
+        assert os.environ["SQUEUE_STATES"] == "PENDING"
+
 
 # Long array rows without ``SLURM_BITSTR_LEN`` (#284): any cut row must stay
 # unparseable (real squeue cuts ``%i`` at 31 bytes, sacct at 64 with ``...``).

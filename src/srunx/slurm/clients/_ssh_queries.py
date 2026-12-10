@@ -26,6 +26,7 @@ from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd, _validate_identifie
 from srunx.slurm.parsing import (
     FULL_ARRAY_ENV,
     GPU_TRES_RE,
+    QUERY_ENV_PREFIXES,
     SACCT_STATUS_FORMAT,
     SQUEUE_STATUS_FORMAT,
     parse_sacct_status_rows,
@@ -284,6 +285,7 @@ def queue_by_ids(
             f"squeue --jobs {shlex.quote(','.join(ids))} "
             f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
             env=FULL_ARRAY_ENV,
+            unset_env_prefixes=QUERY_ENV_PREFIXES,
         )
     except TransportConnectionError:
         # Not an answer: the session could not be opened. "Not found" here
@@ -309,6 +311,7 @@ def queue_by_ids(
                 f"--format={SACCT_STATUS_FORMAT} "
                 f"--noheader --parsable2",
                 env=FULL_ARRAY_ENV,
+                unset_env_prefixes=QUERY_ENV_PREFIXES,
             )
         except TransportConnectionError:
             raise

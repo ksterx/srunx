@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
+from datetime import UTC, datetime
 
+from srunx.common.slurm_env import (  # re-exported
+    FULL_ARRAY_ENV,
+    QUERY_ENV_PREFIXES,
+    query_env,
+)
 from srunx.domain.job_ids import is_array_range, try_parse_job_id
 from srunx.slurm.protocols import (
     JobSnapshot,
@@ -16,11 +22,6 @@ from srunx.slurm.protocols import (
 SQUEUE_STATUS_FORMAT = "%i|%T|%S|%M|%N|%r|%j"
 # sacct counterpart; again the name is last.
 SACCT_STATUS_FORMAT = "JobID,State,Start,End,Elapsed,NodeList,ExitCode,JobName"
-# Without it a long array task expression no longer parses: sacct cuts it at
-# 64 bytes and marks the cut with ``...``, squeue's ``%i`` is cut at 31 bytes
-# and loses its ``]``. Only 0 prints it in full: a positive N still cuts it at
-# N bytes (any value lifts squeue's 31-byte ``%i`` limit).
-FULL_ARRAY_ENV: Mapping[str, str] = {"SLURM_BITSTR_LEN": "0"}
 
 # Shared regex for parsing GPU counts from SLURM TRES/Gres strings.
 # Matches: "gpu:8", "gres/gpu=8", "gpu:NVIDIA-A100:8", "gpu/4", etc.
@@ -32,11 +33,24 @@ def _clean(value: str) -> str | None:
     return value or None
 
 
+def _slurm_time(value: str) -> datetime | None:
+    """A SLURM time field: epoch seconds (``SLURM_TIME_FORMAT=%s``, UTC) or
+    the default ISO form in the cluster's local time (naive). Digits that are
+    no epoch time (a user format such as ``%Y%m%d%H%M%S``) are no time."""
+    value = value.strip()
+    if value.isdigit():
+        try:
+            return datetime.fromtimestamp(int(value), tz=UTC) if int(value) else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    return parse_slurm_datetime(value)
+
+
 def squeue_status_snapshot(job_id: str, parts: list[str]) -> JobSnapshot:
     """Build a snapshot from a ``SQUEUE_STATUS_FORMAT`` row (5+ fields)."""
     return JobSnapshot(
         status=parts[1].strip(),
-        started_at=parse_slurm_datetime(parts[2]),
+        started_at=_slurm_time(parts[2]),
         duration_secs=parse_slurm_duration(parts[3]),
         nodelist=_clean(parts[4]),
         reason=_clean(parts[5]) if len(parts) > 5 else None,
@@ -117,12 +131,14 @@ def parse_sacct_status_rows(
 __all__ = [
     "FULL_ARRAY_ENV",
     "GPU_TRES_RE",
+    "QUERY_ENV_PREFIXES",
     "SACCT_STATUS_FORMAT",
     "SQUEUE_STATUS_FORMAT",
     "parse_sacct_status_rows",
     "parse_slurm_datetime",
     "parse_slurm_duration",
     "parse_squeue_status_rows",
+    "query_env",
     "sacct_status_snapshot",
     "squeue_status_snapshot",
 ]

@@ -96,6 +96,7 @@ class TestJobHistoryRefresh:
 
     def test_refreshes_non_terminal_rows_on_the_given_cluster(self):
         from srunx.slurm.protocols import JobSnapshot
+        from srunx.slurm.state_query import JobStates
 
         rt = _rt("ssh")
         seen: list[str] = []
@@ -113,7 +114,9 @@ class TestJobHistoryRefresh:
             patch("srunx.mcp.tools.history.mcp_transport", transport),
             patch(
                 "srunx.mcp.tools.history.query_states_via_transport",
-                return_value={"1": JobSnapshot(status="RUNNING")},
+                return_value=JobStates(
+                    {"1": JobSnapshot(status="RUNNING")}, queued=frozenset({"1"})
+                ),
             ) as query,
             patch("srunx.observability.history_refresh.record_refreshed_states"),
         ):
@@ -123,7 +126,10 @@ class TestJobHistoryRefresh:
         assert seen == ["c"]
         query.assert_called_once_with(rt, ["1"])
         jobs = {j["job_id"]: j for j in result["jobs"]}
-        assert (jobs["1"]["status"], jobs["1"]["state_source"]) == ("RUNNING", "sacct")
+        assert (jobs["1"]["status"], jobs["1"]["state_source"]) == (
+            "RUNNING",
+            "squeue",
+        )
         assert jobs["2"]["state_source"] == "history"
         assert result["warnings"] == []
 
