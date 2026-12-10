@@ -6,7 +6,8 @@ codes.
 
 ``SbatchSubmissionError`` here is the service's failure type; it is unrelated to
 ``srunx.common.exceptions.SbatchSubmitError`` (a ``RuntimeError`` the SSH
-client raises when the remote ``sbatch`` command fails).
+client raises when the remote ``sbatch`` command fails, and the local client
+when a job may exist).
 """
 
 from __future__ import annotations

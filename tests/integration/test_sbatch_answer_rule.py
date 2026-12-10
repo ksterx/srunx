@@ -1,20 +1,24 @@
-"""The SSH sbatch answer rule as its consumers see it (#282).
+"""The sbatch answer rule as its consumers see it (#282, #292).
 
-``SlurmRemoteClient`` decides from sbatch's own answer whether a job may
-exist. A snapshot's provisional lease and MCP's ``outcome_unknown`` follow
-that decision, so a job that may be queued keeps its snapshot and is not
-reported as a plain failure an agent would retry.
+``SlurmRemoteClient`` and the local client decide from sbatch's own answer
+whether a job may exist. A snapshot's provisional lease, MCP's
+``outcome_unknown`` and the workflow runner's retry follow that decision, so a
+job that may be queued keeps its snapshot, is not reported as a plain failure
+an agent would retry, and is not submitted a second time.
 """
 
 from __future__ import annotations
 
+import subprocess
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from srunx.common.exceptions import SbatchIndeterminateError, SbatchRejectedError
+from srunx.domain import Job, Workflow
 from srunx.runtime.rendering import SubmissionRenderContext
+from srunx.runtime.workflow.runner import WorkflowRunner
 from srunx.slurm.clients.ssh import SlurmSSHClient
 from srunx.ssh.core.client import SSHSlurmClient
 from tests.conftest import remote_sbatch_output
@@ -27,6 +31,10 @@ TIMED_OUT = (
 )
 INVALID_PARTITION = (
     "sbatch: error: Batch job submission failed: Invalid partition name specified"
+)
+CONNECT_FAILURE = (
+    "sbatch: error: Batch job submission failed: Unable to contact slurm "
+    "controller (connect failure)"
 )
 # (sbatch's stderr, its exit code, stdout discarded by a login file, a job may exist)
 ANSWERS = [
@@ -118,3 +126,53 @@ class TestMcpOutcomeUnknown:
         assert result["success"] is False
         assert result["error_code"] == "submit_failed"
         assert result.get("outcome_unknown", False) is may_exist
+
+
+class TestLocalRunnerRetry:
+    """#292: the workflow runner's retry runs through the local client's
+    ``sbatch --parsable``; a job that may exist is never submitted again."""
+
+    @pytest.fixture(autouse=True)
+    def _db(self) -> None:
+        from srunx.observability.storage.connection import init_db
+
+        init_db()
+
+    @staticmethod
+    def _run(err: str) -> tuple[list[list[str]], BaseException]:
+        sbatch_calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], *_a: Any, **_kw: Any) -> MagicMock:
+            sbatch_calls.append(list(argv))
+            res = MagicMock()
+            res.stdout, res.stderr, res.returncode = "", err, 1
+            return res
+
+        job = Job(
+            name="train",
+            command=["echo"],
+            log_dir="",
+            work_dir="",
+            retry=2,
+            retry_delay=0,
+        )
+        runner = WorkflowRunner(Workflow(name="wf", jobs=[job]))
+        with (
+            patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake_run),
+            pytest.raises(Exception) as info,
+        ):
+            runner.run()
+        return [argv for argv in sbatch_calls if "--parsable" in argv], info.value
+
+    def test_a_lost_answer_is_submitted_once(self) -> None:
+        sbatch_calls, error = self._run(TIMED_OUT)
+
+        assert len(sbatch_calls) == 1
+        assert isinstance(error, SbatchIndeterminateError)
+        assert "squeue" in str(error) and "train" in str(error)
+
+    def test_a_refusal_is_still_retried(self) -> None:
+        sbatch_calls, error = self._run(CONNECT_FAILURE)
+
+        assert len(sbatch_calls) == 3
+        assert isinstance(error, subprocess.CalledProcessError)

@@ -235,6 +235,30 @@ class TestSubmitRoutes:
         assert seen["extra_sbatch_args"] is None
         assert seen["template_path"] is None
 
+    def test_local_with_unknown_outcome_exits_1_and_says_why(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#292: the local route reports a job that may exist like the SSH
+        routes, keeping the original error as the cause for MCP."""
+        from srunx.common.exceptions import SbatchIndeterminateError
+
+        cause = SbatchIndeterminateError("sbatch was killed by signal 9")
+
+        class FakeSlurm:
+            def __init__(self, callbacks: Any = None) -> None: ...
+
+            def submit(self, job: Any, **kw: Any) -> Any:
+                raise cause
+
+        monkeypatch.setattr("srunx.slurm.local.Slurm", FakeSlurm)
+        with pytest.raises(SbatchSubmissionError) as exc_info:
+            submit_sbatch(_plan(tmp_path, "local", wrap="x"), _rt("local"))
+        assert exc_info.value.exit_code == 1
+        assert exc_info.value.__cause__ is cause
+        assert "a job may exist; check `srunx squeue` before submitting again" in str(
+            exc_info.value
+        )
+
     def test_temp_upload_for_wrap(self, tmp_path: Path) -> None:
         rt = _rt()
         plan = _plan(tmp_path, wrap="x", name="w", sbatch_args=("--qos=q",))

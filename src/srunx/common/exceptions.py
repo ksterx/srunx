@@ -208,14 +208,16 @@ class SubmissionError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Remote sbatch outcome (typed so callers can tell "no job exists" from "a job
-# may exist"). Both subclass RuntimeError so existing ``except RuntimeError``
-# call sites keep working.
+# sbatch outcome (typed so callers can tell "no job exists" from "a job may
+# exist"). Both subclass RuntimeError so existing ``except RuntimeError`` call
+# sites keep working. The SSH paths raise both; the local client raises
+# ``SbatchIndeterminateError`` and keeps ``subprocess.CalledProcessError`` for
+# a rejection (see ``srunx.common.sbatch_answer``).
 # ---------------------------------------------------------------------------
 
 
 class SbatchSubmitError(RuntimeError):
-    """Base class for a failed remote ``sbatch`` submission."""
+    """Base class for a failed ``sbatch`` submission."""
 
 
 class SbatchRejectedError(SbatchSubmitError):
@@ -224,5 +226,6 @@ class SbatchRejectedError(SbatchSubmitError):
 
 
 class SbatchIndeterminateError(SbatchSubmitError):
-    """Outcome unknown: the channel was lost, the output was unparsable, or a
-    job id appeared alongside a failure. A job may exist."""
+    """Outcome unknown: the answer was lost, sbatch was killed by a signal,
+    exited 0 without a job id, or lost contact with the controller after
+    sending the job. A job may exist."""
