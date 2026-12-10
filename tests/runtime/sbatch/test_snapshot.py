@@ -245,10 +245,21 @@ def test_submit_uses_snapshot_script_cwd_env_metadata_and_binds(
 def test_submit_passes_cluster_runner_to_the_service(
     fake_service: type[FakeService],
 ) -> None:
+    """The bind-time cluster lookup: the cluster's own command timeout (each
+    command is bounded by ``timeout 10``), without the login profile's
+    ``SQUEUE_*`` / ``SACCT_*`` filters (#296)."""
+    from srunx.common.slurm_env import QUERY_ENV_PREFIXES
+
     rt = _rt()
+    rt.job_ops.run_slurm_command.return_value = ("out", "", 0)
     _submit(rt, _plan())
     assert fake_service.last is not None
-    assert fake_service.last.slurm_execute is rt.job_ops.run_slurm_command
+    execute = fake_service.last.slurm_execute
+    assert execute is not None
+    assert execute("squeue -h -j 77") == ("out", "", 0)
+    rt.job_ops.run_slurm_command.assert_called_once_with(
+        "squeue -h -j 77", unset_env_prefixes=QUERY_ENV_PREFIXES
+    )
 
 
 def test_submit_cluster_runner_is_none_when_client_has_none(

@@ -17,6 +17,7 @@ from typing import Any
 from srunx.common.config import SrunxConfig, load_settings
 from srunx.common.exceptions import TransportError
 from srunx.common.logging import get_logger
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.domain import Job
 from srunx.domain.jobs import validate_env_var_key
 from srunx.mcp.app import blocking_tool, mcp
@@ -672,7 +673,9 @@ def get_job_logs(
         if bad is not None:
             return bad
         with mcp_transport(cluster) as rt:
-            run = slurm_runner_for(rt)
+            # The scheduler lookups must not see a login profile's
+            # SQUEUE_* / SACCT_* filters (#296).
+            run = slurm_runner_for(rt, unset_env_prefixes=QUERY_ENV_PREFIXES)
             loc = resolve_log_paths(
                 job_id,
                 run,

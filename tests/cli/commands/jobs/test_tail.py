@@ -549,7 +549,7 @@ class TestArrayTaskLogEndToEnd:
     def _answers(tmp_path):
         import subprocess
 
-        def slurm(argv):
+        def slurm(argv, *, unset_env_prefixes=()):
             if argv[0] == "scontrol" and argv[-1] == "123_4":
                 return (
                     "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobName=arr\n"
@@ -588,7 +588,9 @@ class TestArrayTaskLogEndToEnd:
         monkeypatch.setattr(
             adapter,
             "run_slurm_command",
-            lambda cmd, *, timeout=None: answers(shlex.split(cmd)),
+            lambda cmd, *, timeout=None, unset_env_prefixes=(): answers(
+                shlex.split(cmd)
+            ),
         )
         with patch(
             "srunx.transport.registry._build_ssh_handle",

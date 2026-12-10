@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.snapshot.errors import SnapshotRemoteError, SnapshotValidationError
 from srunx.snapshot.gc import (
     build_inventory_store,
@@ -72,7 +73,9 @@ class TestJobReport:
         query.assert_called_once()
         query.call_args.args[1]("squeue -h")
         rt.job_ops.run_slurm_command.assert_called_once_with(
-            "squeue -h", timeout=rt.job_ops.long_command_timeout
+            "squeue -h",
+            timeout=rt.job_ops.long_command_timeout,
+            unset_env_prefixes=QUERY_ENV_PREFIXES,
         )
         assert 100 in out.states
 
@@ -92,10 +95,27 @@ def test_slurm_runner_returns_the_clients_runner_or_none():
 
     assert run is not None
     assert run("squeue -h") == ("out", "", 0)
-    # One sacct per 500 jobs can stay silent for minutes (#282).
-    rt.job_ops.run_slurm_command.assert_called_once_with("squeue -h", timeout=300.0)
+    # One sacct per 500 jobs can stay silent for minutes (#282). A login
+    # profile's SQUEUE_PARTITION would hide a job using a snapshot (#296).
+    rt.job_ops.run_slurm_command.assert_called_once_with(
+        "squeue -h", timeout=300.0, unset_env_prefixes=QUERY_ENV_PREFIXES
+    )
     rt.job_ops = MagicMock(spec=[])
     assert slurm_runner(rt) is None
+
+
+def test_slurm_runner_for_short_lookups_keeps_the_command_timeout():
+    """The bind-time lookup is bounded by ``timeout 10`` per command."""
+    rt = MagicMock()
+    rt.job_ops.run_slurm_command.return_value = ("out", "", 0)
+
+    run = slurm_runner(rt, long_running=False)
+
+    assert run is not None
+    assert run("squeue -h") == ("out", "", 0)
+    rt.job_ops.run_slurm_command.assert_called_once_with(
+        "squeue -h", unset_env_prefixes=QUERY_ENV_PREFIXES
+    )
 
 
 def test_list_as_json_keeps_every_field():

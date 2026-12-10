@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from srunx.common.slurm_env import FULL_ARRAY_ENV, QUERY_ENV_PREFIXES, query_env
+from srunx.common.slurm_env import (
+    FULL_ARRAY_ENV,
+    QUERY_ENV_PREFIXES,
+    query_env,
+    without_env_prefixes,
+)
 
 
 def test_full_array_env_prints_whole_task_expressions() -> None:
@@ -44,3 +49,17 @@ class TestQueryEnv:
         environ = {"SQUEUE_STATES": "PENDING"}
         query_env(environ)
         assert environ == {"SQUEUE_STATES": "PENDING"}
+
+
+class TestWithoutEnvPrefixes:
+    def test_drops_only_the_named_prefixes(self) -> None:
+        env = without_env_prefixes(
+            {"SQUEUE_PARTITION": "cpu", "SACCT_LOCAL": "1", "SQUEUEX": "1", "A": "b"},
+            ("SQUEUE_", "SACCT_"),
+        )
+        assert env == {"SQUEUEX": "1", "A": "b"}
+
+    def test_no_prefixes_keeps_everything(self) -> None:
+        assert without_env_prefixes({"SQUEUE_STATES": "R"}, ()) == {
+            "SQUEUE_STATES": "R"
+        }

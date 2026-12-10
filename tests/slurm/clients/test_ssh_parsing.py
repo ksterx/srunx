@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shlex
 import threading
+from collections.abc import Sequence
 from unittest.mock import MagicMock
 
 import pytest
@@ -850,7 +851,10 @@ class TestArrayJobIds:
         commands: list[str] = []
 
         def _fake_run(
-            cmd: str, *, timeout: float | None = None
+            cmd: str,
+            *,
+            timeout: float | None = None,
+            unset_env_prefixes: Sequence[str] = (),
         ) -> tuple[str, str, int]:
             commands.append(cmd)
             job_id = cmd.split("scancel -v ", 1)[1].split(";", 1)[0].strip("'")

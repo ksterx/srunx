@@ -632,6 +632,45 @@ class TestSlurmRunnerFor:
         slurm_runner_for(rt, long_running=True)(["find", "/home/a"])
         assert handle.job_ops.run_slurm_command.call_args.kwargs == {"timeout": 600.0}
 
+    def test_ssh_runner_forwards_unset_env_prefixes(self):
+        """srunx's own lookups drop inherited SQUEUE_* / SACCT_* (#296)."""
+        from srunx.transport import slurm_runner_for
+
+        handle = _fake_ssh_handle("foo")
+        handle.job_ops.long_command_timeout = 600.0
+        handle.job_ops.run_slurm_command.return_value = ("", "", 0)
+        rt = ResolvedTransport(label="foo", source="--cluster", handle=handle)
+        prefixes = ("SQUEUE_", "SACCT_")
+        slurm_runner_for(rt, unset_env_prefixes=prefixes)(["squeue", "-h"])
+        assert handle.job_ops.run_slurm_command.call_args.kwargs == {
+            "unset_env_prefixes": prefixes
+        }
+        slurm_runner_for(rt, long_running=True, unset_env_prefixes=prefixes)(["x"])
+        assert handle.job_ops.run_slurm_command.call_args.kwargs == {
+            "timeout": 600.0,
+            "unset_env_prefixes": prefixes,
+        }
+
+    def test_local_runner_drops_the_prefixed_variables(self, monkeypatch):
+        from srunx.transport import slurm_runner_for
+
+        monkeypatch.setenv("SQUEUE_PARTITION", "cpu")
+        monkeypatch.setenv("SACCT_LOCAL", "1")
+        monkeypatch.setenv("KEEP_ME", "1")
+        _write_user(CLUSTERS)
+        with resolve_transport(cluster="local", banner=False) as rt:
+            dropping = slurm_runner_for(rt, unset_env_prefixes=("SQUEUE_", "SACCT_"))
+            plain = slurm_runner_for(rt)
+
+        def names(run) -> set[str]:
+            out, _, rc = run(["env"])
+            assert rc == 0
+            return {line.split("=", 1)[0] for line in out.splitlines()}
+
+        assert not {"SQUEUE_PARTITION", "SACCT_LOCAL"} & names(dropping)
+        assert "KEEP_ME" in names(dropping)
+        assert {"SQUEUE_PARTITION", "SACCT_LOCAL"} <= names(plain)
+
     def test_local_long_running_runner_is_the_local_runner(self):
         from srunx.slurm.clients.local import run_local_argv
         from srunx.transport import slurm_runner_for

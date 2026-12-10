@@ -140,3 +140,89 @@ class TestFetchSacctRowsSsh:
         assert fetch_sacct_rows_ssh(adapter, all_users=True) == []
         assert execute.call_args.args[0].startswith("sacct ")
         assert execute.call_args.kwargs["timeout"] == 300.0
+
+
+# A csh / tcsh login shell expands "!x" as a history event even inside single
+# quotes and under -c (#272), so a command srunx sends over SSH has no "!".
+_HISTORY_BANG = r"!\S"
+_SHOW_ENV = (
+    "#!/bin/sh\n"
+    "printf 'STATES=%s\\nLOCAL=%s\\nKEEP=%s\\nTF=%s\\nML=%s\\n' "
+    '"${SQUEUE_STATES-unset}" "${SACCT_LOCAL-unset}" "${KEEP_ME-unset}" '
+    '"${SLURM_TIME_FORMAT-unset}" "${MULTILINE-unset}"\n'
+)
+
+
+class TestStateQueryEnvLoop:
+    """The POSIX loop that drops ``SQUEUE_*`` / ``SACCT_*`` before a state
+    query (#285) works in every POSIX sh and survives a csh login shell."""
+
+    def test_command_text_has_no_csh_history_event(self) -> None:
+        import re
+        import shlex
+
+        from srunx.slurm.accounting import state_query_argv
+
+        argv = state_query_argv("squeue", ["--noheader", "--jobs", "7"])
+        assert re.search(_HISTORY_BANG, shlex.join(argv)) is None
+        assert "\n" not in argv[2]
+
+    @staticmethod
+    def _run(shell: str, tmp_path, parent: str = ""):
+        """Run the query's ``sh -c`` under ``shell``; with ``parent``, as a
+        child of a bash that ran ``parent`` first (a login profile)."""
+        import shlex
+        import shutil
+        import subprocess
+
+        from srunx.slurm.accounting import state_query_argv
+
+        path = shutil.which(shell)
+        bash = shutil.which("bash")
+        if path is None or bash is None:
+            pytest.skip(f"{shell} or bash is not installed")
+        shim = tmp_path / "squeue"
+        shim.write_text(_SHOW_ENV)
+        shim.chmod(0o755)
+        argv = state_query_argv("squeue", ["--noheader"])
+        cmd = [path, "-c", argv[2], *argv[3:]]
+        if parent:
+            cmd = [bash, "-c", parent + shlex.join(cmd)]
+        return subprocess.run(
+            cmd,
+            env={
+                "PATH": f"{tmp_path}:/usr/bin:/bin",
+                "SQUEUE_STATES": "PENDING",
+                "SACCT_LOCAL": "1",
+                "KEEP_ME": "1",
+                # Lines of a value that look like variables, well-formed or not.
+                "MULTILINE": "a\nSQUEUE_X=1\nSQUEUE_not-a-name=1\n*",
+            },
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @pytest.mark.parametrize("shell", ["sh", "dash", "bash"])
+    def test_profile_filters_do_not_reach_the_command(
+        self, shell: str, tmp_path, real_subprocess: None
+    ) -> None:
+        done = self._run(shell, tmp_path)
+
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.splitlines()
+        assert {"STATES=unset", "LOCAL=unset", "KEEP=1", "TF=%s"} <= set(lines)
+        assert "ML=a" in lines  # the multi-line value is passed on unchanged
+
+    @pytest.mark.parametrize("shell", ["sh", "dash", "bash"])
+    def test_variable_read_only_in_the_profile_is_dropped(
+        self, shell: str, tmp_path, real_subprocess: None
+    ) -> None:
+        # A profile's ``readonly`` holds in the login shell only: the query's
+        # ``sh`` is a new process, where the variable is a plain exported one.
+        done = self._run(shell, tmp_path, parent="readonly SQUEUE_STATES; ")
+
+        assert done.returncode == 0, done.stderr
+        lines = done.stdout.splitlines()
+        assert {"STATES=unset", "LOCAL=unset", "KEEP=1"} <= set(lines)

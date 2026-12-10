@@ -919,11 +919,13 @@ class _LocalSlurm:
     def __init__(self, slurm=None) -> None:
         self.slurm = slurm or (lambda argv: None)
         self.calls: list[list[str]] = []
+        self.unset: dict[str, tuple[str, ...]] = {}
 
-    def __call__(self, argv):
+    def __call__(self, argv, *, unset_env_prefixes=()):
         import subprocess
 
         self.calls.append(list(argv))
+        self.unset[argv[0]] = tuple(unset_env_prefixes)
         if argv[0] in {"scontrol", "squeue", "sacct"}:
             return self.slurm(argv) or ("", "", 1)
         p = subprocess.Popen(
@@ -1095,6 +1097,50 @@ class TestLocalJobLogs:
         assert info["found_files"] == [] and info["primary_log"] is None
         assert info["searched_dirs"][-1] == f"pattern: no match in {os.getcwd()}"
 
+    def test_scheduler_lookups_drop_inherited_query_variables(
+        self, client, local_slurm, tmp_path, monkeypatch
+    ):
+        """``SQUEUE_*`` / ``SACCT_*`` in the environment could hide the job's
+        record from srunx's own lookup (#296)."""
+        from srunx.common.slurm_env import QUERY_ENV_PREFIXES
+
+        monkeypatch.chdir(tmp_path)
+        fake = local_slurm()
+        client.get_job_output_detailed("55")
+        assert fake.unset["scontrol"] == QUERY_ENV_PREFIXES
+        assert fake.unset["squeue"] == QUERY_ENV_PREFIXES
+        assert fake.unset["sacct"] == QUERY_ENV_PREFIXES
+
+    def test_squeue_partition_in_the_environment_cannot_hide_the_log(
+        self, client, tmp_path, monkeypatch
+    ):
+        """Real ``run_local_argv``: squeue / sacct / scontrol shims on PATH."""
+        out = tmp_path / "train-7.out"
+        out.write_text("hi\n")
+        bin_ = tmp_path / "bin"
+        bin_.mkdir()
+        shims = {
+            "scontrol": "exit 1\n",
+            "sacct": "exit 0\n",
+            # Like squeue -p: a partition filter hides job 7 (partition gpu).
+            "squeue": (
+                'case ",${SQUEUE_PARTITION:-gpu}," in *,gpu,*) ;; *) exit 0 ;; esac\n'
+                f"printf '7|srunx|7|srunx|N/A|srunx|R|srunx|alice|srunx|train"
+                f"|srunx|{tmp_path}|srunx|{out}|srunx|{out}|srunx|\\n'\n"
+            ),
+        }
+        for name, body in shims.items():
+            (bin_ / name).write_text("#!/bin/sh\n" + body)
+            (bin_ / name).chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setenv("SQUEUE_PARTITION", "cpu")
+        monkeypatch.delenv("SLURM_LOG_DIR", raising=False)
+        monkeypatch.chdir(tmp_path)
+
+        info = client.get_job_output_detailed("7", skip_content=True)
+
+        assert info["primary_log"] == str(out)
+
 
 class TestRunLocalArgv:
     def test_runs_without_a_shell(self, tmp_path):
@@ -1110,6 +1156,23 @@ class TestRunLocalArgv:
 
         _, err, rc = run_local_argv(["definitely-not-a-binary-xyz"])
         assert rc == 127 and err
+
+    def test_unset_env_prefixes_drop_the_variables_from_the_child_only(
+        self, monkeypatch
+    ):
+        from srunx.slurm.clients.local import run_local_argv
+
+        monkeypatch.setenv("SQUEUE_PARTITION", "cpu")
+        monkeypatch.setenv("SACCT_LOCAL", "1")
+        monkeypatch.setenv("SQUEUEX", "kept")
+        out, _, rc = run_local_argv(["env"], unset_env_prefixes=("SQUEUE_", "SACCT_"))
+        names = {line.split("=", 1)[0] for line in out.splitlines()}
+        assert rc == 0
+        assert not {"SQUEUE_PARTITION", "SACCT_LOCAL"} & names
+        assert "SQUEUEX" in names
+        assert os.environ["SQUEUE_PARTITION"] == "cpu"
+        out, _, _ = run_local_argv(["env"])
+        assert "SQUEUE_PARTITION=cpu" in out.splitlines()
 
 
 _TIMED_OUT = (
