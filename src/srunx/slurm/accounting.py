@@ -344,14 +344,17 @@ _STATE_QUERY_FORMAT = "JobID,State,Start,End,Elapsed"
 
 STATE_QUERY_TIMEOUT = 20
 # POSIX sh (the local runner has no shell of its own, so no ``compgen``):
-# unset every exported :data:`QUERY_ENV_PREFIXES` variable. ``set -f`` and
-# the name check keep a line of a multi-line value from globbing or from
-# reaching ``unset`` as an invalid name (an error that ends ``sh``).
+# unset every exported :data:`QUERY_ENV_PREFIXES` variable. Names are taken
+# only from ``env`` lines that start with a prefix and a well-formed name, so
+# a line of a multi-line value can at most name a variable that is not set
+# (unsetting it does nothing), never an invalid name (an error that ends
+# ``sh``), and a name holds no blank or glob character. No ``!``: a csh /
+# tcsh login shell expands it as a history event even inside single quotes
+# (#272). A variable that cannot be unset (read-only) ends the command, exit 1.
 _DROP_QUERY_ENV = (
-    "set -f; for v in $(env | cut -d= -f1); do case $v in "
-    "*[!A-Za-z0-9_]*) ;; "
-    + "|".join(f"{prefix}*" for prefix in QUERY_ENV_PREFIXES)
-    + ') unset "$v";; esac; done; set +f; '
+    'for v in $(env | grep -E "^('
+    + "|".join(QUERY_ENV_PREFIXES)
+    + ')[A-Za-z0-9_]*=" | cut -d= -f1); do unset "$v" || exit 1; done; '
 )
 # Then run the command under coreutils ``timeout`` when the machine has it
 # (the snapshot code does the same); without it the command runs unbounded

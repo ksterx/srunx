@@ -6,14 +6,21 @@ setup with the login files, the unset loop, the query) runs as the remote
 login shell would run it, with a ``HOME`` whose ``.bashrc`` exports the
 variables and SLURM shims in the discovered SLURM directory. Job 7 runs in
 partition ``gpu`` from a snapshot directory; like real ``squeue``, the shim
-hides it when ``SQUEUE_PARTITION`` names another partition. Every shim
-records the ``SQUEUE_*`` / ``SACCT_*`` variables it was started with.
+hides it when ``SQUEUE_PARTITION`` names another partition (or
+``SQUEUE_STATES`` excludes running jobs). Every shim records the
+``SQUEUE_*`` / ``SACCT_*`` variables it was started with.
+
+``TestCshLoginShell`` hands the whole command line to ``tcsh``, as sshd does
+for an account whose login shell it is: tcsh expands ``!x`` as a history
+event even inside single quotes (#272).
 """
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +51,8 @@ from tests.snapshot.test_prune import (
 SNAPSHOT_DIR = f"/r/snap/{REPO}/trees/{SHA}"
 LOG = "/w/train-7.out"
 PARTITION_PROFILE = "export SQUEUE_PARTITION=cpu\nexport SACCT_LOCAL=1\n"
+STATES_PROFILE = "export SQUEUE_STATES=PENDING\nexport SACCT_LOCAL=1\n"
+TCSH = "/bin/tcsh"
 
 _SQUEUE = rf"""
 case ",${{SQUEUE_PARTITION:-gpu}}," in *,gpu,*) ;; *) exit 0 ;; esac
@@ -52,6 +61,9 @@ case "$*" in
     printf '7|srunx|7|srunx|N/A|srunx|R|srunx|alice|srunx|train|srunx|/w|srunx|{LOG}|srunx|{LOG}|srunx|\n' ;;
   *"-O ArrayJobID"*) echo "7 clusterA RUNNING alice" ;;
   *"-O Cluster"*) echo "clusterA" ;;
+  *"--jobs"*)
+    [ -z "${{SQUEUE_STATES:-}}" ] || exit 0
+    printf '7|RUNNING|1765000000|5:00|n1|None|train\n' ;;
   *)
     US=$(printf '\037')
     printf '7%s7%sRUNNING%s{SNAPSHOT_DIR}%s{SNAPSHOT_DIR}/train.sbatch\n' \
@@ -101,7 +113,7 @@ def cluster(tmp_path: Path, real_subprocess: None):
     if bash is None:
         pytest.skip("bash not installed")
 
-    def make(profile: str) -> Cluster:
+    def make(profile: str, *, login: Sequence[str] = ()) -> Cluster:
         home = tmp_path / "home"
         home.mkdir()
         (home / ".bashrc").write_text(profile)
@@ -121,10 +133,12 @@ def cluster(tmp_path: Path, real_subprocess: None):
             sent.append(cmd)
             wrapper = shlex.split(cmd)
             assert wrapper[:3] == ["bash", "-l", "-c"]
-            # Without ``-l``: the command sources the login files itself, and
-            # HOME points at the test's own ``.bashrc``.
+            # With *login*, that shell gets the whole line, as sshd runs it.
+            # Otherwise bash without ``-l``: the command sources the login
+            # files itself, and HOME points at the test's own ``.bashrc``.
+            argv = [*login, cmd] if login else [bash, "-c", wrapper[3]]
             proc = REAL_RUN(
-                [bash, "-c", wrapper[3]],
+                argv,
                 env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
                 capture_output=True,
                 text=True,
@@ -223,6 +237,62 @@ class TestLogLookup:
         self, cluster: Any
     ) -> None:
         c = cluster(PARTITION_PROFILE)
+
+        info = c.adapter.get_job_output_detailed("7", skip_content=True)
+
+        assert info["primary_log"] == LOG
+        assert c.leaked() == []
+
+
+@pytest.fixture
+def csh_cluster(cluster: Any):
+    if not os.path.exists(TCSH):
+        pytest.skip(f"{TCSH} is not installed")
+    return lambda profile: cluster(profile, login=[TCSH, "-f", "-c"])
+
+
+class TestCshLoginShell:
+    def test_history_refresh_query(self, csh_cluster: Any) -> None:
+        """``srunx history`` refresh: ``SQUEUE_STATES=PENDING`` would hide the
+        running job, and the old unset loop's ``[!...]`` was a tcsh history
+        event, so the query did not run at all."""
+        from srunx.slurm.state_query import query_job_states
+
+        c = csh_cluster(STATES_PROFILE)
+
+        def run(argv: Sequence[str]) -> tuple[str, str, int]:
+            # What ``slurm_runner_for`` does over SSH.
+            return c.adapter.run_slurm_command(shlex.join(argv))
+
+        answer = query_job_states(run, ["7"])
+
+        assert answer.states["7"].status == "RUNNING"
+        assert answer.queued == frozenset({"7"})
+        assert c.leaked() == []
+
+    def test_prune_query(self, csh_cluster: Any) -> None:
+        c = csh_cluster(PARTITION_PROFILE)
+        inventory = _inventory()
+
+        jobs = job_report(c.rt, inventory)
+        plan = decide(inventory, jobs, POLICY)
+
+        assert jobs.error is None
+        verdict = next(v for v in plan.verdicts if v.snapshot.sha == SHA)
+        assert verdict.referenced_by == (7,)
+        assert c.leaked() == []
+
+    def test_lease_lookups(self, csh_cluster: Any) -> None:
+        c = csh_cluster(PARTITION_PROFILE)
+
+        found = lookup_lease_job(7, slurm_runner(c.rt))
+        cluster_name = query_job_cluster(7, slurm_runner(c.rt, long_running=False))
+
+        assert (found.status, found.base_id, cluster_name) == ("found", 7, "clusterA")
+        assert c.leaked() == []
+
+    def test_log_lookup(self, csh_cluster: Any) -> None:
+        c = csh_cluster(PARTITION_PROFILE)
 
         info = c.adapter.get_job_output_detailed("7", skip_content=True)
 
