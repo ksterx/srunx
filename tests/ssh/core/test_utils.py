@@ -125,6 +125,8 @@ class TestQuerySlurmJobStateNames:
                 if len(state) > width:
                     state = state[: width - 1] + "+"
                 return f"     123 {state:>{width}} \n", "", 0
+            if "squeue" in cmd:
+                return "", "", 0  # the controller no longer holds the job
             return "", "", 1
 
         return execute, calls
@@ -146,3 +148,104 @@ class TestQuerySlurmJobStateNames:
         execute, _calls = self._sacct(row_state)
 
         assert query_slurm_job_state("123", execute, self._Log()) == expected
+
+
+class TestQuerySlurmJobStateRequeue:
+    """#291 review: Slurm requeues a preempted job (PreemptMode=REQUEUE) or a
+    NODE_FAIL / BOOT_FAIL job (JobRequeue=1) under the same id. Until the next
+    run's record exists, sacct (no -D) shows the finished run's state, so the
+    controller must confirm the job has really ended."""
+
+    class _Log:
+        def error(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    @staticmethod
+    def _cluster(sacct_state: str, squeue: object):
+        calls: list[str] = []
+
+        def execute(cmd: str) -> tuple[str, str, int]:
+            calls.append(cmd)
+            if cmd.startswith("sacct"):
+                return f"123          {sacct_state} \n", "", 0
+            if "squeue" in cmd:
+                if isinstance(squeue, Exception):
+                    raise squeue
+                assert isinstance(squeue, tuple)
+                return squeue
+            return "", "", 1
+
+        return execute, calls
+
+    @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
+    @pytest.mark.parametrize("current", ["PENDING", "REQUEUED", "RUNNING"])
+    def test_requeued_job_keeps_the_controller_state(
+        self, ended: str, current: str
+    ) -> None:
+        execute, _calls = self._cluster(ended, (f"{current}\n", "", 0))
+
+        assert query_slurm_job_state("123", execute, self._Log()) == current
+
+    @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
+    def test_job_the_controller_still_holds_as_ended(self, ended: str) -> None:
+        execute, _calls = self._cluster(ended, (f"{ended}\n", "", 0))
+
+        assert query_slurm_job_state("123", execute, self._Log()) == ended
+
+    @pytest.mark.parametrize("ended", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
+    @pytest.mark.parametrize(
+        "squeue",
+        [
+            ("", "", 0),
+            ("", "slurm_load_jobs error: Invalid job id specified\n", 1),
+        ],
+        ids=["no-row", "invalid-job-id"],
+    )
+    def test_job_gone_from_the_controller_has_ended(
+        self, ended: str, squeue: tuple[str, str, int]
+    ) -> None:
+        execute, _calls = self._cluster(ended, squeue)
+
+        assert query_slurm_job_state("123", execute, self._Log()) == ended
+
+    @pytest.mark.parametrize(
+        "squeue",
+        [
+            ("", "slurm_load_jobs error: Unable to contact slurm controller\n", 1),
+            ("", "", 255),
+            TimeoutError("SSH command timed out"),
+        ],
+        ids=["controller-down", "ssh-failure", "timeout"],
+    )
+    def test_unconfirmed_end_is_not_an_end(self, squeue: object) -> None:
+        """ERROR is not terminal: the monitor keeps polling (and its timeout
+        reports the outcome unknown); it never resubmits."""
+        execute, _calls = self._cluster("PREEMPTED", squeue)
+
+        assert query_slurm_job_state("123", execute, self._Log()) == "ERROR"
+
+    def test_confirmation_cannot_be_hidden_by_squeue_variables(self) -> None:
+        execute, calls = self._cluster("NODE_FAIL", ("PENDING\n", "", 0))
+
+        query_slurm_job_state("123", execute, self._Log(), slurm_path="/opt/slurm/bin")
+
+        squeue_cmd = next(c for c in calls if "squeue" in c)
+        assert "-t all" in squeue_cmd and "-j 123" in squeue_cmd
+        assert "-h" in squeue_cmd and "-o %T" in squeue_cmd
+        assert "head" not in squeue_cmd  # its exit code must stay visible
+        # Every inherited SQUEUE_* (SQUEUE_STATES, SQUEUE_USERS, ...) is
+        # dropped before squeue runs, which is found by its full path.
+        cleanup, _, rest = squeue_cmd.partition("/opt/slurm/bin/squeue ")
+        assert "SQUEUE_*" in cleanup and "unset" in cleanup and rest
+
+    def test_controller_header_line_is_skipped(self) -> None:
+        execute, _calls = self._cluster("PREEMPTED", ("CLUSTER: gpu\nPENDING\n", "", 0))
+
+        assert query_slurm_job_state("123", execute, self._Log()) == "PENDING"
+
+    @pytest.mark.parametrize("ended", ["OUT_OF_MEMORY", "DEADLINE", "FAILED"])
+    def test_other_end_states_need_no_confirmation(self, ended: str) -> None:
+        execute, calls = self._cluster(ended, AssertionError("not asked"))
+
+        assert query_slurm_job_state("123", execute, self._Log()) == ended
+        assert len(calls) == 1

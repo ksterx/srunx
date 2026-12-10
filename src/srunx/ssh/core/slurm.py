@@ -896,7 +896,12 @@ class SlurmRemoteClient:
 
     def get_job_status(self, job_id: str) -> str:
         """Get job status using SLURM commands (sacct -> squeue -> scontrol)."""
-        return query_slurm_job_state(job_id, self.execute_slurm_command, self.logger)
+        return query_slurm_job_state(
+            job_id,
+            self.execute_slurm_command,
+            self.logger,
+            slurm_path=self._slurm_path,
+        )
 
     def monitor_job(
         self, job: SlurmJob, poll_interval: int = 10, timeout: int | None = None

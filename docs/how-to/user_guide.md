@@ -581,7 +581,10 @@ not the one the workflow ran on.
 
 A job that ends in a failure state srunx has no status of its own for
 (`NODE_FAIL`, `OUT_OF_MEMORY`, `PREEMPTED`, `BOOT_FAIL`, `DEADLINE`) counts as
-failed and is retried like any failed job.
+failed and is retried like any failed job. Slurm can requeue a `PREEMPTED`,
+`NODE_FAIL` or `BOOT_FAIL` job under the same id, so for these srunx first asks
+`squeue` whether the job is queued again; if it is, srunx keeps waiting for it
+instead of submitting a second copy.
 
 Every job command (`sbatch`, `squeue`, `scancel`, `sinfo`, `gpus`, `tail`,
 `history`, `sacct`, `watch`, `flow run`, `snapshot`) accepts `--cluster <name>`.

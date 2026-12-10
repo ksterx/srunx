@@ -122,6 +122,18 @@ _SCONTROL_EXITCODE_RE = re.compile(r"ExitCode=(\d+):(\d+)")
 # class reject shell-unsafe input identically.
 _JOB_ID_RE = re.compile(r"[0-9]+([._][A-Za-z0-9_-]+)?")
 
+# End states Slurm may log for a run it then requeues under the same job id
+# (PreemptMode=REQUEUE; JobRequeue=1 for NODE_FAIL / BOOT_FAIL). Until the
+# next run's record exists, sacct (without -D) still shows this state.
+_REQUEUEABLE_END_STATES = frozenset({"PREEMPTED", "NODE_FAIL", "BOOT_FAIL"})
+
+# Drops every inherited ``SQUEUE_*`` variable before squeue runs (the login
+# profile included): SQUEUE_STATES, SQUEUE_USERS, SQUEUE_CLUSTERS and the
+# like add filters that could hide the job, as SCANCEL_* do for scancel (#283).
+_SQUEUE_ENV_CLEANUP = (
+    'for v in $(compgen -e); do case $v in SQUEUE_*) unset "$v";; esac; done; '
+)
+
 
 def quote_shell_path(path: str) -> str:
     """Quote a path for remote shell, handling ~ expansion.
@@ -195,10 +207,43 @@ def parse_scontrol_job_state(output: str) -> str | None:
     return state
 
 
+def _confirm_requeueable_end(
+    job_id: str,
+    ended: str,
+    execute: Callable[[str], tuple[str, str, int]],
+    slurm_path: str | None,
+) -> str:
+    """Ask the controller whether a job sacct shows as *ended* has ended.
+
+    ``squeue -t all`` (without ``SQUEUE_*``, no pipe, so its exit code
+    counts): a row is the controller's state (``PENDING`` / ``REQUEUED`` /
+    ``RUNNING`` for a requeued job, the end state itself while slurmctld
+    still holds the ended job); no row, or ``Invalid job id``, means the job
+    is gone and *ended* stands; anything else is ``"ERROR"``, never an end.
+    """
+    squeue = f"{shlex.quote(slurm_path)}/squeue" if slurm_path else "squeue"
+    stdout, stderr, exit_code = execute(
+        f"{_SQUEUE_ENV_CLEANUP}{squeue} -h -j {job_id} -t all -o %T"
+    )
+    rows = [
+        line.strip()
+        for line in stdout.splitlines()
+        # ``-M`` / ``SLURM_CLUSTERS`` adds a ``CLUSTER: <name>`` line.
+        if line.strip() and not line.strip().startswith("CLUSTER:")
+    ]
+    if exit_code == 0:
+        return rows[0] if rows else ended
+    if "invalid job id" in f"{stdout}\n{stderr}".lower():
+        return ended
+    return "ERROR"
+
+
 def query_slurm_job_state(
     job_id: str,
     execute: Callable[[str], tuple[str, str, int]],
     logger: Any,
+    *,
+    slurm_path: str | None = None,
 ) -> str:
     """Three-stage SLURM job state query: sacct -> squeue -> scontrol.
 
@@ -206,7 +251,15 @@ def query_slurm_job_state(
     sentinels ``"NOT_FOUND"`` / ``"ERROR"``. The ``execute`` callable must
     run a SLURM command with a fully prepared environment and return the
     ``(stdout, stderr, exit_code)`` tuple — typically
-    :meth:`SlurmRemoteClient.execute_slurm_command`.
+    :meth:`SlurmRemoteClient.execute_slurm_command`. ``slurm_path`` is the
+    discovered SLURM directory, for the one command ``execute`` cannot
+    rewrite (it does not start with the binary).
+
+    A sacct state Slurm may requeue the job from (``PREEMPTED``,
+    ``NODE_FAIL``, ``BOOT_FAIL``) is confirmed with the controller first
+    (:func:`_confirm_requeueable_end`): a requeued job runs again under the
+    same id, so reporting its old run's end would let the workflow runner
+    submit it a second time (#291).
 
     The scontrol tier is load-bearing on pyxis / slurmdbd-unreachable
     clusters: sacct returns empty for finished jobs and once a job
@@ -230,6 +283,8 @@ def query_slurm_job_state(
 
         if exit_code == 0 and stdout.strip():
             status = stdout.strip().split()[1].split("+")[0]
+            if status in _REQUEUEABLE_END_STATES:
+                return _confirm_requeueable_end(job_id, status, execute, slurm_path)
             return status
 
         squeue_cmd = f"squeue -j {job_id} -h -o %T | head -1"

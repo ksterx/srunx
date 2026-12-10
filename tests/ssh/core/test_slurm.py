@@ -84,6 +84,22 @@ class TestGetJobStatus:
         client.slurm.execute_slurm_command = Mock(return_value=("", "Job not found", 1))
         assert client.slurm.get_job_status("99999") == "NOT_FOUND"
 
+    def test_requeue_check_runs_the_discovered_squeue(self, client):
+        """#291: the controller check starts with the SQUEUE_* cleanup, so
+        ``execute_slurm_command`` cannot rewrite ``squeue`` to its path."""
+        client.slurm._slurm_path = "/opt/slurm/bin"
+        calls: list[str] = []
+
+        def execute(cmd, *a, **kw):
+            calls.append(cmd)
+            if cmd.startswith("sacct"):
+                return "12345 PREEMPTED", "", 0
+            return "PENDING\n", "", 0
+
+        client.slurm.execute_slurm_command = execute
+        assert client.slurm.get_job_status("12345") == "PENDING"
+        assert "/opt/slurm/bin/squeue -h -j 12345 -t all -o %T" in calls[1]
+
 
 class TestMonitorJob:
     def test_completion(self, client):

@@ -670,6 +670,47 @@ class TestMonitorFailureIsNotResubmitted:
         assert fake_cluster.submitted == ["100", "101"]
         assert results["train"].status == JobStatus.COMPLETED
 
+    @pytest.mark.parametrize("ended_run", ["PREEMPTED", "NODE_FAIL"])
+    def test_requeued_job_is_not_resubmitted(
+        self,
+        fake_cluster: _FakeCluster,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ended_run: str,
+    ) -> None:
+        """#291 review: Slurm requeues the job under the same id. While sacct
+        still shows the finished run (PREEMPTED / NODE_FAIL) the controller
+        lists the job PENDING, so it is the same job running again, not a
+        failure to retry."""
+        from srunx.ssh.core.utils import query_slurm_job_state
+
+        sacct_states = ["RUNNING", ended_run, "PENDING", "RUNNING", "COMPLETED"]
+
+        def execute(cmd: str) -> tuple[str, str, int]:
+            if cmd.startswith("sacct"):
+                state = (
+                    sacct_states.pop(0) if len(sacct_states) > 1 else sacct_states[0]
+                )
+                return f"100          {state} \n", "", 0
+            if "squeue" in cmd:
+                return "PENDING\n", "", 0  # requeued: slurmctld runs it again
+            return "", "", 1
+
+        monkeypatch.setattr(
+            fake_cluster,
+            "status",
+            lambda job_id: query_slurm_job_state(job_id, execute, MagicMock()),
+        )
+        pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
+
+        try:
+            results = self._runner(self._job(tmp_path, retry=1), pool).run()
+        finally:
+            pool.close()
+
+        assert fake_cluster.submitted == ["100"]
+        assert results["train"].status == JobStatus.COMPLETED
+
     def test_rejected_submission_is_retried(
         self,
         fake_cluster: _FakeCluster,
