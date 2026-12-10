@@ -1019,6 +1019,8 @@ class _LocalCluster:
             record = poll.get("scontrol")
             return _completed(record or "", returncode=0 if record else 1)
         assert cmd[0] == "sacct", cmd
+        if poll.get("sacct_denied"):
+            raise PermissionError(13, "Permission denied", "/usr/bin/sacct")
         return _completed(
             poll.get("sacct", ""),
             returncode=poll.get("sacct_rc", 0),
@@ -1194,6 +1196,44 @@ class TestLocalMonitor:
         assert isinstance(error, RuntimeError)
         assert job.status.value == "FAILED"
         assert len(cluster.squeue_calls) == 4
+
+    def test_sacct_that_cannot_start_is_an_accounting_failure(self) -> None:
+        """Codex re-review of #299: a PermissionError starting sacct used to
+        escape, so scontrol was never asked and the monitor stopped."""
+        cluster = _LocalCluster(
+            _queued("RUNNING"),
+            {
+                "sacct_denied": True,
+                "scontrol": "JobId=7 JobName=train JobState=FAILED ExitCode=1:0\n",
+            },
+        )
+        job, _sink, error = self._monitor(cluster)
+        assert isinstance(error, RuntimeError)
+        assert job.status.value == "FAILED"
+
+    def test_sacct_that_cannot_start_is_reported(self) -> None:
+        cluster = _LocalCluster({"sacct_denied": True})
+        with patch("srunx.slurm.clients.local.subprocess.run", side_effect=cluster):
+            answer = LocalClient().query_states(["7"])
+        assert answer.squeue_answered
+        assert answer.accounting_error is not None
+        assert "Permission denied" in answer.accounting_error
+        assert [c[0] for c in cluster.calls] == ["squeue", "sacct", "scontrol"]
+
+    def test_disabled_accounting_ends_a_lost_job_as_not_found(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Re-review of #299: ``Slurm accounting storage is disabled`` never
+        changes, so the wait for a job no command knows runs as usual."""
+        monkeypatch.setattr("srunx.slurm.monitor.NOT_FOUND_AFTER", 0.0)
+        disabled = {
+            "sacct_rc": 1,
+            "sacct_err": "Slurm accounting storage is disabled",
+        }
+        cluster = _LocalCluster(_queued("RUNNING"), disabled)
+        job, _sink, error = self._monitor(cluster)
+        assert error is None
+        assert job.status.value == "UNKNOWN"
 
     def test_scontrol_answers_while_accounting_is_down(self) -> None:
         cluster = _LocalCluster(

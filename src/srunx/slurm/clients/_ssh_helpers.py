@@ -187,7 +187,14 @@ def _run_slurm_cmd(
                 cluster=client._profile_name,  # noqa: SLF001
                 detail=reason,
             )
-        raise RuntimeError(f"Remote command failed ({exit_code}): {stderr.strip()}")
+        output = stderr.strip()
+        if after_marker:
+            # Both streams were cut at their marker line, so each holds only
+            # the command's output; a ``2>&1`` in the command (squeue's
+            # stderr, kept where a login file moved stderr) puts its
+            # messages on stdout.
+            output = "\n".join(part for part in (output, stdout.strip()) if part)
+        raise RuntimeError(f"Remote command failed ({exit_code}): {output}")
     return stdout
 
 

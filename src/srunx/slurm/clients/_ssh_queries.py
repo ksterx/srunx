@@ -14,7 +14,11 @@ import re
 import shlex
 from typing import TYPE_CHECKING, Any
 
-from srunx.common.exceptions import TransportConnectionError
+from srunx.common.exceptions import (
+    SchedulerCommandDeniedError,
+    TransportConnectionError,
+    TransportError,
+)
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import (
     array_task,
@@ -303,7 +307,10 @@ def query_states(
     answered ``UNKNOWN`` (#297). Both commands' output is read after a
     marker line printed right before them, so login output cannot hide a
     row; a missing marker counts as no answer (``squeue`` failed, or
-    accounting unavailable).
+    accounting unavailable). ``squeue``'s stderr is sent to its stdout
+    (``2>&1``), so its ``Invalid job id`` and refusals are read where a
+    login file discarded, merged or closed stderr; its rows parser skips
+    those lines.
 
     ``own_cluster=True`` is the workflow monitors' query: ``squeue
     --local`` (asked once more without the option, and from then on, where
@@ -311,7 +318,11 @@ def query_states(
     shell's ``SLURM_CLUSTERS`` are printed on a line after it. Without that
     line squeue did not answer; ``SLURM_CLUSTERS`` naming several clusters
     is an :class:`~srunx.common.exceptions.AmbiguousQueryClustersError` in
-    ``squeue_error``.
+    ``squeue_error``. The monitors read nothing else without squeue's
+    answer, so then nothing else is asked: a ``sacct`` that timed out used
+    to hide squeue's refusal. Otherwise (the poller) ``sacct`` and
+    ``scontrol`` are still asked after a refusal, and a transport error of
+    theirs then becomes ``accounting_error`` instead of hiding the refusal.
     """
     from srunx.slurm.array_state import resolve_queue_by_ids
     from srunx.slurm.parsing import is_invalid_job_id_error, scontrol_job_snapshot
@@ -337,7 +348,7 @@ def query_states(
             squeue_out = _run_slurm_cmd(
                 client,
                 f"squeue --jobs {shlex.quote(','.join(ids))} "
-                f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
+                f'--format "{SQUEUE_STATUS_FORMAT}" --noheader 2>&1',
                 env=FULL_ARRAY_ENV,
                 unset_env_prefixes=QUERY_ENV_PREFIXES,
                 after_marker=True,
@@ -349,7 +360,7 @@ def query_states(
     except RuntimeError as exc:
         # squeue may fail if NO job IDs are currently in the queue;
         # this is normal when all queried jobs have already completed.
-        # Its stderr was read after its marker line, so a login file's
+        # Its output was read after its marker line, so a login file's
         # ``Invalid job id`` does not count.
         squeue_out = ""
         not_queued = (
@@ -362,6 +373,13 @@ def query_states(
         squeue_answered = not_queued and len(ids) == 1
         if not squeue_answered:
             squeue_error = exc
+            if own_cluster:
+                return QueueAnswer(
+                    states={},
+                    squeue_answered=False,
+                    squeue_error=exc,
+                    from_accounting=frozenset(),
+                )
 
     squeue_rows = parse_squeue_status_rows(squeue_out, unreadable=unreadable)
 
@@ -427,15 +445,28 @@ def query_states(
         )
 
     behind: set[str] | None = set() if squeue_answered else None
-    result = resolve_queue_by_ids(
-        ids,
-        squeue_rows,
-        fetch_accounting=fetch_accounting,
-        probe=probe,
-        recorded_arrays=recorded,
-        unreadable=unreadable,
-        behind=behind,
-    )
+    try:
+        result = resolve_queue_by_ids(
+            ids,
+            squeue_rows,
+            fetch_accounting=fetch_accounting,
+            probe=probe,
+            recorded_arrays=recorded,
+            unreadable=unreadable,
+            behind=behind,
+        )
+    except TransportError as exc:
+        if not isinstance(squeue_error, SchedulerCommandDeniedError):
+            raise
+        # The refusal is the answer the poller acts on (once per cluster);
+        # a sacct / scontrol that timed out must not hide it.
+        return QueueAnswer(
+            states={},
+            squeue_answered=False,
+            squeue_error=squeue_error,
+            from_accounting=frozenset(),
+            accounting_error=str(exc),
+        )
     return QueueAnswer(
         states=result,
         squeue_answered=squeue_answered,
@@ -455,14 +486,16 @@ def query_states(
 
 
 class _NotInQueueError(RuntimeError):
-    """The monitors' squeue exited non-zero with ``Invalid job id`` on its
-    own stderr: for one id, "not in the queue"."""
+    """The monitors' squeue exited non-zero with ``Invalid job id`` in its
+    own output: for one id, "not in the queue"."""
 
 
 def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
     """Rows of the monitors' ``squeue --local`` (see :func:`query_states`).
 
-    Only squeue's own stderr (after the marker line) is read.
+    Only squeue's own output is read: both streams after their marker line,
+    and squeue's stderr is sent to its stdout (``2>&1``) so a login file
+    that discarded, merged or closed stderr cannot hide ``Invalid job id``.
 
     Raises:
         AmbiguousQueryClustersError: ``SLURM_CLUSTERS`` names several
@@ -470,16 +503,12 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
         SchedulerCommandDeniedError: the cluster refuses squeue to this user
             (not executable: the shell's exit 126, or a ``squeue:
             Permission denied`` line).
-        _NotInQueueError: squeue's exit status is not 0 and its stderr says
+        _NotInQueueError: squeue's exit status is not 0 and its output says
             ``Invalid job id``.
         RuntimeError: squeue did not answer: it failed otherwise or the line
             after it is missing.
     """
-    from srunx.common.exceptions import (
-        AmbiguousQueryClustersError,
-        SchedulerCommandDeniedError,
-        denied_reason,
-    )
+    from srunx.common.exceptions import AmbiguousQueryClustersError, denied_reason
     from srunx.slurm.parsing import (
         SQUEUE_TRAILER,
         is_invalid_job_id_error,
@@ -494,7 +523,7 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
             client,
             f"squeue {'--local ' if local else ''}"
             f"--jobs {shlex.quote(','.join(ids))} "
-            f'--format "{SQUEUE_STATUS_FORMAT}" --noheader{SQUEUE_TRAILER}',
+            f'--format "{SQUEUE_STATUS_FORMAT}" --noheader 2>&1{SQUEUE_TRAILER}',
             env=FULL_ARRAY_ENV,
             unset_env_prefixes=QUERY_ENV_PREFIXES,
             after_marker=True,
@@ -507,7 +536,8 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
             raise AmbiguousQueryClustersError(clusters)
         if exit_code == 0:
             return rows
-        if local and squeue_rejected_local(stderr):
+        output = "\n".join(part for part in (rows.strip(), stderr.strip()) if part)
+        if local and squeue_rejected_local(output):
             logger.warning(
                 "squeue on {} does not accept --local (Slurm before 17.11); "
                 "asking it without the option",
@@ -516,15 +546,15 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
             client._squeue_without_local = True  # noqa: SLF001
             local = False
             continue
-        reason = denied_reason("squeue", f"{rows}\n{stderr}", exit_code)
+        reason = denied_reason("squeue", output, exit_code)
         if reason is not None:
             raise SchedulerCommandDeniedError(
                 "squeue",
                 cluster=client._profile_name,  # noqa: SLF001
                 detail=reason,
             )
-        message = f"Remote command failed ({exit_code}): {stderr.strip()}"
-        if is_invalid_job_id_error(stderr):
+        message = f"Remote command failed ({exit_code}): {output}"
+        if is_invalid_job_id_error(output):
             raise _NotInQueueError(message)
         raise RuntimeError(message)
 

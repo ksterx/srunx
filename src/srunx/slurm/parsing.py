@@ -241,9 +241,10 @@ def scontrol_job_snapshot(job_id: str, output: str) -> JobSnapshot | None:
     It counts only as the job's own record: several records, or for a bare
     id an array's (``ArrayJobId=<job_id>``: the array, or its one remaining
     task), are ``UNKNOWN``, because the first ``JobState=`` is then one
-    task's. A task id's record is its own. The records of a heterogeneous
-    job's components (each ``HetJobId=<job_id>``) are that job's, folded as
-    its ``squeue`` / ``sacct`` rows are (see
+    task's. An array whose records have all ended is ``None`` (see
+    :func:`scontrol_array_ended`). A task id's record is its own. The
+    records of a heterogeneous job's components (each ``HetJobId=<job_id>``)
+    are that job's, folded as its ``squeue`` / ``sacct`` rows are (see
     :func:`~srunx.slurm.array_state.aggregate_parent_state`).
     """
     from srunx.ssh.core.utils import parse_scontrol_job_state
@@ -255,12 +256,48 @@ def scontrol_job_snapshot(job_id: str, output: str) -> JobSnapshot | None:
         het = _het_records_state(job_id, output)
         if het is not None:
             return het
+        if scontrol_array_ended(job_id, output):
+            return None
     if output.count("JobState=") != 1 or (
         array_task(job_id) is None
         and re.search(rf"\bArrayJobId={re.escape(job_id)}\b", output) is not None
     ):
         return JobSnapshot(status="UNKNOWN")
     return JobSnapshot(status=state, is_array_range=is_array_range(job_id))
+
+
+def scontrol_array_ended(job_id: str, output: str) -> bool:
+    """``scontrol show job <job_id>`` printed only records of array *job_id*
+    (each ``ArrayJobId=<job_id>``), and every one of them has ended.
+
+    The controller drops each task's record ``MinJobAge`` after it ended, so
+    the records left do not say how the array ended (the worst task may be
+    gone): only that it did. The monitors then count the array as unknown
+    to every command, which ends it as ``NOT_FOUND`` (#299).
+    """
+    from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
+    from srunx.ssh.core.utils import parse_scontrol_job_state
+
+    if array_task(job_id) is not None:
+        return False
+    records = [r for r in re.split(r"\n\s*\n", output) if "JobState=" in r]
+    own = re.compile(rf"\bArrayJobId={re.escape(job_id)}\b")
+    return bool(records) and all(
+        own.search(record) is not None
+        and record.count("JobState=") == 1
+        and parse_scontrol_job_state(record) in SLURM_TERMINAL_JOB_STATES
+        for record in records
+    )
+
+
+def accounting_disabled(error: str | None) -> bool:
+    """*error* (a failed ``sacct``'s message) says the cluster keeps no
+    accounting: ``Slurm accounting storage is disabled``, sacct's answer
+    when ``AccountingStorageType`` is not set. No later ``sacct`` can
+    answer there."""
+    return error is not None and "slurm accounting storage is disabled" in (
+        error.lower()
+    )
 
 
 def _het_records_state(job_id: str, output: str) -> JobSnapshot | None:

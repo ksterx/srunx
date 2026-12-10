@@ -25,7 +25,12 @@ per poll:
   or record in ``squeue``, ``sacct`` or ``scontrol``): it keeps polling for
   :data:`NOT_FOUND_AFTER` seconds, then answers ``NOT_FOUND``. While
   ``sacct`` cannot be asked, that wait does not run (a finished job may have
-  no state anywhere else); it starts again once ``sacct`` answers.
+  no state anywhere else); it starts again once ``sacct`` answers. That
+  pause is bounded: a job missing for :data:`NOT_FOUND_WITHOUT_ACCOUNTING`
+  seconds since the first poll that missed it is ``NOT_FOUND`` even while
+  ``sacct`` keeps failing. A cluster without accounting (``sacct``:
+  ``Slurm accounting storage is disabled``) never pauses it: ``sacct``
+  cannot answer there later either.
 
 :func:`poll_until_terminal` is the polling loop, :func:`end_status` maps the
 end state onto the recorded :class:`~srunx.domain.JobStatus`.
@@ -40,6 +45,7 @@ from typing import TYPE_CHECKING
 from srunx.common.exceptions import QueryEnvironmentError, SchedulerCommandDeniedError
 from srunx.common.logging import get_logger
 from srunx.domain import JobStatus
+from srunx.slurm.parsing import accounting_disabled
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
 if TYPE_CHECKING:
@@ -69,6 +75,11 @@ FAILED_END_STATES: frozenset[str] = frozenset(
 #: ``NOT_FOUND``.
 NOT_FOUND_AFTER = 300.0
 
+#: Seconds a job may be missing from every answer while ``sacct`` cannot be
+#: asked before the monitor gives up with ``NOT_FOUND`` anyway: without it,
+#: a monitor where ``sacct`` always fails (slurmdbd gone) never ended.
+NOT_FOUND_WITHOUT_ACCOUNTING = 3600.0
+
 #: Seconds between repeated warnings of one kind about one monitored job.
 WARN_INTERVAL = 300.0
 
@@ -89,6 +100,9 @@ class EndWatch:
         self.job_id = job_id
         self._clock = clock
         self._missing_since: float | None = None
+        # The first poll since the job was last seen that missed it; unlike
+        # ``_missing_since`` not reset while sacct cannot be asked.
+        self._absent_since: float | None = None
         self._warned_at: dict[str, float] = {}
 
     def judge(self, answer: QueueAnswer) -> str | None:
@@ -118,6 +132,7 @@ class EndWatch:
         if snapshot is None or self.job_id in answer.unseen:
             return self._missing(answer)
         self._missing_since = None
+        self._absent_since = None
         if snapshot.status == "UNKNOWN":
             if self.job_id in answer.behind:
                 self._warn(
@@ -137,17 +152,31 @@ class EndWatch:
 
     def _missing(self, answer: QueueAnswer) -> str | None:
         """No command knows the job: ``NOT_FOUND`` once that has lasted
-        :data:`NOT_FOUND_AFTER` seconds with ``sacct`` answering."""
-        if answer.accounting_error is not None:
+        :data:`NOT_FOUND_AFTER` seconds with ``sacct`` answering, or
+        :data:`NOT_FOUND_WITHOUT_ACCOUNTING` seconds in all."""
+        now = self._clock()
+        if self._absent_since is None:
+            self._absent_since = now
+        error = answer.accounting_error
+        if error is not None and not accounting_disabled(error):
             self._missing_since = None
+            if now - self._absent_since >= NOT_FOUND_WITHOUT_ACCOUNTING:
+                logger.warning(
+                    "Job {} has not been in the queue for {:.0f} minutes and "
+                    "sacct could not be asked all that time ({}); giving up "
+                    "on its end state",
+                    self.job_id,
+                    NOT_FOUND_WITHOUT_ACCOUNTING / 60,
+                    error,
+                )
+                return "NOT_FOUND"
             self._warn(
                 "accounting",
                 "Job {} is not in the queue and sacct could not be asked "
                 "({}); still monitoring, the job is not resubmitted",
-                answer.accounting_error,
+                error,
             )
             return None
-        now = self._clock()
         if self._missing_since is None:
             self._missing_since = now
         if now - self._missing_since >= NOT_FOUND_AFTER:

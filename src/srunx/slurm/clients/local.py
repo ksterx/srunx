@@ -876,6 +876,11 @@ class LocalClient:
             except FileNotFoundError:
                 accounting_down.append("sacct not found")
                 return None
+            except OSError as exc:
+                # Not executable for this user, ...: no answer, and scontrol
+                # is still asked.
+                accounting_down.append(f"sacct could not start: {exc}")
+                return None
             if sacct_res.returncode != 0:
                 accounting_down.append(
                     f"sacct exit {sacct_res.returncode}: "

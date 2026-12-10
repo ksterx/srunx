@@ -619,6 +619,14 @@ list the job and neither `sacct` nor `scontrol` has a record of it, while both
 `squeue` and `sacct` answer, srunx records its state as unknown and does not
 retry it. While `sacct` cannot be asked (for example slurmdbd is down), those
 5 minutes do not count: srunx keeps waiting and warns at most every 5 minutes.
+That wait has a limit: once the job has been missing for 1 hour, counted from
+the first check that did not find it, srunx records its state as unknown even
+if `sacct` still fails, and logs a warning. On a cluster without accounting
+(`sacct` says `Slurm accounting storage is disabled`) `sacct` will never
+answer, so the usual 5 minutes apply. An array that `squeue` no longer lists
+is also recorded as unknown when `sacct` cannot be asked and `scontrol` only
+has records of tasks that have ended: the controller forgets each task a
+while after it ends, so those records cannot tell how the whole array ended.
 
 srunx removes inherited `SQUEUE_*` and `SACCT_*` variables before it asks for
 a job's state, because they filter what `squeue` and `sacct` print. If your

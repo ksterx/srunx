@@ -276,9 +276,17 @@ class TestScontrolJobSnapshot:
 
     def test_an_arrays_record_is_unknown_for_the_array_id(self) -> None:
         snap = parsing.scontrol_job_snapshot(
-            "123", "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED\n"
+            "123", "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=RUNNING\n"
         )
         assert snap is not None and snap.status == "UNKNOWN"
+
+    def test_an_arrays_ended_records_do_not_answer_for_the_array_id(self) -> None:
+        """Re-review of #299: the worst task's record may be gone already, so
+        the ones left do not name the array's end state."""
+        snap = parsing.scontrol_job_snapshot(
+            "123", "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED\n"
+        )
+        assert snap is None
 
     def test_a_tasks_record_answers_for_the_task(self) -> None:
         snap = parsing.scontrol_job_snapshot(
@@ -310,3 +318,68 @@ class TestScontrolJobSnapshot:
             "124", self.HET.format("COMPLETED", "RUNNING", "0:0")
         )
         assert snap is not None and snap.status == "UNKNOWN"
+
+
+class TestAccountingDisabled:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "Slurm accounting storage is disabled",
+            "sacct exit 1: Slurm accounting storage is disabled",
+            "Remote command failed (1): SLURM ACCOUNTING STORAGE IS DISABLED",
+        ],
+    )
+    def test_disabled(self, error: str) -> None:
+        assert parsing.accounting_disabled(error)
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            None,
+            "",
+            "sacct exit 1: sacct: error: Problem talking to the database: "
+            "Connection refused",
+            "Slurm unable to initialize storage plugin",
+            "Slurm job completion is disabled",
+        ],
+    )
+    def test_anything_else_is_not(self, error: str | None) -> None:
+        assert not parsing.accounting_disabled(error)
+
+
+class TestScontrolArrayEnded:
+    """Re-review of #299: an array's ``scontrol`` records that have all
+    ended say the array ended, not how (purged tasks are missing)."""
+
+    @staticmethod
+    def _records(*states: str) -> str:
+        return "\n\n".join(
+            f"JobId={124 + i} ArrayJobId=123 ArrayTaskId={i} JobState={s} ExitCode=0:0"
+            for i, s in enumerate(states)
+        )
+
+    def test_all_ended(self) -> None:
+        assert parsing.scontrol_array_ended("123", self._records("COMPLETED", "FAILED"))
+
+    def test_one_ended_record_left(self) -> None:
+        assert parsing.scontrol_array_ended("123", self._records("CANCELLED"))
+
+    @pytest.mark.parametrize("active", ["RUNNING", "PENDING", "REQUEUED", "COMPLETING"])
+    def test_a_record_still_active_is_not_ended(self, active: str) -> None:
+        assert not parsing.scontrol_array_ended(
+            "123", self._records("COMPLETED", active)
+        )
+
+    def test_another_jobs_records_are_not(self) -> None:
+        assert not parsing.scontrol_array_ended("12", self._records("COMPLETED"))
+
+    def test_a_plain_record_is_not(self) -> None:
+        assert not parsing.scontrol_array_ended(
+            "7", "JobId=7 JobState=COMPLETED ExitCode=0:0\n"
+        )
+
+    def test_a_task_id_is_not(self) -> None:
+        assert not parsing.scontrol_array_ended("123_0", self._records("COMPLETED"))
+
+    def test_no_records(self) -> None:
+        assert not parsing.scontrol_array_ended("123", "")

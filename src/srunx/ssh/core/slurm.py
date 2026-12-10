@@ -450,7 +450,9 @@ class SlurmRemoteClient:
         printed on each stream: output of a login file without a final
         newline would otherwise glue onto its first line, and a login file's
         error message would read as *command*'s. ``printf '\\n%s\\n'``
-        starts the marker on a new line.
+        starts the marker on a new line. A failed stderr marker (a login file
+        closed stderr: ``exec 2>&-``) does not stop the command: stderr then
+        has no marker and reads as empty, as when a login file discarded it.
 
         ``unset_env_prefixes`` is forwarded to :meth:`_get_slurm_env_setup`.
         ``source_secret`` is forwarded to :meth:`_get_slurm_env_setup` so a
@@ -469,7 +471,7 @@ class SlurmRemoteClient:
         )
         if begin_marker is not None:
             env_setup = (
-                f"{env_setup} && printf '\\n%s\\n' {begin_marker} >&2"
+                f"{env_setup} && {{ printf '\\n%s\\n' {begin_marker} >&2 || true; }}"
                 f" && printf '\\n%s\\n' {begin_marker}"
             )
 

@@ -264,6 +264,52 @@ class TestSqueueAnswered:
         clock.now += 1000
         assert watch.judge(answer) is None
 
+    def test_accounting_failure_pauses_the_wait_for_an_hour_at_most(self, log) -> None:
+        """Re-review of #299: where sacct keeps failing, a job scontrol has
+        also forgotten used to be monitored forever."""
+        clock = _Clock()
+        watch = EndWatch("7", clock=clock)
+        down = _answer(accounting_error="sacct exit 1: slurmdbd: Connection refused")
+
+        assert watch.judge(down) is None
+        clock.now += 3599
+        assert watch.judge(down) is None
+        clock.now += 1
+        assert watch.judge(down) == "NOT_FOUND"
+        assert any("60 minutes" in w for w in _warnings(log))
+
+    def test_the_hour_counts_from_the_first_missing_poll(self) -> None:
+        """Accounting answering now and then does not restart the bound."""
+        clock = _Clock()
+        watch = EndWatch("7", clock=clock)
+        down = _answer(accounting_error="sacct exit 1: slurmdbd: Connection refused")
+
+        for _ in range(12):
+            assert watch.judge(down) is None
+            clock.now += 150
+            assert watch.judge(_answer()) is None
+            clock.now += 150
+        assert watch.judge(down) == "NOT_FOUND"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "sacct exit 1: Slurm accounting storage is disabled",
+            "Remote command failed (1): Slurm accounting storage is disabled",
+        ],
+    )
+    def test_disabled_accounting_does_not_pause_the_wait(self, error: str) -> None:
+        """Re-review of #299: ``Slurm accounting storage is disabled`` (sacct,
+        AccountingStorageType unset) never changes, so waiting for sacct
+        cannot help."""
+        clock = _Clock()
+        watch = EndWatch("7", clock=clock)
+        answer = _answer(accounting_error=error)
+
+        assert watch.judge(answer) is None
+        clock.now += 300
+        assert watch.judge(answer) == "NOT_FOUND"
+
     def test_unanswered_poll_does_not_end_the_wait(self, log) -> None:
         clock = _Clock()
         watch = EndWatch("7", clock=clock)

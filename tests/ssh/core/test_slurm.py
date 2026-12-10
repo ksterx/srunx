@@ -569,7 +569,7 @@ class TestUnsetChainInBash:
     joined with ``&&``, so the command never runs with an inherited
     ``SQUEUE_*`` / ``SACCT_*`` variable still set (#285, #291 review)."""
 
-    def _run(self, client, tmp_path, profile: str, **options):
+    def _run(self, client, tmp_path, profile: str, *, login=False, **options):
         import shutil
         import subprocess
 
@@ -599,12 +599,14 @@ class TestUnsetChainInBash:
         wrapper = shlex.split(cmd)
         assert wrapper[:3] == ["bash", "-l", "-c"]
         # Run the inner command without ``-l``: the chain sources the login
-        # files itself, and HOME points at the test's own ``.bashrc``.
+        # files itself, and HOME points at the test's own ``.bashrc``. With
+        # *login*, BASH_ENV also runs it before the command with its
+        # redirections intact, as ``bash -l`` does.
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+        if login:
+            env["BASH_ENV"] = str(home / ".bashrc")
         return subprocess.run(
-            [bash, "-c", wrapper[3]],
-            env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
-            capture_output=True,
-            text=True,
+            [bash, "-c", wrapper[3]], env=env, capture_output=True, text=True
         )
 
     def test_profile_variables_do_not_reach_the_command(
@@ -675,6 +677,20 @@ class TestUnsetChainInBash:
         # message is not read as the command's.
         assert marker in done.stderr.split("\n")
 
+    def test_login_file_closing_stderr_does_not_stop_the_command(
+        self, client, tmp_path, real_subprocess
+    ):
+        """Re-review of #299: ``printf ... >&2`` fails with stderr closed;
+        the command and its stdout marker still run."""
+        marker = "0123456789abcdef"
+        done = self._run(
+            client, tmp_path, "exec 2>&-\n", login=True, begin_marker=marker
+        )
+        assert done.returncode == 0
+        lines = done.stdout.split("\n")
+        assert lines[lines.index(marker) + 1] == "ran"
+        assert marker not in done.stderr.split("\n")
+
     def test_loop_and_command_are_joined_with_and(self, client):
         sent: list[str] = []
 
@@ -715,7 +731,7 @@ class TestUnsetChainInBash:
         )
         inner = shlex.split(sent[0])[3]
         assert inner.endswith(
-            "esac; done && printf '\\n%s\\n' 0123456789abcdef >&2 && "
+            "esac; done && { printf '\\n%s\\n' 0123456789abcdef >&2 || true; } && "
             "printf '\\n%s\\n' 0123456789abcdef && /opt/slurm/bin/squeue --jobs 1"
         )
         assert re.search(r"!\S", sent[0]) is None
