@@ -496,6 +496,81 @@ class TestCleanupJobFiles:
         client.files.cleanup_file.assert_not_called()
 
 
+class TestUnsetEnvPrefixes:
+    """#285: variables of a prefix are unset after the profile and exports."""
+
+    def test_loop_follows_profile_secret_and_exports(self, client):
+        setup = client.slurm._get_slurm_env_setup(
+            {"SLURM_BITSTR_LEN": "0"}, unset_env_prefixes=("SQUEUE_", "SACCT_")
+        )
+        loop = setup.index(
+            "for v in $(compgen -e); do case $v in SQUEUE_*|SACCT_*) "
+            'unset "$v" || exit 1;; esac; done'
+        )
+        assert setup.index("source ~/.profile") < loop
+        assert setup.index("export SLURM_BITSTR_LEN='0'") < loop
+
+    def test_no_prefixes_no_loop(self, client):
+        assert "compgen" not in client.slurm._get_slurm_env_setup()
+
+    @pytest.mark.parametrize("bad", ["squeue_", "SQUEUE", "X;rm", "1A_", ""])
+    def test_bad_prefix_is_rejected(self, client, bad):
+        with pytest.raises(ValueError, match="prefix"):
+            client.slurm._get_slurm_env_setup(unset_env_prefixes=(bad,))
+
+    def test_loop_unsets_only_the_prefixed_variables_in_bash(self, real_subprocess):
+        import os
+        import shutil
+        import subprocess
+
+        from srunx.ssh.core.slurm import unset_env_command
+
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash not installed")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SQUEUE_STATES": "PENDING",
+            "SACCT_LOCAL": "1",
+            "SQUEUEX": "kept",
+            "KEEP_ME": "1",
+        }
+        out = subprocess.run(
+            [bash, "-c", unset_env_command(("SQUEUE_", "SACCT_")) + " && env"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        names = {line.split("=", 1)[0] for line in out.splitlines() if "=" in line}
+        assert "SQUEUE_STATES" not in names
+        assert "SACCT_LOCAL" not in names
+        assert {"SQUEUEX", "KEEP_ME"} <= names
+
+    def test_read_only_variable_stops_the_command(self, real_subprocess):
+        import shutil
+        import subprocess
+
+        from srunx.ssh.core.slurm import unset_env_command
+
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash not installed")
+        done = subprocess.run(
+            [
+                bash,
+                "-c",
+                "export SQUEUE_STATES=PENDING; readonly SQUEUE_STATES; "
+                + unset_env_command(("SQUEUE_",))
+                + " && echo ran",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 1
+        assert "ran" not in done.stdout
+
+
 class TestEnvVarSecurity:
     """Env-var key validation (#222) and debug-log redaction (#221)."""
 

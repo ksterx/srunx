@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
+import pytest
 
 from srunx.observability.monitoring.pollers.active_watch_poller import ActiveWatchPoller
 from srunx.observability.storage.repositories.deliveries import DeliveryRepository
@@ -500,6 +501,76 @@ class TestWorkflowAggregation:
         run = WorkflowRunRepository(conn).get(run_id)
         assert run is not None
         assert run.status == "running"
+
+    @pytest.mark.parametrize(
+        "started", ["COMPLETING", "CONFIGURING", "SUSPENDED", "STAGE_OUT"]
+    )
+    def test_started_unfinished_child_keeps_run_running(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        started: str,
+    ) -> None:
+        """squeue's in-between states are stored by a history refresh (#285);
+        a child in one has started and is not finished: the run is running."""
+        conn, db_path = tmp_srunx_db
+
+        run_id = WorkflowRunRepository(conn).create(
+            workflow_name="pipeline",
+            yaml_path=None,
+            args=None,
+            triggered_by="web",
+        )
+        WorkflowRunRepository(conn).update_status(run_id, "running")
+        _seed_job(conn, "701", status=started)
+        _seed_job(conn, "702", status="PENDING")
+        for name, job_id in (("a", "701"), ("b", "702")):
+            WorkflowRunJobRepository(conn).create(
+                workflow_run_id=run_id, job_name=name, job_id=job_id
+            )
+        WatchRepository(conn).create(
+            kind="workflow_run", target_ref=f"workflow_run:{run_id}"
+        )
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status == "running"
+        assert [
+            e
+            for e in EventRepository(conn).list_recent()
+            if e.kind == "workflow_run.status_changed"
+        ] == []
+
+    @pytest.mark.parametrize("waiting", ["PENDING", "REQUEUED", "REQUEUE_HOLD"])
+    def test_waiting_children_keep_run_pending(
+        self,
+        tmp_srunx_db: tuple[sqlite3.Connection, Path],
+        waiting: str,
+    ) -> None:
+        conn, db_path = tmp_srunx_db
+
+        run_id = WorkflowRunRepository(conn).create(
+            workflow_name="pipeline",
+            yaml_path=None,
+            args=None,
+            triggered_by="web",
+        )
+        _seed_job(conn, "711", status=waiting)
+        _seed_job(conn, "712", status="COMPLETED")
+        for name, job_id in (("a", "711"), ("b", "712")):
+            WorkflowRunJobRepository(conn).create(
+                workflow_run_id=run_id, job_name=name, job_id=job_id
+            )
+        WatchRepository(conn).create(
+            kind="workflow_run", target_ref=f"workflow_run:{run_id}"
+        )
+
+        _run_once(ActiveWatchPoller(StubSlurmClient({}), db_path=db_path))
+
+        run = WorkflowRunRepository(conn).get(run_id)
+        assert run is not None
+        assert run.status == "pending"
 
 
 # ---------------------------------------------------------------------------

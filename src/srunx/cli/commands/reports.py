@@ -81,14 +81,15 @@ def history(
     the rest, 500 jobs per call. The result is stored unless the row
     changed meanwhile (then the stored row is shown) or the job has an open
     watch (the poller stores those). ``--no-refresh`` skips all scheduler
-    contact. When a cluster cannot be queried, or neither ``squeue`` nor
-    ``sacct`` reports a job, the row shows ``UNKNOWN`` (the stored status
-    is left as it was) and a warning goes to stderr. Submitted times are
+    contact. When a cluster cannot be queried, neither ``squeue`` nor
+    ``sacct`` reports a job, or ``squeue`` no longer lists a job ``sacct``
+    has not recorded as ended yet, the row shows ``UNKNOWN`` (the stored
+    status is left as it was) and a warning goes to stderr. Submitted times are
     shown in local time with the UTC offset; ``--format json`` keeps the
     stored ISO 8601 values (UTC ``Z`` for times srunx wrote itself; an end
     time written by the Web poller may be the cluster's local time without
     an offset) and adds ``state_source`` (``history`` / ``squeue`` /
-    ``sacct`` / ``unavailable`` / ``not_found``).
+    ``sacct`` / ``unavailable`` / ``accounting_behind`` / ``not_found``).
     """
     if format not in ("table", "json"):
         raise typer.BadParameter(

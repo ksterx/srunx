@@ -22,6 +22,20 @@ SACCT_STATUS_FORMAT = "JobID,State,Start,End,Elapsed,NodeList,ExitCode,JobName"
 # and loses its ``]``. Only 0 prints it in full: a positive N still cuts it at
 # N bytes (any value lifts squeue's 31-byte ``%i`` limit).
 FULL_ARRAY_ENV: Mapping[str, str] = {"SLURM_BITSTR_LEN": "0"}
+# Variables squeue / sacct read as default options (squeue: SQUEUE_STATES,
+# SQUEUE_USERS, SQUEUE_ARRAY, SQUEUE_FORMAT, ...; sacct: SACCT_FEDERATION,
+# SACCT_LOCAL). A login profile setting one would filter or reshape the rows
+# of srunx's own state queries (``SQUEUE_STATES=PENDING`` hides a running
+# task, so its array looks pending), so they are removed for those queries.
+QUERY_ENV_PREFIXES: tuple[str, ...] = ("SQUEUE_", "SACCT_")
+
+
+def query_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """*environ* for srunx's own squeue / sacct state queries: without
+    :data:`QUERY_ENV_PREFIXES` variables, plus :data:`FULL_ARRAY_ENV`."""
+    kept = {k: v for k, v in environ.items() if not k.startswith(QUERY_ENV_PREFIXES)}
+    return {**kept, **FULL_ARRAY_ENV}
+
 
 # Shared regex for parsing GPU counts from SLURM TRES/Gres strings.
 # Matches: "gpu:8", "gres/gpu=8", "gpu:NVIDIA-A100:8", "gpu/4", etc.
@@ -35,10 +49,14 @@ def _clean(value: str) -> str | None:
 
 def _slurm_time(value: str) -> datetime | None:
     """A SLURM time field: epoch seconds (``SLURM_TIME_FORMAT=%s``, UTC) or
-    the default ISO form in the cluster's local time (naive)."""
+    the default ISO form in the cluster's local time (naive). Digits that are
+    no epoch time (a user format such as ``%Y%m%d%H%M%S``) are no time."""
     value = value.strip()
     if value.isdigit():
-        return datetime.fromtimestamp(int(value), tz=UTC) if int(value) else None
+        try:
+            return datetime.fromtimestamp(int(value), tz=UTC) if int(value) else None
+        except (ValueError, OverflowError, OSError):
+            return None
     return parse_slurm_datetime(value)
 
 
@@ -127,12 +145,14 @@ def parse_sacct_status_rows(
 __all__ = [
     "FULL_ARRAY_ENV",
     "GPU_TRES_RE",
+    "QUERY_ENV_PREFIXES",
     "SACCT_STATUS_FORMAT",
     "SQUEUE_STATUS_FORMAT",
     "parse_sacct_status_rows",
     "parse_slurm_datetime",
     "parse_slurm_duration",
     "parse_squeue_status_rows",
+    "query_env",
     "sacct_status_snapshot",
     "squeue_status_snapshot",
 ]

@@ -274,15 +274,22 @@ database, which can be some seconds behind the scheduler: asked alone, it can
 still call a running job PENDING, or not know a job submitted a moment ago.
 srunx saves the answer, so later runs and the Web UI show the current state.
 Jobs with a notification watch are shown refreshed but saved by the Web
-poller. When a cluster cannot be reached or queried (including a failed
-`squeue`), or neither command reports a job, that row shows `UNKNOWN` and a
-warning on stderr says why; the saved status is left unchanged. An SSH cluster
-that does not answer is given up after its SSH timeouts (see
-[SSH timeouts](#ssh-timeouts)).
+poller. `squeue` lists every job that has not finished, so when it no longer
+lists a job that `sacct` still calls pending or running, the job has ended and
+the accounting database has not recorded it yet: srunx shows that row as
+`UNKNOWN` and keeps the saved status. When a cluster cannot be reached or
+queried (including a failed `squeue`), or neither command reports a job, that
+row also shows `UNKNOWN`. When only `sacct` fails, the jobs `squeue` lists are
+still shown and the others show `UNKNOWN`. Each case prints a warning on stderr
+that says why, and the saved status is left unchanged. An SSH cluster that
+does not answer is given up after its SSH timeouts (see
+[SSH timeouts](#ssh-timeouts)). Both commands run without any `SQUEUE_*` /
+`SACCT_*` variables from your environment or login profile, since those would
+change which jobs they list.
 
 ``` bash
 srunx history --no-refresh      # read only srunx's database, no cluster contact
-srunx history --format json     # adds state_source: history / squeue / sacct / unavailable / not_found
+srunx history --format json     # adds state_source: history / squeue / sacct / unavailable / accounting_behind / not_found
 ```
 
 The Submitted column is your local time with its UTC offset

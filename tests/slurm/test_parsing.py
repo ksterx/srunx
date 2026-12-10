@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from srunx.slurm.parsing import (
     FULL_ARRAY_ENV,
     parse_sacct_status_rows,
@@ -63,6 +65,16 @@ class TestParseSqueueStatusRows:
         assert snap.started_at.utcoffset() is not None
         assert int(snap.started_at.timestamp()) == 1765000000
         assert snap.duration_secs == 90
+
+    @pytest.mark.parametrize("value", ["20251206054640", "9" * 30])
+    def test_digits_that_are_no_epoch_time_are_no_start(self, value: str) -> None:
+        """A user ``SLURM_TIME_FORMAT`` such as ``%Y%m%d%H%M%S`` (login
+        profile over SSH) prints digits that are out of range as epoch."""
+        unreadable: set[str] = set()
+        ((_, snap),) = parse_squeue_status_rows(
+            f"10|RUNNING|{value}|1:30|n1\n", unreadable=unreadable
+        )
+        assert snap.started_at is None
 
     def test_local_start_time_stays_naive(self) -> None:
         unreadable: set[str] = set()

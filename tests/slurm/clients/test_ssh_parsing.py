@@ -1017,10 +1017,8 @@ class TestFullArrayExpressionsOverSsh:
         sent = self._sent_commands(monkeypatch, "/opt/slurm/bin")
         for binary in ("squeue", "sacct"):
             (cmd,) = [c for c in sent if f"/{binary} --jobs 123 " in c]
-            assert (
-                f" && export SLURM_BITSTR_LEN='0' && /opt/slurm/bin/{binary} --jobs 123 "
-                in cmd
-            )
+            assert " && export SLURM_BITSTR_LEN='0' && " in cmd
+            assert f"; done && /opt/slurm/bin/{binary} --jobs 123 " in cmd
 
     def test_without_discovered_path_the_bare_binary_still_gets_the_variable(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1028,7 +1026,20 @@ class TestFullArrayExpressionsOverSsh:
         sent = self._sent_commands(monkeypatch, None)
         for binary in ("squeue", "sacct"):
             (cmd,) = [c for c in sent if f"{binary} --jobs 123 " in c]
-            assert f" && export SLURM_BITSTR_LEN='0' && {binary} --jobs 123 " in cmd
+            assert " && export SLURM_BITSTR_LEN='0' && " in cmd
+            assert f" && {binary} --jobs 123 " in cmd
+
+    def test_squeue_and_sacct_variables_are_unset_after_the_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#285: a login profile's ``SQUEUE_STATES`` / ``SACCT_*`` must not
+        filter srunx's own queries."""
+        sent = self._sent_commands(monkeypatch, "/opt/slurm/bin")
+        for binary in ("squeue", "sacct"):
+            (cmd,) = [c for c in sent if f"/{binary} --jobs 123 " in c]
+            unset = cmd.index('case $v in SQUEUE_*|SACCT_*) unset "$v" || exit 1;;')
+            assert cmd.index("source ~/.bashrc") < unset
+            assert unset < cmd.index(f"/opt/slurm/bin/{binary} --jobs 123 ")
 
 
 # ── Status fields (REQ-E1) ────────────────────────

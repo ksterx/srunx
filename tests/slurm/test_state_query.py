@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import pytest
 
-from srunx.common.exceptions import SchedulerUnavailableError
+from srunx.common.exceptions import SchedulerUnavailableError, TransportTimeoutError
 from srunx.slurm.parsing import SQUEUE_STATUS_FORMAT
 
 # 2025-12-06T05:46:40Z as epoch seconds (``SLURM_TIME_FORMAT=%s``).
@@ -27,17 +29,22 @@ class FakeCluster:
         squeue_err: str = "",
         sacct_rc: int = 0,
         sacct_err: str = "",
+        sacct_raises: Exception | None = None,
     ) -> None:
         self.answers = {
             "squeue": (squeue, squeue_err, squeue_rc),
             "sacct": (sacct, sacct_err, sacct_rc),
         }
+        self.sacct_raises = sacct_raises
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: Sequence[str]) -> tuple[str, str, int]:
         argv = list(argv)
         self.calls.append(argv)
-        return self.answers[self._command(argv)]
+        command = self._command(argv)
+        if command == "sacct" and self.sacct_raises is not None:
+            raise self.sacct_raises
+        return self.answers[command]
 
     @staticmethod
     def _command(argv: list[str]) -> str:
@@ -78,6 +85,42 @@ class TestQueueQueryArgv:
         assert argv[argv.index("--jobs") + 1] == "10,123_4"
         assert argv[argv.index("--format") + 1] == SQUEUE_STATUS_FORMAT
         assert "--noheader" in argv
+
+    def test_inherited_squeue_and_sacct_variables_do_not_reach_the_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_subprocess: None
+    ) -> None:
+        """``SQUEUE_STATES=PENDING`` from a login profile would hide running
+        tasks; ``SACCT_FEDERATION`` would add other clusters' rows."""
+        from srunx.slurm.state_query import build_queue_query_argv
+
+        fake = tmp_path / "squeue"
+        fake.write_text("#!/bin/sh\nenv\n")
+        fake.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+        monkeypatch.setenv("SQUEUE_STATES", "PENDING")
+        monkeypatch.setenv("SQUEUE_ARRAY", "1")
+        monkeypatch.setenv("SACCT_FEDERATION", "1")
+        monkeypatch.setenv("KEEP_ME", "1")
+        # A value line that looks like a variable must not break the loop.
+        monkeypatch.setenv("MULTILINE", "a\nSQUEUE_not-a-name=1\n*")
+
+        done = subprocess.run(
+            build_queue_query_argv(["10"]),
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+        )
+        assert done.returncode == 0, done.stderr
+        out = done.stdout
+
+        names = {line.split("=", 1)[0] for line in out.splitlines() if "=" in line}
+        assert not {"SQUEUE_STATES", "SQUEUE_ARRAY", "SACCT_FEDERATION"} & names
+        assert {
+            "KEEP_ME",
+            "MULTILINE",
+            "SLURM_BITSTR_LEN",
+            "SLURM_TIME_FORMAT",
+        } <= names
 
 
 class TestSqueueFirst:
@@ -120,6 +163,16 @@ class TestSqueueFirst:
         assert snap.status == "PENDING"
         assert snap.started_at is None
 
+    def test_completing_job_is_answered_by_squeue(self) -> None:
+        """squeue's default filter lists COMPLETING (epilog still running)."""
+        cluster = FakeCluster(squeue=f"10|COMPLETING|{START}|1:30|n1|None|train\n")
+
+        answer = _query(cluster, ["10"])
+
+        assert answer.states["10"].status == "COMPLETING"
+        assert answer.queued == frozenset({"10"})
+        assert cluster.commands() == ["squeue"]
+
     def test_ids_squeue_does_not_list_fall_back_to_sacct(self) -> None:
         cluster = FakeCluster(
             squeue=f"10|RUNNING|{START}|5:00|n1|None|train\n",
@@ -136,9 +189,11 @@ class TestSqueueFirst:
         assert int(done.completed_at.timestamp()) == START + 90
         assert done.duration_secs == 90
         assert answer.queued == frozenset({"10"})
+        assert answer.behind == frozenset()
 
-    def test_finished_job_still_in_squeue_is_answered_by_sacct(self) -> None:
-        """squeue keeps a finished job for MinJobAge but has no end time."""
+    def test_finished_row_is_left_to_sacct(self) -> None:
+        """squeue's default filter prints no finished job; should one appear
+        anyway, it has no end time, so sacct answers it."""
         cluster = FakeCluster(
             squeue=f"10|COMPLETED|{START}|1:30|n1|None|train\n",
             sacct=f"10|COMPLETED|{START}|{START + 90}|00:01:30\n",
@@ -150,8 +205,38 @@ class TestSqueueFirst:
         assert answer.states["10"].completed_at is not None
         assert answer.queued == frozenset()
 
-    def test_invalid_job_id_is_an_answer_not_a_failure(self) -> None:
-        """A single unknown id makes squeue exit 1 with ``Invalid job id``."""
+    @pytest.mark.parametrize("lagging", ["PENDING", "RUNNING"])
+    def test_unfinished_in_sacct_but_gone_from_squeue_means_sacct_is_behind(
+        self, lagging: str
+    ) -> None:
+        """squeue lists every pending / running job, so only a lagging
+        accounting DB can call a job it does not list unfinished."""
+        cluster = FakeCluster(
+            squeue=f"10|RUNNING|{START}|5:00|n1|None|train\n",
+            sacct=f"11|{lagging}|{START}|Unknown|00:01:00\n",
+        )
+
+        answer = _query(cluster, ["10", "11"])
+
+        assert "11" not in answer.states
+        assert answer.behind == frozenset({"11"})
+        assert answer.states["10"].status == "RUNNING"
+
+    def test_array_parent_unfinished_only_in_sacct_is_behind(self) -> None:
+        cluster = FakeCluster(
+            sacct=(
+                f"50_1|COMPLETED|{START}|{START + 10}|00:00:10\n"
+                "50_[2-5]|PENDING|Unknown|Unknown|00:00:00\n"
+            )
+        )
+
+        answer = _query(cluster, ["50"])
+
+        assert answer.states == {}
+        assert answer.behind == frozenset({"50"})
+
+    def test_single_unknown_id_is_an_answer_not_a_failure(self) -> None:
+        """A single id squeue no longer has makes it exit 1, ``Invalid job id``."""
         cluster = FakeCluster(
             squeue_rc=1,
             squeue_err="slurm_load_jobs error: Invalid job id specified\n",
@@ -163,9 +248,24 @@ class TestSqueueFirst:
         assert answer.states["10"].status == "FAILED"
         assert answer.queued == frozenset()
 
+    def test_invalid_job_id_with_several_ids_is_a_failure(self) -> None:
+        """With 2+ ids squeue omits unknown ids and exits 0; an ``Invalid job
+        id`` error then is not the "not in the queue" answer."""
+        cluster = FakeCluster(
+            squeue_rc=1,
+            squeue_err="slurm_load_jobs error: Invalid job id specified\n",
+        )
+
+        with pytest.raises(SchedulerUnavailableError) as exc:
+            _query(cluster, ["10", "11"])
+
+        assert "Invalid job id" in exc.value.detail
+        assert cluster.commands() == ["squeue"]
+
     def test_not_listed_anywhere_is_absent(self) -> None:
         answer = _query(FakeCluster(), ["10"])
         assert answer.states == {}
+        assert answer.behind == frozenset()
 
     @pytest.mark.parametrize(
         ("rc", "stderr"),
@@ -191,22 +291,39 @@ class TestSqueueFirst:
         assert (stderr or f"exit {rc}") in exc.value.detail
         assert cluster.commands() == ["squeue"]
 
-    def test_runner_exception_propagates(self) -> None:
-        from srunx.common.exceptions import TransportTimeoutError
-
+    def test_runner_exception_during_squeue_propagates(self) -> None:
         def run(argv: Sequence[str]) -> tuple[str, str, int]:
             raise TransportTimeoutError("SSH command timed out after 60 s")
 
         with pytest.raises(TransportTimeoutError):
             _query(run, ["10"])
 
-    def test_sacct_failure_raises_unavailable(self) -> None:
-        cluster = FakeCluster(sacct_rc=1, sacct_err="slurmdbd: connection refused")
+    def test_sacct_failure_keeps_squeue_answers(self) -> None:
+        cluster = FakeCluster(
+            squeue=f"10|RUNNING|{START}|5:00|n1|None|train\n",
+            sacct_rc=1,
+            sacct_err="slurmdbd: connection refused",
+        )
 
-        with pytest.raises(SchedulerUnavailableError) as exc:
-            _query(cluster, ["10"])
+        answer = _query(cluster, ["10", "11", "50"], recorded_arrays={"50"})
 
-        assert "connection refused" in exc.value.detail
+        assert answer.states["10"].status == "RUNNING"
+        assert set(answer.states) == {"10"}
+        assert answer.unavailable == frozenset({"11", "50"})
+        assert isinstance(answer.accounting_error, SchedulerUnavailableError)
+        assert "connection refused" in answer.accounting_error.detail
+
+    def test_transport_error_during_sacct_keeps_squeue_answers(self) -> None:
+        cluster = FakeCluster(
+            squeue=f"10|RUNNING|{START}|5:00|n1|None|train\n",
+            sacct_raises=TransportTimeoutError("SSH command timed out after 60 s"),
+        )
+
+        answer = _query(cluster, ["10", "11"])
+
+        assert set(answer.states) == {"10"}
+        assert answer.unavailable == frozenset({"11"})
+        assert isinstance(answer.accounting_error, TransportTimeoutError)
 
     def test_no_ids_makes_no_call(self) -> None:
         cluster = FakeCluster()
@@ -242,7 +359,6 @@ class TestArraysThroughTheSharedResolver:
 
     def test_parent_whose_tasks_left_the_queue_is_folded_from_sacct(self) -> None:
         cluster = FakeCluster(
-            squeue=f"50_2|FAILED|{START}|0:20|n1|None|arr\n",
             sacct=(
                 f"50_1|COMPLETED|{START}|{START + 10}|00:00:10\n"
                 f"50_2|FAILED|{START}|{START + 20}|00:00:20\n"
@@ -255,17 +371,6 @@ class TestArraysThroughTheSharedResolver:
         # First task start to last task end.
         assert answer.states["50"].duration_secs == 20
         assert answer.queued == frozenset()
-
-    def test_pending_range_only_in_accounting_keeps_the_parent_pending(
-        self,
-    ) -> None:
-        cluster = FakeCluster(
-            sacct=(
-                f"50_1|COMPLETED|{START}|{START + 10}|00:00:10\n"
-                "50_[2-5]|PENDING|Unknown|Unknown|00:00:00\n"
-            )
-        )
-        assert _query(cluster, ["50"]).states["50"].status == "PENDING"
 
     def test_task_id_is_answered_by_its_own_squeue_row(self) -> None:
         cluster = FakeCluster(squeue=f"50_1|RUNNING|{START}|5:00|n1|None|arr\n")
@@ -281,16 +386,16 @@ class TestArraysThroughTheSharedResolver:
         answer = _query(cluster, ["50_3"])
         assert cluster.asked("sacct") == ["50_3"]
         assert answer.states == {}
+        assert answer.behind == frozenset()
 
     def test_cut_off_squeue_row_makes_the_parent_unknown(self) -> None:
         """A row the parser cannot read must not be ignored (fail closed)."""
         cut = "50_[2-3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,4"
         cluster = FakeCluster(
             squeue=(
-                f"50_1|COMPLETED|{START}|0:10|n1|None|arr\n"
+                f"50_1|RUNNING|{START}|0:10|n1|None|arr\n"
                 f"{cut}|PENDING|N/A|0:00||Priority|arr\n"
             ),
-            sacct=f"50_1|COMPLETED|{START}|{START + 10}|00:00:10\n",
         )
         assert _query(cluster, ["50"]).states["50"].status == "UNKNOWN"
 
@@ -302,7 +407,9 @@ class TestArraysThroughTheSharedResolver:
                 f"{cut}|PENDING|Unknown|Unknown|00:00:00\n"
             )
         )
-        assert _query(cluster, ["123"]).states["123"].status == "UNKNOWN"
+        answer = _query(cluster, ["123"])
+        assert answer.states["123"].status == "UNKNOWN"
+        assert answer.behind == frozenset()
 
     def test_unparsable_row_of_another_job_does_not_taint(self) -> None:
         cluster = FakeCluster(

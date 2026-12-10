@@ -65,11 +65,14 @@ def job_history(
     that changed meanwhile (the stored row is shown) or a job with an open
     watch (shown refreshed, stored by the poller). A row whose state could
     not be learned (cluster unreachable, ``squeue`` failed, ``sacct``
-    needed but unavailable, job reported by neither) has ``status:
-    "UNKNOWN"`` (not stored) and the reason is in ``warnings``. Every row
-    carries ``state_source``: ``"history"`` (recorded value), ``"squeue"`` or
-    ``"sacct"`` (refreshed now, by that command), ``"unavailable"`` or
-    ``"not_found"``. With ``refresh=False`` the tool is a pure database read.
+    needed but unavailable, job reported by neither, or gone from
+    ``squeue`` while ``sacct`` has not recorded its end yet) has ``status:
+    "UNKNOWN"`` (not stored) and the reason is in ``warnings``; when only
+    ``sacct`` failed, the jobs ``squeue`` lists are still answered. Every
+    row carries ``state_source``: ``"history"`` (recorded value),
+    ``"squeue"`` or ``"sacct"`` (refreshed now, by that command),
+    ``"unavailable"``, ``"accounting_behind"`` or ``"not_found"``. With
+    ``refresh=False`` the tool is a pure database read.
 
     Times are the stored ISO 8601 strings: UTC (``Z``) for submission times
     and for times this refresh wrote; an end time written by the Web poller

@@ -319,11 +319,15 @@ class _Cluster:
         sacct: str = "",
         squeue_rc: int = 0,
         squeue_err: str = "",
+        sacct_rc: int = 0,
+        sacct_err: str = "",
     ) -> None:
         self.squeue = squeue
         self.sacct = sacct
         self.squeue_rc = squeue_rc
         self.squeue_err = squeue_err
+        self.sacct_rc = sacct_rc
+        self.sacct_err = sacct_err
         self.commands: list[str] = []
         monkeypatch.setattr("srunx.transport.slurm_runner_for", lambda rt: self.run)
 
@@ -332,7 +336,7 @@ class _Cluster:
         assert command in argv
         self.commands.append(command)
         if command == "sacct":
-            return self.sacct, "", 0
+            return self.sacct, self.sacct_err, self.sacct_rc
         if isinstance(self.squeue, Exception):
             raise self.squeue
         return self.squeue, self.squeue_err, self.squeue_rc
@@ -468,24 +472,105 @@ class TestSqueueFirst:
             "poller",
         )
 
-    def test_finished_job_squeue_still_shows_takes_its_end_from_sacct(
-        self, monkeypatch
-    ) -> None:
+    def test_completing_job_is_stored_from_squeue(self, monkeypatch) -> None:
+        """COMPLETING (epilog running) is in squeue's default filter."""
         from srunx.observability.history_refresh import query_states_by_scheduler_key
 
         _record("6")
+        _store_running_from_squeue("6")
+        _Cluster(monkeypatch, squeue=f"6|COMPLETING|{EPOCH}|1:30|n1|None|job6\n")
+
+        result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+
+        row = _by_id(result.rows)["6"]
+        assert (row["status"], row["state_source"]) == ("COMPLETING", "squeue")
+        assert _by_id(list_recent_jobs())["6"]["status"] == "COMPLETING"
+
+    @pytest.mark.parametrize(
+        ("stored", "lagging"),
+        [("RUNNING", "PENDING"), ("COMPLETING", "RUNNING")],
+    )
+    def test_job_gone_from_squeue_that_sacct_calls_unfinished_is_not_stored(
+        self, monkeypatch, stored: str, lagging: str
+    ) -> None:
+        """squeue lists every unfinished job, so sacct is behind: the job
+        ended, accounting has not recorded it yet. Storing sacct's answer
+        would move the job backwards."""
+        from srunx.observability.history_refresh import query_states_by_scheduler_key
+
+        _record("12")
+        _record("13")
+        with initialized_connection() as conn:
+            JobRepository(conn).update_status("12", stored, scheduler_key="local")
+        before = _transitions("12")
         _Cluster(
             monkeypatch,
-            squeue=f"6|COMPLETED|{EPOCH}|1:30|n1|None|job6\n",
-            sacct=f"6|COMPLETED|{EPOCH}|{EPOCH + 90}|00:01:30\n",
+            squeue=f"13|RUNNING|{EPOCH}|0:30|n1|None|job13\n",
+            sacct=f"12|{lagging}|{EPOCH}|Unknown|00:05:00\n",
         )
 
         result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
 
-        assert _by_id(result.rows)["6"]["state_source"] == "sacct"
-        assert _by_id(list_recent_jobs())["6"]["completed_at"] == (
-            "2025-12-06T05:48:10.000Z"
+        row = _by_id(result.rows)["12"]
+        assert (row["status"], row["state_source"]) == ("UNKNOWN", "accounting_behind")
+        assert _by_id(result.rows)["13"]["status"] == "RUNNING"
+        assert _by_id(list_recent_jobs())["12"]["status"] == stored
+        assert _transitions("12") == before
+        assert len(result.warnings) == 1
+        assert "12" in result.warnings[0]
+        assert "not recorded their end" in result.warnings[0]
+
+    def test_sacct_failure_keeps_squeue_answers(self, monkeypatch) -> None:
+        """Only the jobs that needed sacct are unavailable (no slurmdbd)."""
+        from srunx.observability.history_refresh import query_states_by_scheduler_key
+
+        _record("14")
+        _record("15")
+        TestArrayAndTaskIds._record_array("16")
+        _Cluster(
+            monkeypatch,
+            squeue=f"14|RUNNING|{EPOCH}|0:30|n1|None|job14\n",
+            sacct_rc=1,
+            sacct_err="sacct: error: Problem talking to the database",
         )
+
+        result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+
+        rows = _by_id(result.rows)
+        assert (rows["14"]["status"], rows["14"]["state_source"]) == (
+            "RUNNING",
+            "squeue",
+        )
+        for jid in ("15", "16"):
+            assert (rows[jid]["status"], rows[jid]["state_source"]) == (
+                "UNKNOWN",
+                "unavailable",
+            )
+            assert _by_id(list_recent_jobs())[jid]["status"] == "PENDING"
+        assert _by_id(list_recent_jobs())["14"]["status"] == "RUNNING"
+        assert len(result.warnings) == 1
+        assert "Problem talking to the database" in result.warnings[0]
+        assert "15" in result.warnings[0] and "16" in result.warnings[0]
+
+    def test_invalid_job_id_for_several_ids_is_unavailable(self, monkeypatch) -> None:
+        from srunx.observability.history_refresh import query_states_by_scheduler_key
+
+        _record("17")
+        _record("18")
+        cluster = _Cluster(
+            monkeypatch,
+            squeue_rc=1,
+            squeue_err="slurm_load_jobs error: Invalid job id specified\n",
+            sacct="17|PENDING|Unknown|Unknown|00:00:00\n",
+        )
+
+        result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+
+        rows = _by_id(result.rows)
+        for jid in ("17", "18"):
+            assert rows[jid]["state_source"] == "unavailable"
+        assert cluster.commands == ["squeue"]
+        assert len(result.warnings) == 1
 
     @pytest.mark.parametrize(
         ("squeue_rc", "squeue_err"),

@@ -27,7 +27,7 @@ from srunx.domain.job_ids import (
     normalize_job_id,
     try_parse_job_id,
 )
-from srunx.slurm.parsing import FULL_ARRAY_ENV, STEP_ID_RE
+from srunx.slurm.parsing import FULL_ARRAY_ENV, QUERY_ENV_PREFIXES, STEP_ID_RE
 from srunx.slurm.protocols import JobSnapshot, parse_slurm_duration
 
 if TYPE_CHECKING:
@@ -343,10 +343,20 @@ _STATE_QUERY_FORMAT = "JobID,State,Start,End,Elapsed"
 
 
 STATE_QUERY_TIMEOUT = 20
-# Run the command under coreutils ``timeout`` when the machine has it (the
-# snapshot code does the same); without it the command runs unbounded here
-# and only the caller's own deadline applies.
-_BOUNDED = (
+# POSIX sh (the local runner has no shell of its own, so no ``compgen``):
+# unset every exported :data:`QUERY_ENV_PREFIXES` variable. ``set -f`` and
+# the name check keep a line of a multi-line value from globbing or from
+# reaching ``unset`` as an invalid name (an error that ends ``sh``).
+_DROP_QUERY_ENV = (
+    "set -f; for v in $(env | cut -d= -f1); do case $v in "
+    "*[!A-Za-z0-9_]*) ;; "
+    + "|".join(f"{prefix}*" for prefix in QUERY_ENV_PREFIXES)
+    + ') unset "$v";; esac; done; set +f; '
+)
+# Then run the command under coreutils ``timeout`` when the machine has it
+# (the snapshot code does the same); without it the command runs unbounded
+# here and only the caller's own deadline applies.
+_BOUNDED = _DROP_QUERY_ENV + (
     "if command -v timeout >/dev/null 2>&1; "
     f'then exec timeout {STATE_QUERY_TIMEOUT} "$@"; else exec "$@"; fi'
 )
@@ -356,7 +366,9 @@ def state_query_argv(command: str, args: Sequence[str]) -> list[str]:
     """Argv running SLURM *command* for a state query.
 
     Limited to :data:`STATE_QUERY_TIMEOUT` seconds (exit 124) where
-    ``timeout`` exists. ``SLURM_TIME_FORMAT=%s`` prints times as epoch
+    ``timeout`` exists. Inherited ``SQUEUE_*`` / ``SACCT_*`` variables
+    (:data:`~srunx.slurm.parsing.QUERY_ENV_PREFIXES`) are removed first, so
+    a login profile cannot filter the rows. ``SLURM_TIME_FORMAT=%s`` prints times as epoch
     seconds, so they do not depend on the cluster's time zone, and
     :data:`~srunx.slurm.parsing.FULL_ARRAY_ENV` prints array task
     expressions (``123_[5-9,...]``) in full; a cut expression no longer

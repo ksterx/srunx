@@ -112,7 +112,9 @@ def _running_web_run(conn: sqlite3.Connection, *, watch_child: bool) -> int:
     return run_id
 
 
-def _assert_run_stays_running(conn: sqlite3.Connection, run_id: int) -> None:
+def _assert_run_stays_running(
+    conn: sqlite3.Connection, run_id: int, *, child: str = "RUNNING"
+) -> None:
     run = WorkflowRunRepository(conn).get(run_id)
     assert run is not None and run.status == "running"
     assert [
@@ -121,7 +123,7 @@ def _assert_run_stays_running(conn: sqlite3.Connection, run_id: int) -> None:
         if e.kind == "workflow_run.status_changed"
     ] == []
     stored = JobRepository(conn).get("301", scheduler_key="local")
-    assert stored is not None and stored.status == "RUNNING"
+    assert stored is not None and stored.status == child
 
 
 def test_unwatched_child_running_in_squeue_keeps_the_run_running(
@@ -148,23 +150,68 @@ def test_unwatched_child_running_in_squeue_keeps_the_run_running(
     )
 
 
+def test_finished_child_with_lagging_sacct_keeps_the_run_running(
+    tmp_srunx_db: tuple[sqlite3.Connection, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """301 ended: squeue no longer lists it, accounting still says PENDING.
+    That answer is shown as UNKNOWN and not stored (#285)."""
+    conn, db_path = tmp_srunx_db
+    run_id = _running_web_run(conn, watch_child=False)
+    _lagging_cluster(monkeypatch, squeue="302|PENDING|N/A|0:00||Dependency|eval\n")
+
+    result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+    anyio.run(ActiveWatchPoller(_QueueClient({}), db_path=db_path).run_cycle)
+
+    _assert_run_stays_running(conn, run_id)
+    rows = {r["job_id"]: r for r in result.rows}
+    assert (rows["301"]["status"], rows["301"]["state_source"]) == (
+        "UNKNOWN",
+        "accounting_behind",
+    )
+
+
+def test_completing_child_keeps_the_run_running(
+    tmp_srunx_db: tuple[sqlite3.Connection, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """squeue's COMPLETING is stored; the run's aggregation counts it as a
+    started, unfinished child."""
+    conn, db_path = tmp_srunx_db
+    run_id = _running_web_run(conn, watch_child=False)
+    _lagging_cluster(
+        monkeypatch,
+        squeue=(
+            f"301|COMPLETING|{EPOCH}|5:00|n1|None|train\n"
+            "302|PENDING|N/A|0:00||Dependency|eval\n"
+        ),
+    )
+
+    refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
+    anyio.run(ActiveWatchPoller(_QueueClient({}), db_path=db_path).run_cycle)
+
+    _assert_run_stays_running(conn, run_id, child="COMPLETING")
+
+
 def test_watched_child_is_left_to_the_poller(
     tmp_srunx_db: tuple[sqlite3.Connection, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """History never writes a job with an open watch, whatever it was told."""
     conn, db_path = tmp_srunx_db
     run_id = _running_web_run(conn, watch_child=True)
-    # squeue no longer lists 301 (e.g. it just finished), sacct still says
-    # PENDING: shown, but not stored.
-    _lagging_cluster(monkeypatch, squeue="302|PENDING|N/A|0:00||Dependency|eval\n")
+    # squeue shows 301 requeued: shown, but stored only by the poller.
+    _lagging_cluster(
+        monkeypatch,
+        squeue=(
+            "301|PENDING|N/A|0:00||BeginTime|train\n"
+            "302|PENDING|N/A|0:00||Dependency|eval\n"
+        ),
+    )
 
     result = refresh_history_rows(list_recent_jobs(), query_states_by_scheduler_key)
-    poller_view = _QueueClient({"301": JobSnapshot(status="RUNNING")})
-    anyio.run(ActiveWatchPoller(poller_view, db_path=db_path).run_cycle)
+    anyio.run(ActiveWatchPoller(_QueueClient({}), db_path=db_path).run_cycle)
 
     rows = {r["job_id"]: r for r in result.rows}
     assert (rows["301"]["status"], rows["301"]["state_source"]) == (
         "PENDING",
-        "sacct",
+        "squeue",
     )
     _assert_run_stays_running(conn, run_id)

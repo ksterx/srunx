@@ -18,19 +18,28 @@ with compare-and-set: a row another observer changed since it was read keeps
 (and shows) the stored value (see
 :func:`srunx.observability.storage.cli_helpers.record_refreshed_states`).
 
-What is shown when the state cannot be learned (never stored):
+What is shown when the state cannot be learned (never stored; the DB keeps
+the recorded status):
 
 * the cluster cannot be reached or queried in time (not configured, SSH
-  failure, timeout, ``squeue`` failed, or ``sacct`` was needed and is
-  unavailable): every such row is ``UNKNOWN``, with one warning per cluster.
-  A failed ``squeue`` is never read as "not in the queue";
+  failure, timeout, ``squeue`` failed): every row of the cluster is
+  ``UNKNOWN``, with one warning per cluster. A failed ``squeue`` is never
+  read as "not in the queue";
+* ``sacct`` was needed and failed: the ``squeue`` answers are shown (and
+  stored); the jobs ``squeue`` does not list are ``UNKNOWN``
+  (``unavailable``), with one warning per cluster naming them;
+* ``squeue`` no longer lists the job but ``sacct`` still calls it unfinished:
+  the job ended and accounting has not recorded it yet. Storing that answer
+  could move the job backwards (RUNNING to PENDING, COMPLETING to RUNNING), so
+  the row is ``UNKNOWN`` (``accounting_behind``), with one warning per cluster
+  naming the jobs;
 * neither ``squeue`` nor ``sacct`` reported the job, or its rows could not be
-  read (purged records, a cut array row): the row is ``UNKNOWN`` and the DB
-  keeps the recorded status, with one warning per cluster naming the jobs.
+  read (purged records, a cut array row): the row is ``UNKNOWN``, with one
+  warning per cluster naming the jobs.
 
 Each returned row gets ``state_source``: ``"history"`` (recorded value, not
 refreshed), ``"squeue"`` or ``"sacct"`` (refreshed now, by that command),
-``"unavailable"`` or ``"not_found"``.
+``"unavailable"``, ``"accounting_behind"`` or ``"not_found"``.
 """
 
 from __future__ import annotations
@@ -52,7 +61,9 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-StateSource = Literal["history", "squeue", "sacct", "unavailable", "not_found"]
+StateSource = Literal[
+    "history", "squeue", "sacct", "unavailable", "accounting_behind", "not_found"
+]
 StateQuery = Callable[[str, list[str]], "JobStates"]
 """``(scheduler_key, job ids) -> JobStates``; raises when the cluster could
 not be asked."""
@@ -126,11 +137,21 @@ def refresh_history_rows(
             )
 
         missing: list[str] = []
+        behind: list[str] = []
+        unavailable: list[str] = []
         for row in group:
             jid = str(row["job_id"])
             snap = states.get(jid)
             if jid in kept:
                 row.update(kept[jid])
+                continue
+            if jid in answer.unavailable:
+                _mark_unknown(row, "unavailable")
+                unavailable.append(jid)
+                continue
+            if jid in answer.behind:
+                _mark_unknown(row, "accounting_behind")
+                behind.append(jid)
                 continue
             if snap is None or snap.status == "UNKNOWN":
                 _mark_unknown(row, "not_found")
@@ -142,18 +163,34 @@ def refresh_history_rows(
                 row["duration_seconds"] = snap.duration_secs
             if snap.completed_at is not None:
                 row["completed_at"] = utc_iso(snap.completed_at)
+        if unavailable:
+            error = answer.accounting_error
+            reason = _reason(error) if error is not None else "sacct failed"
+            warnings.append(
+                f"Could not refresh job(s) {_shown(unavailable)} on cluster "
+                f"{label!r}, which squeue no longer lists: {reason}. Shown as "
+                "UNKNOWN (the recorded status is kept)."
+            )
+        if behind:
+            warnings.append(
+                f"Job(s) {_shown(behind)} on cluster {label!r} are no longer "
+                "queued, but accounting (sacct) has not recorded their end "
+                "yet; shown as UNKNOWN (the recorded status is kept)."
+            )
         if missing:
-            shown = ", ".join(missing[:_MAX_IDS_IN_WARNING])
-            more = len(missing) - _MAX_IDS_IN_WARNING
-            if more > 0:
-                shown += f" (+{more} more)"
             warnings.append(
                 f"Neither squeue nor sacct on cluster {label!r} reported "
-                f"job(s) {shown}, or their rows could not be read; shown as "
-                "UNKNOWN (the recorded status is kept)."
+                f"job(s) {_shown(missing)}, or their rows could not be read; "
+                "shown as UNKNOWN (the recorded status is kept)."
             )
 
     return RefreshResult(rows=out, warnings=warnings)
+
+
+def _shown(job_ids: list[str]) -> str:
+    shown = ", ".join(job_ids[:_MAX_IDS_IN_WARNING])
+    more = len(job_ids) - _MAX_IDS_IN_WARNING
+    return f"{shown} (+{more} more)" if more > 0 else shown
 
 
 def _mark_unknown(row: dict[str, Any], source: StateSource) -> None:
