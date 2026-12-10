@@ -612,9 +612,11 @@ option.
 
 A job that ends in a failure state srunx has no status of its own for
 (`NODE_FAIL`, `OUT_OF_MEMORY`, `PREEMPTED`, `BOOT_FAIL`, `DEADLINE`) counts as
-failed and is retried like any failed job. If `squeue` answers but no command
-knows the job for 5 minutes, srunx records its state as unknown and does not
-retry it.
+failed and is retried like any failed job. If for 5 minutes `squeue` does not
+list the job and neither `sacct` nor `scontrol` has a record of it, while both
+`squeue` and `sacct` answer, srunx records its state as unknown and does not
+retry it. While `sacct` cannot be asked (for example slurmdbd is down), those
+5 minutes do not count: srunx keeps waiting and warns at most every 5 minutes.
 
 srunx removes inherited `SQUEUE_*` and `SACCT_*` variables before it asks for
 a job's state, because they filter what `squeue` and `sacct` print. If your

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable
 from datetime import UTC, datetime
 
 from srunx.common.slurm_env import (  # re-exported
@@ -11,7 +11,12 @@ from srunx.common.slurm_env import (  # re-exported
     QUERY_ENV_PREFIXES,
     query_env,
 )
-from srunx.domain.job_ids import is_array_range, try_parse_job_id
+from srunx.domain.job_ids import (
+    array_task,
+    base_job_id,
+    is_array_range,
+    try_parse_job_id,
+)
 from srunx.slurm.protocols import (
     JobSnapshot,
     parse_slurm_datetime,
@@ -192,3 +197,50 @@ def names_several_clusters(value: str) -> bool:
 def squeue_rejected_local(stderr: str) -> bool:
     """squeue's getopt rejected ``--local`` (see :data:`_LOCAL_REJECTED_RE`)."""
     return _LOCAL_REJECTED_RE.search(stderr) is not None
+
+
+def ids_without_rows(
+    job_ids: Iterable[str],
+    row_ids: Iterable[str],
+    *,
+    records: Collection[str] = (),
+    unreadable: Collection[str] = (),
+) -> frozenset[str]:
+    """The *job_ids* no command had a row or record for
+    (:attr:`~srunx.slurm.protocols.QueueAnswer.unseen`).
+
+    A row speaks for its own id, and a task or range row (``123_4``,
+    ``123_[5-9]``) also for its array's id. *records* are ids an ``scontrol``
+    record answered; *unreadable* holds the base ids of rows that could not
+    be read, which speak for that array and its tasks.
+    """
+    seen = set(records)
+    for rid in row_ids:
+        seen.add(rid)
+        if array_task(rid) is not None:
+            seen.add(base_job_id(rid))
+    return frozenset(
+        jid for jid in job_ids if jid not in seen and base_job_id(jid) not in unreadable
+    )
+
+
+def scontrol_job_snapshot(job_id: str, output: str) -> JobSnapshot | None:
+    """*job_id*'s state from ``scontrol show job <job_id>``; ``None`` when the
+    output has no ``JobState=``.
+
+    It counts only as the job's own record: several records, or for a bare
+    id an array's (``ArrayJobId=<job_id>``: the array, or its one remaining
+    task), are ``UNKNOWN``, because the first ``JobState=`` is then one
+    task's. A task id's record is its own.
+    """
+    from srunx.ssh.core.utils import parse_scontrol_job_state
+
+    state = parse_scontrol_job_state(output)
+    if state is None:
+        return None
+    if output.count("JobState=") != 1 or (
+        array_task(job_id) is None
+        and re.search(rf"\bArrayJobId={re.escape(job_id)}\b", output) is not None
+    ):
+        return JobSnapshot(status="UNKNOWN")
+    return JobSnapshot(status=state, is_array_range=is_array_range(job_id))

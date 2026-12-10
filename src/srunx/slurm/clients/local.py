@@ -677,8 +677,9 @@ class LocalClient:
         Args:
             job_ids: SLURM job IDs to query. An empty list yields ``{}``.
             strict: Raise :class:`~srunx.common.exceptions.SchedulerUnavailableError`
-                when neither ``squeue`` nor ``sacct`` could be run, instead of
-                reporting "no rows". Off by default (pollers rely on that).
+                when neither ``squeue`` nor ``sacct`` could be run and
+                ``scontrol`` knew none of the jobs, instead of reporting "no
+                rows". Off by default (pollers rely on that).
 
         Returns:
             Dict keyed by the requested ids. Missing jobs are absent.
@@ -688,12 +689,14 @@ class LocalClient:
 
         answer = self.query_states(job_ids)
         error = answer.squeue_error
-        # Neither source could be asked: "no rows" would be a guess.
+        # Neither source could be asked (and scontrol found nothing either):
+        # "no rows" would be a guess.
         if (
             strict
             and error is not None
             and not is_invalid_job_id_error(str(error))
             and answer.accounting_error is not None
+            and not answer.states
         ):
             raise SchedulerUnavailableError(
                 "the scheduler could not be queried",
@@ -707,8 +710,12 @@ class LocalClient:
         """The states of *job_ids*, and which command answered (#299).
 
         Active jobs are read from ``squeue``. Jobs that have already left
-        the queue are looked up via ``sacct``. Jobs found in neither source
-        are omitted from ``states``.
+        the queue are looked up via ``sacct``, and finally via ``scontrol
+        show job`` (the controller keeps a finished job's record for
+        ``MinJobAge`` without the accounting DB; only the job's own record
+        counts, see :func:`~srunx.slurm.parsing.scontrol_job_snapshot`). Jobs
+        found in none of them are omitted from ``states`` and listed in
+        ``unseen``.
 
         A task id (``123_4``) is answered only by its own row; a range row
         (``123_[1-5]``) never stands in for it. An array's parent id is
@@ -735,11 +742,13 @@ class LocalClient:
         from srunx.slurm.parsing import (
             SACCT_STATUS_FORMAT,
             SQUEUE_STATUS_FORMAT,
+            ids_without_rows,
             is_invalid_job_id_error,
             names_several_clusters,
             parse_sacct_status_rows,
             parse_squeue_status_rows,
             query_env,
+            scontrol_job_snapshot,
             squeue_rejected_local,
         )
 
@@ -814,11 +823,16 @@ class LocalClient:
         # ``Invalid job id`` then does not say which jobs left the queue.
         squeue_answered = squeue_res is not None and (
             squeue_res.returncode == 0
-            or (len(ids) == 1 and is_invalid_job_id_error(squeue_res.stderr))
+            or (
+                len(ids) == 1
+                and squeue_res.returncode > 0
+                and is_invalid_job_id_error(squeue_res.stderr)
+            )
         )
 
         accounting_down: list[str] = []
         asked_accounting: set[str] = set()
+        accounting_rows: list[tuple[str, JobSnapshot]] = []
 
         def fetch_accounting(
             missing: list[str],
@@ -850,7 +864,30 @@ class LocalClient:
                     f"{(sacct_res.stderr or '').strip()}"
                 )
                 return None
-            return parse_sacct_status_rows(sacct_res.stdout, unreadable=unreadable)
+            rows = parse_sacct_status_rows(sacct_res.stdout, unreadable=unreadable)
+            accounting_rows.extend(rows)
+            return rows
+
+        probed: set[str] = set()
+
+        def probe(jid: str) -> JobSnapshot | None:
+            # Last resort, e.g. while slurmdbd is down (best effort).
+            try:
+                res = subprocess.run(
+                    ["scontrol", "show", "job", jid],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=env,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if res.returncode != 0:
+                return None
+            snapshot = scontrol_job_snapshot(jid, res.stdout or "")
+            if snapshot is not None:
+                probed.add(jid)
+            return snapshot
 
         recorded = recorded_array_ids(
             [j for j in ids if array_task(j) is None], scheduler_key="local"
@@ -860,6 +897,7 @@ class LocalClient:
             ids,
             squeue_rows,
             fetch_accounting=fetch_accounting,
+            probe=probe,
             recorded_arrays=recorded,
             unreadable=unreadable,
             behind=behind,
@@ -872,9 +910,17 @@ class LocalClient:
                 if squeue_answered
                 else RuntimeError(squeue_failure or "squeue did not answer")
             ),
-            from_accounting=frozenset(j for j in asked_accounting if j in result),
+            from_accounting=frozenset(
+                j for j in asked_accounting if j in result and j not in probed
+            ),
             behind=frozenset(behind or ()),
             accounting_error=accounting_down[0] if accounting_down else None,
+            unseen=ids_without_rows(
+                ids,
+                [rid for rid, _ in (*squeue_rows, *accounting_rows)],
+                records=probed,
+                unreadable=unreadable,
+            ),
         )
 
     def monitor(

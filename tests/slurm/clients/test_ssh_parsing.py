@@ -1891,6 +1891,44 @@ class TestOwnClusterStatesInBash:
         assert "--local" not in squeue_call
         assert not any("srunx-squeue-exit" in c for c in cluster.sent)
 
+    def test_recorded_array_no_command_knows_ends_not_found(
+        self, cluster, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Codex review of #299: the parent of an array srunx recorded is
+        answered ``UNKNOWN`` when no command has a row for it; the monitor
+        still counts it missing, so it ends instead of polling forever."""
+        from srunx.slurm.monitor import EndWatch
+
+        adapter = cluster()
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: {"123"},
+        )
+
+        answer = adapter.query_states(["123"], own_cluster=True)
+
+        assert answer.states["123"].status == "UNKNOWN"
+        assert answer.unseen == {"123"}
+        now = [0.0]
+        watch = EndWatch("123", clock=lambda: now[0])
+        assert watch.judge(answer) is None
+        now[0] = 300.0
+        assert watch.judge(answer) == "NOT_FOUND"
+
+    def test_rows_and_records_are_seen(self, cluster) -> None:
+        adapter = cluster(
+            squeue="123_1|RUNNING|1767225600|0:10|n1|None|arr\n",
+            sacct="8|COMPLETED|N/A|N/A|0:10|n1|0:0|t\n",
+        )
+        cluster.script(
+            "scontrol",
+            "[ \"$3\" = 9 ] || exit 1\nprintf 'JobId=9 JobState=COMPLETED\\n'",
+        )
+
+        answer = adapter.query_states(["123", "8", "9", "10"], own_cluster=True)
+
+        assert answer.unseen == {"10"}
+
     def test_array_scontrol_record_keeps_polling(self, cluster) -> None:
         from srunx.slurm.monitor import END_STATES, EndWatch
 

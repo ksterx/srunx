@@ -118,3 +118,148 @@ class TestParseSacctStatusRows:
         )
         assert rows == []
         assert unreadable == set()
+
+
+# ── The workflow monitors' squeue (#299) ────────
+
+
+class TestSplitSqueueTrailer:
+    def test_rows_exit_status_and_clusters(self) -> None:
+        out = "7|RUNNING|0|0:10|n1|None|t\n\nsrunx-squeue-exit=0 srunx-clusters=\n"
+        assert parsing.split_squeue_trailer(out) == (
+            "7|RUNNING|0|0:10|n1|None|t\n",
+            0,
+            "",
+        )
+
+    def test_exit_status_and_one_cluster(self) -> None:
+        assert parsing.split_squeue_trailer(
+            "\nsrunx-squeue-exit=1 srunx-clusters=gpu\n"
+        ) == ("", 1, "gpu")
+
+    def test_trailing_blank_lines_are_ignored(self) -> None:
+        out = "\nsrunx-squeue-exit=0 srunx-clusters=a,b\n\n\n"
+        assert parsing.split_squeue_trailer(out) == ("", 0, "a,b")
+
+    @pytest.mark.parametrize(
+        "out",
+        [
+            "",
+            "7|RUNNING|0|0:10|n1|None|t\n",
+            # Output after the line: it is not squeue's last word.
+            "\nsrunx-squeue-exit=0 srunx-clusters=\nlogout\n",
+            # Glued to text printed without a final newline.
+            "motdsrunx-squeue-exit=0 srunx-clusters=\n",
+            "\nsrunx-squeue-exit= srunx-clusters=\n",
+            "\nsrunx-squeue-exit=x srunx-clusters=\n",
+        ],
+        ids=["empty", "no-line", "not-last", "glued", "no-status", "not-a-number"],
+    )
+    def test_without_the_line_is_none(self, out: str) -> None:
+        assert parsing.split_squeue_trailer(out) is None
+
+    def test_trailer_prints_status_and_clusters_on_a_line_of_its_own(self) -> None:
+        assert parsing.SQUEUE_TRAILER == (
+            "; printf '\\nsrunx-squeue-exit=%s srunx-clusters=%s\\n' "
+            '"$?" "${SLURM_CLUSTERS-}"'
+        )
+
+
+class TestNamesSeveralClusters:
+    @pytest.mark.parametrize("value", ["a,b", "gpu,", ",gpu", "all", "ALL", " all "])
+    def test_several(self, value: str) -> None:
+        assert parsing.names_several_clusters(value)
+
+    @pytest.mark.parametrize("value", ["", "gpu", "allgpu", "small"])
+    def test_one_or_none(self, value: str) -> None:
+        assert not parsing.names_several_clusters(value)
+
+
+class TestSqueueRejectedLocal:
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "squeue: unrecognized option '--local'\nTry \"squeue --help\"\n",
+            "squeue: unrecognized option `--local'\n",
+            "squeue: unrecognized option: local\n",
+        ],
+        ids=["glibc", "old-glibc", "musl"],
+    )
+    def test_local_rejected(self, stderr: str) -> None:
+        assert parsing.squeue_rejected_local(stderr)
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "",
+            "squeue: unrecognized option '--locale'\n",
+            "squeue: unrecognized option '--foo'\n",
+            "squeue: unrecognized option: locale\n",
+            "slurm_load_jobs error: Invalid job id specified\n",
+        ],
+    )
+    def test_anything_else_is_not(self, stderr: str) -> None:
+        assert not parsing.squeue_rejected_local(stderr)
+
+
+class TestIdsWithoutRows:
+    """``QueueAnswer.unseen``: requested ids no command had a row for."""
+
+    def test_own_row_speaks_for_an_id(self) -> None:
+        assert parsing.ids_without_rows(["7", "8"], ["7"]) == {"8"}
+
+    @pytest.mark.parametrize("row", ["123_4", "123_[5-9]"])
+    def test_task_and_range_rows_speak_for_the_array(self, row: str) -> None:
+        assert parsing.ids_without_rows(["123"], [row]) == frozenset()
+
+    def test_a_sibling_row_does_not_speak_for_a_task(self) -> None:
+        assert parsing.ids_without_rows(["123_4"], ["123_5", "123"]) == {"123_4"}
+
+    def test_records_speak_for_their_id(self) -> None:
+        assert parsing.ids_without_rows(["7"], [], records=["7"]) == frozenset()
+
+    def test_an_unreadable_row_speaks_for_its_array_and_tasks(self) -> None:
+        assert parsing.ids_without_rows(
+            ["123", "123_4", "8"], [], unreadable=["123"]
+        ) == {"8"}
+
+    def test_no_rows(self) -> None:
+        assert parsing.ids_without_rows(["123", "7"], []) == {"123", "7"}
+
+
+class TestScontrolJobSnapshot:
+    """``scontrol show job <id>`` counts only as the job's own record."""
+
+    def test_own_record(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "7", "JobId=7 JobName=x JobState=COMPLETED ExitCode=0:0\n"
+        )
+        assert snap is not None and snap.status == "COMPLETED"
+
+    def test_completed_with_a_non_zero_exit_code_is_failed(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "7", "JobId=7 JobState=COMPLETED ExitCode=2:0\n"
+        )
+        assert snap is not None and snap.status == "FAILED"
+
+    @pytest.mark.parametrize("output", ["", "\n", "slurm_load_jobs error\n"])
+    def test_no_job_state_is_none(self, output: str) -> None:
+        assert parsing.scontrol_job_snapshot("7", output) is None
+
+    def test_several_records_are_unknown(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "7", "JobId=7 JobState=FAILED\n\nJobId=8 JobState=RUNNING\n"
+        )
+        assert snap is not None and snap.status == "UNKNOWN"
+
+    def test_an_arrays_record_is_unknown_for_the_array_id(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "123", "JobId=124 ArrayJobId=123 ArrayTaskId=0 JobState=FAILED\n"
+        )
+        assert snap is not None and snap.status == "UNKNOWN"
+
+    def test_a_tasks_record_answers_for_the_task(self) -> None:
+        snap = parsing.scontrol_job_snapshot(
+            "123_4", "JobId=124 ArrayJobId=123 ArrayTaskId=4 JobState=FAILED\n"
+        )
+        assert snap is not None and snap.status == "FAILED"

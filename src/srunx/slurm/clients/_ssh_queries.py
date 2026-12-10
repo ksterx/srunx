@@ -33,6 +33,7 @@ from srunx.slurm.parsing import (
     QUERY_ENV_PREFIXES,
     SACCT_STATUS_FORMAT,
     SQUEUE_STATUS_FORMAT,
+    ids_without_rows,
     parse_sacct_status_rows,
     parse_slurm_datetime,
     parse_squeue_status_rows,
@@ -313,8 +314,7 @@ def query_states(
     ``squeue_error``.
     """
     from srunx.slurm.array_state import resolve_queue_by_ids
-    from srunx.slurm.parsing import is_invalid_job_id_error
-    from srunx.ssh.core.utils import parse_scontrol_job_state
+    from srunx.slurm.parsing import is_invalid_job_id_error, scontrol_job_snapshot
 
     if not job_ids:
         return QueueAnswer(
@@ -367,6 +367,7 @@ def query_states(
 
     accounting_down: list[str] = []
     asked_accounting: set[str] = set()
+    accounting_rows: list[tuple[str, JobSnapshot]] = []
 
     def fetch_accounting(missing: list[str]) -> list[tuple[str, JobSnapshot]] | None:
         # sacct: terminal jobs. ``None`` means accounting is unavailable.
@@ -386,7 +387,9 @@ def query_states(
         except RuntimeError as exc:
             accounting_down.append(str(exc))
             return None
-        return parse_sacct_status_rows(sacct_out, unreadable=unreadable)
+        rows = parse_sacct_status_rows(sacct_out, unreadable=unreadable)
+        accounting_rows.extend(rows)
+        return rows
 
     # --- scontrol fallback: pyxis clusters where sacct is unreachable ---
     # slurmdbd outages leave sacct returning empty for just-finished
@@ -406,13 +409,10 @@ def query_states(
             raise
         except RuntimeError:
             return None
-        parsed = parse_scontrol_job_state(scontrol_out)
-        if parsed is None:
-            return None
-        probed.add(jid)
-        if not _own_scontrol_record(jid, scontrol_out):
-            return JobSnapshot(status="UNKNOWN")
-        return JobSnapshot(status=parsed, is_array_range=is_array_range(jid))
+        snapshot = scontrol_job_snapshot(jid, scontrol_out)
+        if snapshot is not None:
+            probed.add(jid)
+        return snapshot
 
     try:
         scheduler_key = client.scheduler_key
@@ -445,6 +445,12 @@ def query_states(
         ),
         behind=frozenset(behind or ()),
         accounting_error=accounting_down[0] if accounting_down else None,
+        unseen=ids_without_rows(
+            ids,
+            [rid for rid, _ in (*squeue_rows, *accounting_rows)],
+            records=probed,
+            unreadable=unreadable,
+        ),
     )
 
 
@@ -507,17 +513,6 @@ def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
         if is_invalid_job_id_error(stderr):
             raise _NotInQueueError(message)
         raise RuntimeError(message)
-
-
-def _own_scontrol_record(job_id: str, output: str) -> bool:
-    """``scontrol show job <job_id>`` printed *job_id*'s own record: one
-    record, and for a bare id not an array's (``ArrayJobId=<job_id>``: the
-    array, or its one remaining task). A task id's record is its own."""
-    if output.count("JobState=") != 1:
-        return False
-    if array_task(job_id) is not None:
-        return True
-    return re.search(rf"\bArrayJobId={re.escape(job_id)}\b", output) is None
 
 
 _STATE_RE = re.compile(r"^[A-Z_]+$")

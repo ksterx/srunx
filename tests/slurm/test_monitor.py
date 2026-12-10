@@ -37,6 +37,8 @@ def _answer(
     error: Exception | None = None,
     from_accounting: tuple[str, ...] = (),
     behind: tuple[str, ...] = (),
+    unseen: tuple[str, ...] = (),
+    accounting_error: str | None = None,
 ) -> QueueAnswer:
     return QueueAnswer(
         states={jid: JobSnapshot(status=s) for jid, s in (states or {}).items()},
@@ -44,6 +46,8 @@ def _answer(
         squeue_error=error,
         from_accounting=frozenset(from_accounting),
         behind=frozenset(behind),
+        unseen=frozenset(unseen),
+        accounting_error=accounting_error,
     )
 
 
@@ -201,6 +205,52 @@ class TestSqueueAnswered:
         assert watch.judge(_answer()) is None
         clock.now += 300
         assert watch.judge(_answer()) == "NOT_FOUND"
+
+    def test_recorded_array_no_command_knows_waits_then_not_found(self) -> None:
+        """Codex review of #299: the resolver answers an id srunx recorded as
+        an array ``UNKNOWN`` when no command has a row for it; the monitor
+        must still count it missing, or it polls forever."""
+        clock = _Clock()
+        watch = EndWatch("123", clock=clock)
+        answer = _answer({"123": "UNKNOWN"}, unseen=("123",))
+
+        assert watch.judge(answer) is None
+        clock.now += 299
+        assert watch.judge(answer) is None
+        clock.now += 1
+        assert watch.judge(answer) == "NOT_FOUND"
+
+    def test_accounting_failure_keeps_the_not_found_clock_stopped(self, log) -> None:
+        """Review of #299: with ``sacct`` down a finished job has no state
+        anywhere; that is not "no command knows the job"."""
+        clock = _Clock()
+        watch = EndWatch("7", clock=clock)
+        down = _answer(accounting_error="sacct exit 1: slurmdbd unreachable")
+
+        for _ in range(3):
+            assert watch.judge(down) is None
+            clock.now += 140
+        (warning,) = _warnings(log)  # one per 5 minutes
+        assert "7" in warning
+        assert "slurmdbd unreachable" in warning
+
+        # Accounting answers again (with no row): the wait starts now.
+        assert watch.judge(_answer()) is None
+        clock.now += 299
+        assert watch.judge(_answer()) is None
+        clock.now += 1
+        assert watch.judge(_answer()) == "NOT_FOUND"
+
+    def test_accounting_failure_stops_the_clock_of_a_recorded_array(self) -> None:
+        clock = _Clock()
+        watch = EndWatch("123", clock=clock)
+        answer = _answer(
+            {"123": "UNKNOWN"}, unseen=("123",), accounting_error="sacct exit 1"
+        )
+
+        watch.judge(answer)
+        clock.now += 1000
+        assert watch.judge(answer) is None
 
     def test_unanswered_poll_does_not_end_the_wait(self, log) -> None:
         clock = _Clock()

@@ -73,6 +73,11 @@ class QueueAnswer:
     end yet."""
     accounting_error: str | None = None
     """Why ``sacct`` could not answer, when it was asked and did not."""
+    unseen: frozenset[str] = field(default_factory=frozenset)
+    """Requested ids no command had a row or record for. ``states`` may
+    still answer one (``UNKNOWN`` for an id srunx recorded as an array:
+    "not found" is never an end for the other callers), so a caller that
+    gives up on jobs nobody knows reads this, not ``states``."""
 
 
 class LogChunk(BaseModel):

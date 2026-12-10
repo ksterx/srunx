@@ -18,8 +18,11 @@ per poll:
 * ``squeue`` answered: a state from its rows, or from ``sacct`` /
   ``scontrol`` for a job it no longer lists, is the job's state; an end
   state (:data:`END_STATES`) ends the monitor.
-* ``squeue`` answered and no command knows the job: it keeps polling for
-  :data:`NOT_FOUND_AFTER` seconds, then answers ``NOT_FOUND``.
+* ``squeue`` and ``sacct`` answered and no command knows the job (no row
+  or record in ``squeue``, ``sacct`` or ``scontrol``): it keeps polling for
+  :data:`NOT_FOUND_AFTER` seconds, then answers ``NOT_FOUND``. While
+  ``sacct`` cannot be asked, that wait does not run (a finished job may have
+  no state anywhere else); it starts again once ``sacct`` answers.
 
 :func:`poll_until_terminal` is the polling loop, :func:`end_status` maps the
 end state onto the recorded :class:`~srunx.domain.JobStatus`.
@@ -59,7 +62,8 @@ FAILED_END_STATES: frozenset[str] = frozenset(
 )
 
 #: Seconds a job may be unknown to ``squeue``, ``sacct`` and ``scontrol``
-#: (while ``squeue`` answers) before the monitor gives up with ``NOT_FOUND``.
+#: (while ``squeue`` and ``sacct`` answer) before the monitor gives up with
+#: ``NOT_FOUND``.
 NOT_FOUND_AFTER = 300.0
 
 #: Seconds between repeated warnings of one kind about one monitored job.
@@ -103,13 +107,8 @@ class EndWatch:
             )
             return None
         snapshot = answer.states.get(self.job_id)
-        if snapshot is None:
-            now = self._clock()
-            if self._missing_since is None:
-                self._missing_since = now
-            if now - self._missing_since >= NOT_FOUND_AFTER:
-                return "NOT_FOUND"
-            return None
+        if snapshot is None or self.job_id in answer.unseen:
+            return self._missing(answer)
         self._missing_since = None
         if snapshot.status == "UNKNOWN":
             if self.job_id in answer.behind:
@@ -127,6 +126,25 @@ class EndWatch:
                     answer.accounting_error or "an unreadable or array row",
                 )
         return snapshot.status
+
+    def _missing(self, answer: QueueAnswer) -> str | None:
+        """No command knows the job: ``NOT_FOUND`` once that has lasted
+        :data:`NOT_FOUND_AFTER` seconds with ``sacct`` answering."""
+        if answer.accounting_error is not None:
+            self._missing_since = None
+            self._warn(
+                "accounting",
+                "Job {} is not in the queue and sacct could not be asked "
+                "({}); still monitoring, the job is not resubmitted",
+                answer.accounting_error,
+            )
+            return None
+        now = self._clock()
+        if self._missing_since is None:
+            self._missing_since = now
+        if now - self._missing_since >= NOT_FOUND_AFTER:
+            return "NOT_FOUND"
+        return None
 
     def _warn(self, kind: str, message: str, detail: object) -> None:
         now = self._clock()

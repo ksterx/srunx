@@ -706,7 +706,7 @@ class TestArrayParentState:
         with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
             LocalClient().queue_by_ids(["123"])
 
-        assert set(envs) == {"squeue", "sacct"}
+        assert set(envs) == {"squeue", "sacct", "scontrol"}
         for env in envs.values():
             assert isinstance(env, dict)
             assert env["SLURM_BITSTR_LEN"] == "0"
@@ -730,7 +730,7 @@ class TestArrayParentState:
         with patch("srunx.slurm.clients.local.subprocess.run", side_effect=fake):
             LocalClient().queue_by_ids(["123"])
 
-        assert set(envs) == {"squeue", "sacct"}
+        assert set(envs) == {"squeue", "sacct", "scontrol"}
         for env in envs.values():
             assert isinstance(env, dict)
             assert not [k for k in env if k.startswith(("SQUEUE_", "SACCT_"))]
@@ -907,6 +907,7 @@ class TestLocalStatusAsksSqueueFirst:
         squeue_missing: bool = False,
         sacct: str = "",
         sacct_rc: int = 0,
+        scontrol: str = "",
         job_id: str = "7",
     ):
         calls: list[str] = []
@@ -917,6 +918,8 @@ class TestLocalStatusAsksSqueueFirst:
                 if squeue_missing:
                     raise FileNotFoundError(2, "No such file or directory", "squeue")
                 return _completed(squeue, returncode=squeue_rc, stderr=squeue_err)
+            if cmd[0] == "scontrol":
+                return _completed(scontrol, returncode=0 if scontrol else 1)
             assert cmd[0] == "sacct", cmd
             return _completed(sacct, returncode=sacct_rc)
 
@@ -957,6 +960,18 @@ class TestLocalStatusAsksSqueueFirst:
                 squeue_rc=1, squeue_err="slurm_load_jobs error: Invalid job id"
             )
 
+    def test_scontrol_answers_while_accounting_is_down(self) -> None:
+        """Review of #299: the controller keeps a finished job's record for
+        ``MinJobAge``, as the SSH client already asks."""
+        job, calls = self._status(
+            squeue_rc=1,
+            squeue_err="slurm_load_jobs error: Invalid job id",
+            sacct_rc=1,
+            scontrol="JobId=7 JobName=train JobState=COMPLETED ExitCode=0:0\n",
+        )
+        assert job._status.value == "COMPLETED"
+        assert calls == ["squeue", "sacct", "scontrol"]
+
     def test_unreachable_scheduler_is_unavailable_not_not_found(self) -> None:
         from srunx.common.exceptions import SchedulerUnavailableError
 
@@ -990,8 +1005,16 @@ class _LocalCluster:
                 returncode=poll.get("squeue_rc", 0),
                 stderr=poll.get("squeue_err", ""),
             )
+        poll = self.polls[self.index]
+        if cmd[0] == "scontrol":
+            record = poll.get("scontrol")
+            return _completed(record or "", returncode=0 if record else 1)
         assert cmd[0] == "sacct", cmd
-        return _completed(self.polls[self.index].get("sacct", ""))
+        return _completed(
+            poll.get("sacct", ""),
+            returncode=poll.get("sacct_rc", 0),
+            stderr=poll.get("sacct_err", ""),
+        )
 
 
 def _queued(state: str, job_id: str = "7") -> dict[str, str]:
@@ -1145,6 +1168,52 @@ class TestLocalMonitor:
         monkeypatch.setenv("SLURM_CLUSTERS", "gpu")
         _job, _sink, error = self._monitor(_LocalCluster(_ended("COMPLETED")))
         assert error is None
+
+    def test_accounting_outage_does_not_end_it_as_not_found(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review of #299: with slurmdbd down a finished job has no state
+        anywhere but scontrol's; that is no "not found" (recorded UNKNOWN, a
+        failure never retried)."""
+        monkeypatch.setattr("srunx.slurm.monitor.NOT_FOUND_AFTER", 0.0)
+        down = {
+            "sacct_rc": 1,
+            "sacct_err": "sacct: error: slurmdbd: Connection refused",
+        }
+        cluster = _LocalCluster(_queued("RUNNING"), down, down, _ended("FAILED"))
+        job, _sink, error = self._monitor(cluster)
+        assert isinstance(error, RuntimeError)
+        assert job.status.value == "FAILED"
+        assert len(cluster.squeue_calls) == 4
+
+    def test_scontrol_answers_while_accounting_is_down(self) -> None:
+        cluster = _LocalCluster(
+            _queued("RUNNING"),
+            {
+                "sacct_rc": 1,
+                "sacct_err": "sacct: error: slurmdbd: Connection refused",
+                "scontrol": "JobId=7 JobName=train JobState=FAILED ExitCode=1:0\n",
+            },
+        )
+        job, _sink, error = self._monitor(cluster)
+        assert isinstance(error, RuntimeError)
+        assert job.status.value == "FAILED"
+
+    def test_recorded_array_nobody_knows_ends_as_not_found(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Codex review of #299: the resolver answers it UNKNOWN every poll;
+        the monitor must still count it missing."""
+        monkeypatch.setattr("srunx.slurm.monitor.NOT_FOUND_AFTER", 0.0)
+        monkeypatch.setattr(
+            "srunx.observability.storage.cli_helpers.recorded_array_ids",
+            lambda ids, *, scheduler_key: {"123"} & set(ids),
+        )
+        cluster = _LocalCluster({})
+        job, sink, error = self._monitor(cluster, job_id="123")
+        assert error is None
+        assert job.status.value == "UNKNOWN"
+        sink.on_terminal.assert_called_once_with(job)
 
     def test_monitor_by_id_asks_squeue_first(self) -> None:
         cluster = _LocalCluster(_queued("RUNNING"), _ended("COMPLETED"))
