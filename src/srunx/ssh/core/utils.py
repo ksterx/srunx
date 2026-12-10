@@ -167,10 +167,15 @@ _REQUEUE_CHECK = (
     '"$?" "${{SLURM_CLUSTERS-}}"'
 )
 _SQUEUE_EXIT_RE = re.compile(r"srunx-squeue-exit=(\d+) srunx-clusters=(.*)$")
-# squeue refusing an option (getopt's message, then squeue's own hint): it
-# stopped before asking the controller, so its stderr says nothing about
-# the job (a Slurm older than 17.11 has no ``--local``).
-_OPTION_REJECTED_RE = re.compile(r"unrecognized option|squeue --help", re.IGNORECASE)
+# getopt refusing ``--local`` (Slurm older than 17.11): squeue stopped
+# before asking the controller, so its stderr says nothing about the job.
+# glibc prints ``'--local'`` (older releases a backtick for the first
+# quote), musl ``: local``. Only this option: a login file running squeue
+# with another unknown option prints a rejection and squeue's ``--help``
+# hint as well, which must not hide the check's ``Invalid job id``.
+_LOCAL_REJECTED_RE = re.compile(
+    r"unrecognized option(?: [`']--local'|: local)$", re.MULTILINE
+)
 
 # A job whose end the controller cannot confirm keeps its monitor polling;
 # that is logged at most this often per job (seconds).
@@ -270,8 +275,8 @@ def _confirm_requeueable_end(
     loads the array by its parent id and filters the task out; a requeued
     task would still be listed). Only this cluster answers (``--local``),
     never a federation sibling. Everything else is ``"ERROR"``, never an
-    end: no marker (the command did not finish), squeue rejecting an option
-    (no ``--local`` before Slurm 17.11; never read as ``Invalid job id``),
+    end: no marker (the command did not finish), squeue rejecting
+    ``--local`` (Slurm before 17.11; never read as ``Invalid job id``),
     another failure, exit 0 with no row for a plain id (squeue answers an
     unknown one with ``Invalid job id``; kept as a guard), or
     ``SLURM_CLUSTERS`` naming several clusters or ``all`` (the rows may be
@@ -314,8 +319,8 @@ def _confirm_requeueable_end(
         if array_task(job_id) is not None:
             return ended
         reason = "exit 0 without a row for a plain job id"
-    elif _OPTION_REJECTED_RE.search(stderr):
-        reason = "squeue rejected an option (--local needs Slurm 17.11 or later)"
+    elif _LOCAL_REJECTED_RE.search(stderr):
+        reason = "squeue rejected --local (needs Slurm 17.11 or later)"
     elif not states and "invalid job id" in stderr.lower():
         return ended
     else:

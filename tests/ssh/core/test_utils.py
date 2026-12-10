@@ -327,11 +327,12 @@ class TestQuerySlurmJobStateRequeue:
     @pytest.mark.parametrize(
         "stderr",
         [
+            # glibc, then older glibc (backtick), then musl (no dashes).
             "squeue: unrecognized option '--local'\n" + _SQUEUE_HELP,
             "squeue: unrecognized option `--local'\n" + _SQUEUE_HELP,
+            "squeue: unrecognized option: local\n" + _SQUEUE_HELP,
             # A login file's stderr before squeue's: still not squeue's answer.
             _INVALID_ID + "\nsqueue: unrecognized option '--local'\n" + _SQUEUE_HELP,
-            _INVALID_ID + "\n" + _SQUEUE_HELP,
         ],
     )
     def test_squeue_without_local_cannot_confirm(self, stderr: str) -> None:
@@ -345,6 +346,30 @@ class TestQuerySlurmJobStateRequeue:
 
         assert query_slurm_job_state("123", execute, log) == "ERROR"
         assert any("--local" in w for w in log.warnings), log.warnings
+
+    @pytest.mark.parametrize(
+        "login_stderr",
+        [
+            "squeue: unrecognized option '--foo'\n" + _SQUEUE_HELP,
+            "squeue: unrecognized option `--foo'\n" + _SQUEUE_HELP,
+            "squeue: unrecognized option: foo\n" + _SQUEUE_HELP,
+            "squeue: unrecognized option '--locale'\n" + _SQUEUE_HELP,
+            "squeue: unrecognized option: localhost\n" + _SQUEUE_HELP,
+        ],
+    )
+    def test_login_file_rejecting_another_option_keeps_the_end(
+        self, login_stderr: str
+    ) -> None:
+        """Codex review: a login file running squeue with an option it lacks
+        prints a rejection and squeue's ``--help`` hint too. Only a rejection
+        of ``--local`` is the check's own, so the real ``Invalid job id``
+        after it still means the job is gone."""
+        stderr = login_stderr + "\n" + _INVALID_ID
+        execute, _calls = self._cluster(
+            "PREEMPTED", _squeue_answer(stderr=stderr, exit=1)
+        )
+
+        assert query_slurm_job_state("123", execute, self._Log()) == "PREEMPTED"
 
     @pytest.mark.parametrize(
         "prefix",
