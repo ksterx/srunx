@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from srunx.ssh.core.client import SlurmJob, SSHSlurmClient
+from srunx.ssh.core.client import SSHSlurmClient
 from srunx.ssh.core.config import ConfigManager, ServerProfile
 from tests.conftest import remote_sbatch_output
 
@@ -95,39 +95,6 @@ echo "Hello from SLURM!"
         client.files.write_remote_file.assert_called_once()
         client.connection.execute_command.assert_called()
         client.slurm.execute_slurm_command.assert_called_once()
-
-    def test_job_status_monitoring(self):
-        """Test job status monitoring functionality."""
-        client = SSHSlurmClient(hostname="test.example.com", username="testuser")
-
-        # Mock status progression
-        status_sequence = ["PENDING", "RUNNING", "COMPLETED"]
-
-        def mock_execute_slurm_command(cmd, **_kwargs):
-            if not hasattr(mock_execute_slurm_command, "call_count"):
-                mock_execute_slurm_command.call_count = 0
-
-            status = status_sequence[
-                min(mock_execute_slurm_command.call_count, len(status_sequence) - 1)
-            ]
-            mock_execute_slurm_command.call_count += 1
-
-            return (f"12345 {status}", "", 0)
-
-        client.slurm.execute_slurm_command = mock_execute_slurm_command
-
-        # Create a job for monitoring
-        job = SlurmJob(job_id="12345", name="test_job")
-
-        # Test individual status checks
-        status1 = client.slurm.get_job_status("12345")
-        assert status1 == "PENDING"
-
-        status2 = client.slurm.get_job_status("12345")
-        assert status2 == "RUNNING"
-
-        status3 = client.slurm.get_job_status("12345")
-        assert status3 == "COMPLETED"
 
     def test_error_handling_scenarios(self):
         """Test various error handling scenarios."""

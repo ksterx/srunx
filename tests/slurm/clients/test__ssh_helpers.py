@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from srunx.common.exceptions import SchedulerCommandDeniedError
-from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd
+from srunx.slurm.clients._ssh_helpers import _execute_slurm_cmd, _run_slurm_cmd
 
 DENIED_STDERR = "bash: line 1: /usr/bin/sinfo: Permission denied\n"
 
@@ -147,12 +147,57 @@ class TestRunSlurmCmdAfterMarker:
         client = self._client(
             lambda cmd, **kw: (
                 f"\n{kw['begin_marker']}\n",
-                "slurm_load_jobs error: Invalid job id\n",
+                f"\n{kw['begin_marker']}\nslurm_load_jobs error: Invalid job id\n",
                 1,
             )
         )
         with pytest.raises(RuntimeError, match="Invalid job id"):
             _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
+
+    def test_stderr_before_its_marker_is_dropped(self) -> None:
+        """Codex review of #299: a login file's ``Invalid job id`` is not the
+        command's, which failed for another reason."""
+        client = self._client(
+            lambda cmd, **kw: (
+                f"\n{kw['begin_marker']}\n",
+                "slurm_load_jobs error: Invalid job id\n"
+                f"\n{kw['begin_marker']}\n"
+                "slurm_load_jobs error: Unable to contact slurm controller\n",
+                1,
+            )
+        )
+        with pytest.raises(RuntimeError) as info:
+            _run_slurm_cmd(client, "squeue --jobs 7", after_marker=True)
+        assert "Unable to contact slurm controller" in str(info.value)
+        assert "invalid job id" not in str(info.value).lower()
+
+    def test_stderr_without_its_marker_is_empty(self) -> None:
+        """A login file sent stderr elsewhere: nothing left on it can be told
+        from login output."""
+        client = self._client(
+            lambda cmd, **kw: (
+                f"\n{kw['begin_marker']}\n",
+                "slurm_load_jobs error: Invalid job id\n",
+                1,
+            )
+        )
+        assert _execute_slurm_cmd(client, "squeue --jobs 7", after_marker=True) == (
+            "",
+            "",
+            1,
+        )
+
+    def test_both_markers_on_stdout_leave_only_the_command_output(self) -> None:
+        """A login file merging stderr into stdout puts both marker lines
+        there; the output after the last one is the command's."""
+        client = self._client(
+            lambda cmd, **kw: (
+                f"Welcome\n{kw['begin_marker']}\n\n{kw['begin_marker']}\n7|RUNNING\n",
+                "",
+                0,
+            )
+        )
+        assert _run_slurm_cmd(client, "squeue", after_marker=True) == "7|RUNNING\n"
 
     def test_failure_before_the_marker_is_no_answer_whatever_stderr_says(
         self,

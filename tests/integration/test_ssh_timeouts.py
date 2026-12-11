@@ -9,6 +9,7 @@ next call.
 
 from __future__ import annotations
 
+import re
 import socket
 import threading
 import time
@@ -19,7 +20,7 @@ import paramiko
 import pytest
 
 from srunx.common.exceptions import TransportTimeoutError
-from srunx.slurm.clients.ssh import SlurmSSHClient, poll_until_terminal
+from srunx.slurm.clients.ssh import SlurmSSHClient
 
 # The test server's host key is fresh on every run (policy ``warn``).
 pytestmark = pytest.mark.filterwarnings("ignore:Unknown ssh-rsa host key")
@@ -28,11 +29,13 @@ pytestmark = pytest.mark.filterwarnings("ignore:Unknown ssh-rsa host key")
 class _Server(paramiko.ServerInterface):
     def __init__(self) -> None:
         self.commands: list[str] = []
-        # ``sacct -j`` answers "123 <sacct_state>"; with ``hang_sacct`` it
-        # never answers. During an ``outage`` new connections are accepted
-        # by the kernel but never spoken to (a dropped VPN).
-        self.sacct_state = "RUNNING"
-        self.hang_sacct = False
+        # The monitor's job-state query: ``squeue`` lists job 123 while
+        # ``state`` is active, ``sacct`` answers ``state``; both after the
+        # answer marker the command prints. With ``hang_status`` neither
+        # answers. During an ``outage`` new connections are accepted by the
+        # kernel but never spoken to (a dropped VPN).
+        self.state = "RUNNING"
+        self.hang_status = False
         self.outage = threading.Event()
 
     def get_allowed_auths(self, username: str) -> str:
@@ -51,10 +54,10 @@ class _Server(paramiko.ServerInterface):
     ) -> bool:
         cmd = command.decode()
         self.commands.append(cmd)
-        sacct = "sacct -j" in cmd
-        if "HANG" in cmd or (sacct and self.hang_sacct):
+        status = "squeue --local" in cmd or "sacct --jobs" in cmd
+        if "HANG" in cmd or (status and self.hang_status):
             return True  # accepted, then never a byte or an exit status
-        out = f"123 {self.sacct_state}\n".encode() if sacct else b"ok\n"
+        out = self._answer(cmd).encode() if status else b"ok\n"
 
         def reply() -> None:
             channel.sendall(out)
@@ -66,6 +69,16 @@ class _Server(paramiko.ServerInterface):
         timer.daemon = True
         timer.start()
         return True
+
+    def _answer(self, cmd: str) -> str:
+        marker = re.search(r"\b[0-9a-f]{16}\b", cmd)
+        assert marker is not None, cmd
+        out = f"\n{marker[0]}\n"
+        if "squeue" in cmd:
+            if self.state in {"PENDING", "RUNNING"}:
+                out += f"123|{self.state}|N/A|0:10|n1|None|j\n"
+            return out + "\nsrunx-squeue-exit=0 srunx-clusters=\n"
+        return out + f"123|{self.state}|N/A|N/A|0:10|n1|0:0|j\n"
 
 
 @pytest.fixture
@@ -176,30 +189,37 @@ def test_outage_while_monitoring_does_not_end_the_monitor(
         command_timeout=1.0,
     )
     polls: list[str] = []
+    query_states = adapter.query_states
 
-    def get_status(job_id: str) -> str:
+    def poll(job_ids: list[str], *, own_cluster: bool = False):
         if len(polls) == 1:
-            iface.hang_sacct = True  # the link dies mid-command
+            iface.hang_status = True  # the link dies mid-command
         elif len(polls) == 2:
-            iface.hang_sacct = False
+            iface.hang_status = False
             iface.outage.set()  # and the reconnect cannot get through
         elif len(polls) == 3:
             iface.outage.clear()
-            iface.sacct_state = "COMPLETED"
+            iface.state = "COMPLETED"
         try:
-            status = adapter.get_job_status(job_id)
+            answer = query_states(job_ids, own_cluster=own_cluster)
         except Exception as exc:
             polls.append(type(exc).__name__)
             raise
-        polls.append(status)
-        return status
+        polls.append(answer.states["123"].status)
+        return answer
 
+    adapter.query_states = poll  # type: ignore[method-assign]
     try:
         assert adapter.connect(), adapter._connect_error()
-        status = poll_until_terminal("123", get_status, poll_interval=0.05, timeout=60)
+        status = adapter._monitor_until_terminal("123", 0.05, timeout=60)
     finally:
         adapter.disconnect()
 
     assert status == "COMPLETED"
-    # RUNNING, the stalled poll (no state), the failed reconnect, the answer.
-    assert polls == ["RUNNING", "ERROR", "SSHConnectError", "COMPLETED"]
+    # RUNNING, the stalled poll, the failed reconnect, the answer.
+    assert polls == [
+        "RUNNING",
+        "TransportTimeoutError",
+        "SSHConnectError",
+        "COMPLETED",
+    ]

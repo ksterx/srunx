@@ -314,93 +314,73 @@ class TestSlurm:
 
         assert "--me" in mock_run.call_args.args[0]
 
-    @patch("srunx.slurm.local.Slurm.retrieve")
+    @staticmethod
+    def _query_states(*states: str):
+        """``query_states`` answering *states* in order (the last repeats):
+        PENDING / RUNNING from squeue, an end state from sacct."""
+        from srunx.slurm.protocols import JobSnapshot, QueueAnswer
+
+        pending = list(states)
+
+        def query_states(self, job_ids, *, own_cluster=False):
+            assert own_cluster
+            state = pending.pop(0) if len(pending) > 1 else pending[0]
+            (job_id,) = job_ids
+            ended = state not in {"PENDING", "RUNNING"}
+            return QueueAnswer(
+                states={job_id: JobSnapshot(status=state)},
+                squeue_answered=True,
+                squeue_error=None,
+                from_accounting=frozenset({job_id} if ended else ()),
+            )
+
+        return query_states
+
     @patch("time.sleep")
-    def test_monitor_job_completion(self, mock_sleep, mock_retrieve, sample_job):
+    def test_monitor_job_completion(self, mock_sleep, sample_job):
         """Test monitoring job to completion."""
-        # Setup job with different statuses over time
         sample_job.job_id = 12345
-
-        # Mock the job status progression
-        status_sequence = [JobStatus.PENDING, JobStatus.RUNNING, JobStatus.COMPLETED]
-
-        # Create a mock refresh method that updates status
-        call_count = [0]
-
-        def mock_refresh(self):
-            if call_count[0] < len(status_sequence):
-                self._status = status_sequence[call_count[0]]
-                call_count[0] += 1
-            return self
-
-        # Initially set job status
-        sample_job._status = JobStatus.PENDING
-
-        # Mock the status property to return current _status value
         with patch.object(
-            type(sample_job),
-            "status",
-            new_callable=lambda: property(lambda self: self._status),
+            Slurm,
+            "query_states",
+            self._query_states("PENDING", "RUNNING", "COMPLETED"),
         ):
-            with patch.object(type(sample_job), "refresh", mock_refresh):
-                callback = MockCallback()
-                client = Slurm(callbacks=[callback])
+            callback = MockCallback()
+            client = Slurm(callbacks=[callback])
 
-                result = client.monitor(sample_job, poll_interval=1)
+            result = client.monitor(sample_job, poll_interval=1)
 
-                assert result is sample_job
-                assert len(callback.completed_jobs) == 1
-                assert callback.completed_jobs[0] is sample_job
+        assert result is sample_job
+        assert result.status == JobStatus.COMPLETED
+        assert len(callback.completed_jobs) == 1
+        assert callback.completed_jobs[0] is sample_job
+        assert mock_sleep.call_count == 2
 
-    @patch("srunx.slurm.local.Slurm.retrieve")
     @patch("time.sleep")
-    def test_monitor_job_failure(self, mock_sleep, mock_retrieve, sample_job):
+    def test_monitor_job_failure(self, mock_sleep, sample_job):
         """Test monitoring job that fails."""
         sample_job.job_id = 12345
-        sample_job._status = JobStatus.FAILED
+        with patch.object(Slurm, "query_states", self._query_states("FAILED")):
+            callback = MockCallback()
+            client = Slurm(callbacks=[callback])
 
-        def mock_refresh(self):
-            self._status = JobStatus.FAILED
-            return self
+            with pytest.raises(RuntimeError):
+                client.monitor(sample_job, poll_interval=1)
 
-        with patch.object(
-            type(sample_job),
-            "status",
-            new_callable=lambda: property(lambda self: self._status),
-        ):
-            with patch.object(type(sample_job), "refresh", mock_refresh):
-                callback = MockCallback()
-                client = Slurm(callbacks=[callback])
+        assert len(callback.failed_jobs) == 1
 
-                with pytest.raises(RuntimeError):
-                    client.monitor(sample_job, poll_interval=1)
-
-                assert len(callback.failed_jobs) == 1
-
-    @patch("srunx.slurm.local.Slurm.retrieve")
     @patch("time.sleep")
-    def test_monitor_job_cancelled(self, mock_sleep, mock_retrieve, sample_job):
+    def test_monitor_job_cancelled(self, mock_sleep, sample_job):
         """Test monitoring job that gets cancelled."""
         sample_job.job_id = 12345
-        sample_job._status = JobStatus.CANCELLED
+        with patch.object(Slurm, "query_states", self._query_states("CANCELLED")):
+            callback = MockCallback()
+            client = Slurm(callbacks=[callback])
 
-        def mock_refresh(self):
-            self._status = JobStatus.CANCELLED
-            return self
+            with pytest.raises(RuntimeError):
+                client.monitor(sample_job, poll_interval=1)
 
-        with patch.object(
-            type(sample_job),
-            "status",
-            new_callable=lambda: property(lambda self: self._status),
-        ):
-            with patch.object(type(sample_job), "refresh", mock_refresh):
-                callback = MockCallback()
-                client = Slurm(callbacks=[callback])
-
-                with pytest.raises(RuntimeError):
-                    client.monitor(sample_job, poll_interval=1)
-
-                assert len(callback.cancelled_jobs) == 1
+        assert len(callback.cancelled_jobs) == 1
 
     @patch("srunx.slurm.local.Slurm.monitor")
     @patch("srunx.slurm.local.Slurm.submit")

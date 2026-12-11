@@ -308,12 +308,26 @@ class TestRenderParity:
         assert captured["script"] == expected
 
 
+_CONTROLLER_STATES = frozenset(
+    {"PENDING", "RUNNING", "COMPLETING", "SUSPENDED", "REQUEUED", "SPECIAL_EXIT"}
+)
+
+
 class _FakeCluster:
     """Remote SLURM shared by every pooled client of one test.
 
     Jobs stay ``RUNNING`` until ``release_after`` jobs were submitted (or
     the job is scancelled), so a test can require several jobs to be
     monitored at the same time.
+
+    The clients' commands are answered as the cluster's shell would: the
+    monitor's ``squeue`` and ``sacct`` command lines get rows in the format
+    they ask for, after the begin marker. :meth:`status` says what each
+    command sees: a controller state is ``squeue``'s row (and ``sacct``'s),
+    an end state is only ``sacct``'s, and a ``(squeue, sacct)`` pair sets
+    both (``None``: no row). A test that sets :attr:`polls` gives the raw
+    rows instead: each ``squeue`` call (the first query of a poll) moves to
+    the next ``(squeue rows, sacct rows)`` pair, the last one repeats.
     """
 
     def __init__(self, release_after: int) -> None:
@@ -321,6 +335,9 @@ class _FakeCluster:
         self.submitted: list[str] = []
         self.cancelled: list[str] = []
         self.max_in_flight = 0
+        self.unset_failure: str | None = None
+        self.polls: list[tuple[str, str]] | None = None
+        self.squeue_calls = 0
         self._in_flight = 0
         self._lock = threading.Lock()
 
@@ -342,8 +359,7 @@ class _FakeCluster:
         result.job_id = job_id
         return result
 
-    def status(self, job_id: str) -> str:
-        self._operation()
+    def status(self, job_id: str) -> str | tuple[str | None, str | None]:
         with self._lock:
             if job_id in self.cancelled:
                 return "CANCELLED"
@@ -351,12 +367,51 @@ class _FakeCluster:
                 return "COMPLETED"
             return "RUNNING"
 
-    def command(self, cmd: str, **_kw: object) -> tuple[str, str, int]:
-        match = re.search(r"scancel -v (\d+);", cmd)
-        assert match is not None, cmd
+    def _rows(self, job_id: str) -> tuple[str | None, str | None]:
+        seen = self.status(job_id)
+        if isinstance(seen, tuple):
+            return seen
+        return (seen if seen in _CONTROLLER_STATES else None), seen
+
+    def command(self, cmd: str, **kw: object) -> tuple[str, str, int]:
+        if match := re.search(r"scancel -v (\d+);", cmd):
+            with self._lock:
+                self.cancelled.append(match[1])
+            return (
+                "srunx-scancel-exit=0\n",
+                f"scancel: Terminating job {match[1]}\n",
+                0,
+            )
+        if cmd.startswith("scontrol"):
+            return "", "", 1
+        self._operation()
+        if self.unset_failure is not None:
+            return "", f"srunx-unset-failed={self.unset_failure}\n", 1
+        marker = kw.get("begin_marker")
+        assert isinstance(marker, str), cmd
+        job_id = re.search(r"--jobs (\S+)", cmd)
+        assert job_id is not None, cmd
+        squeue_rows, sacct_rows = self._answer(job_id[1], cmd.startswith("squeue"))
+        out = f"\n{marker}\n"  # the remote shell prints it on both streams
+        if cmd.startswith("squeue"):
+            assert cmd.startswith("squeue --local "), cmd
+            return out + squeue_rows + "\nsrunx-squeue-exit=0 srunx-clusters=\n", out, 0
+        assert cmd.startswith("sacct"), cmd
+        return out + sacct_rows, out, 0
+
+    def _answer(self, job_id: str, squeue: bool) -> tuple[str, str]:
         with self._lock:
-            self.cancelled.append(match[1])
-        return "srunx-scancel-exit=0\n", f"scancel: Terminating job {match[1]}\n", 0
+            if squeue:
+                self.squeue_calls += 1
+            if self.polls is not None:
+                return self.polls[min(self.squeue_calls, len(self.polls)) - 1]
+        squeue_state, sacct_state = self._rows(job_id)
+        return (
+            f"{job_id}|{squeue_state}|N/A|0:10|n1|None|train\n" if squeue_state else "",
+            f"{job_id}|{sacct_state}|N/A|N/A|0:10|n1|0:0|train\n"
+            if sacct_state
+            else "",
+        )
 
 
 @pytest.fixture
@@ -369,13 +424,16 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch) -> _FakeCluster:
         adapter._profile_name = self._spec.profile_name  # as from_spec does
         slurm = adapter._client.slurm  # a MagicMock in _bare_adapter
         slurm.submit_sbatch_job = cluster.submit  # type: ignore[method-assign,assignment]
-        slurm.get_job_status = cluster.status  # type: ignore[method-assign]
         slurm.execute_slurm_command = cluster.command  # type: ignore[method-assign,assignment]
         slurm.slurm_path = None  # type: ignore[misc]
         return adapter
 
     monkeypatch.setattr(SlurmSSHExecutorPool, "_build_client", build)
-    monkeypatch.setattr("srunx.slurm.clients.ssh.MONITOR_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(
+        "srunx.observability.storage.cli_helpers.recorded_array_ids",
+        lambda ids, *, scheduler_key: set(),
+    )
+    monkeypatch.setattr("srunx.slurm.monitor.MONITOR_POLL_INTERVAL", 0.01)
     # A starved monitor must not hang the suite.
     monkeypatch.setenv("SRUNX_SSH_MONITOR_TIMEOUT", "5")
     monkeypatch.setattr(
@@ -482,15 +540,15 @@ class TestPoolStarvation:
         The job is already on the cluster: failing it would make the
         runner retry (resubmit) a job that is still running.
         """
-        monkeypatch.setattr("srunx.slurm.clients.ssh.MONITOR_POLL_INTERVAL", 0.05)
+        monkeypatch.setattr("srunx.slurm.monitor.MONITOR_POLL_INTERVAL", 0.05)
         skipped: list[str] = []
         poll = SSHWorkflowJobExecutor._poll_status
 
-        def recording_poll(self: SSHWorkflowJobExecutor, job_id: str) -> str | None:
-            status = poll(self, job_id)
-            if status is None:
+        def recording_poll(self: SSHWorkflowJobExecutor, job_id: str) -> Any:
+            answer = poll(self, job_id)
+            if answer is None:
                 skipped.append(job_id)
-            return status
+            return answer
 
         monkeypatch.setattr(SSHWorkflowJobExecutor, "_poll_status", recording_poll)
         fake_cluster.release_after = 99
@@ -620,15 +678,9 @@ class TestMonitorFailureIsNotResubmitted:
         variable). Before, it answered NOT_FOUND and the job was recorded
         UNKNOWN while it kept running; now the run fails naming the job,
         its cluster and the variable, and the job is not resubmitted."""
-        from srunx.common.exceptions import (
-            JobOutcomeUnknownError,
-            QueryEnvironmentError,
-        )
+        from srunx.common.exceptions import JobOutcomeUnknownError
 
-        def status(job_id: str) -> str:
-            raise QueryEnvironmentError("SQUEUE_STATES")
-
-        monkeypatch.setattr(fake_cluster, "status", status)
+        fake_cluster.unset_failure = "SQUEUE_STATES"
         pool = SlurmSSHExecutorPool(_make_spec("gpu"), size=2, lease_timeout=0.5)
 
         try:
@@ -706,42 +758,19 @@ class TestMonitorFailureIsNotResubmitted:
 
     @pytest.mark.parametrize("ended_run", ["PREEMPTED", "NODE_FAIL"])
     def test_requeued_job_is_not_resubmitted(
-        self,
-        fake_cluster: _FakeCluster,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        ended_run: str,
+        self, fake_cluster: _FakeCluster, tmp_path: Path, ended_run: str
     ) -> None:
         """#291 review: Slurm requeues the job under the same id. While sacct
         still shows the finished run (PREEMPTED / NODE_FAIL) the controller
         lists the job PENDING, so it is the same job running again, not a
         failure to retry."""
-        from srunx.ssh.core.utils import query_slurm_job_state
-
-        sacct_states = ["RUNNING", ended_run, "PENDING", "RUNNING", "COMPLETED"]
-
-        def execute(cmd: str) -> tuple[str, str, int]:
-            if cmd.startswith("sacct"):
-                state = (
-                    sacct_states.pop(0) if len(sacct_states) > 1 else sacct_states[0]
-                )
-                return f"100          {state} \n", "", 0
-            if cmd.startswith("squeue") and "-t all" in cmd:
-                # Requeued: slurmctld runs it again. Printed in the format
-                # asked for, as squeue does, then the exit marker line the
-                # command prints after squeue.
-                fmt = re.search(r"-o '([^']*)'", cmd)
-                assert fmt is not None, cmd
-                assert "srunx-squeue-exit=" in cmd, cmd
-                row = fmt.group(1).replace("%T", "PENDING")
-                return f"{row}\n\nsrunx-squeue-exit=0 srunx-clusters=\n", "", 0
-            return "", "", 1
-
-        monkeypatch.setattr(
-            fake_cluster,
-            "status",
-            lambda job_id: query_slurm_job_state(job_id, execute, MagicMock()),
-        )
+        ended = f"100|{ended_run}|N/A|N/A|0:10|n1|0:0|train\n"
+        fake_cluster.polls = [
+            ("100|RUNNING|N/A|0:10|n1|None|train\n", ""),
+            ("100|PENDING|N/A|0:00||BeginTime|train\n", ended),
+            ("100|RUNNING|N/A|0:10|n1|None|train\n", ended),
+            ("", "100|COMPLETED|N/A|N/A|0:10|n1|0:0|train\n"),
+        ]
         pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
 
         try:
@@ -750,7 +779,52 @@ class TestMonitorFailureIsNotResubmitted:
             pool.close()
 
         assert fake_cluster.submitted == ["100"]
+        assert fake_cluster.squeue_calls == 4
         assert results["train"].status == JobStatus.COMPLETED
+
+    def test_array_with_a_failed_task_and_a_running_one_keeps_polling(
+        self, fake_cluster: _FakeCluster, tmp_path: Path
+    ) -> None:
+        """#299: sacct lists task 0 FAILED first while task 1 runs; the array
+        has not ended and must not be resubmitted."""
+        failed_0 = "100_0|FAILED|N/A|N/A|0:10|n1|1:0|arr\n"
+        fake_cluster.polls = [
+            ("100_1|RUNNING|N/A|0:10|n1|None|arr\n", failed_0),
+            ("", failed_0 + "100_1|COMPLETED|N/A|N/A|0:10|n1|0:0|arr\n"),
+        ]
+        pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
+
+        try:
+            with pytest.raises(Exception, match="FAILED"):
+                self._runner(self._job(tmp_path, retry=0), pool).run()
+        finally:
+            pool.close()
+
+        assert fake_cluster.submitted == ["100"]
+        assert fake_cluster.squeue_calls == 2
+
+    def test_purged_failed_task_ends_the_array_failed(
+        self, fake_cluster: _FakeCluster, tmp_path: Path
+    ) -> None:
+        """#291 review: task 0 was purged from slurmctld (MinJobAge) while
+        task 1 ran; once no task is queued, its NODE_FAIL still counts."""
+        fake_cluster.polls = [
+            ("100_1|RUNNING|N/A|0:10|n1|None|arr\n", ""),
+            (
+                "",
+                "100_0|NODE_FAIL|N/A|N/A|0:10|n1|0:0|arr\n"
+                "100_1|COMPLETED|N/A|N/A|0:10|n1|0:0|arr\n",
+            ),
+        ]
+        pool = SlurmSSHExecutorPool(_make_spec(), size=2, lease_timeout=0.5)
+
+        try:
+            with pytest.raises(Exception, match="FAILED"):
+                self._runner(self._job(tmp_path, retry=0), pool).run()
+        finally:
+            pool.close()
+
+        assert fake_cluster.squeue_calls == 2
 
     def test_rejected_submission_is_retried(
         self,

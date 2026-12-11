@@ -7,6 +7,7 @@ import pytest
 from srunx.domain.job_ids import (
     array_task,
     base_job_id,
+    het_job_id,
     is_array_range,
     normalize_job_id,
     try_parse_job_id,
@@ -117,3 +118,16 @@ class TestIsSlurmJobIdInRange:
         from srunx.domain.job_ids import is_slurm_job_id_in_range
 
         assert not is_slurm_job_id_in_range(job_id)
+
+    @pytest.mark.parametrize(
+        ("row_id", "job_id"),
+        [("123+0", "123"), ("123+12", "123")],
+    )
+    def test_het_job_id_of_a_component_row(self, row_id: str, job_id: str) -> None:
+        assert het_job_id(row_id) == job_id
+
+    @pytest.mark.parametrize(
+        "row_id", ["123", "123_4", "123_[1-5]", "123+", "+0", "123+0.batch", "1+2+3"]
+    )
+    def test_het_job_id_of_anything_else_is_none(self, row_id: str) -> None:
+        assert het_job_id(row_id) is None

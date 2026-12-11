@@ -14,7 +14,11 @@ import re
 import shlex
 from typing import TYPE_CHECKING, Any
 
-from srunx.common.exceptions import TransportConnectionError
+from srunx.common.exceptions import (
+    SchedulerCommandDeniedError,
+    TransportConnectionError,
+    TransportError,
+)
 from srunx.common.logging import get_logger
 from srunx.domain.job_ids import (
     array_task,
@@ -22,20 +26,23 @@ from srunx.domain.job_ids import (
     normalize_job_id,
     try_parse_job_id,
 )
-from srunx.slurm.clients._ssh_helpers import _run_slurm_cmd, _validate_identifier
+from srunx.slurm.clients._ssh_helpers import (
+    _execute_slurm_cmd,
+    _run_slurm_cmd,
+    _validate_identifier,
+)
 from srunx.slurm.parsing import (
     FULL_ARRAY_ENV,
     GPU_TRES_RE,
     QUERY_ENV_PREFIXES,
     SACCT_STATUS_FORMAT,
     SQUEUE_STATUS_FORMAT,
+    ids_without_rows,
     parse_sacct_status_rows,
     parse_slurm_datetime,
     parse_squeue_status_rows,
 )
-from srunx.slurm.protocols import (
-    JobSnapshot,
-)
+from srunx.slurm.protocols import JobSnapshot, QueueAnswer
 from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 
 if TYPE_CHECKING:
@@ -247,27 +254,7 @@ def queue_by_ids(
 ) -> dict[str, JobSnapshot]:
     """Return a mapping of ``job_id`` -> :class:`JobSnapshot` for the given ids.
 
-    Implements :class:`Client`. Active jobs are queried via
-    ``squeue --jobs=...``; jobs no longer in the queue fall back to
-    ``sacct``, and finally to ``scontrol show job`` for pyxis clusters
-    where slurmdbd is unreachable but the in-memory job record is still
-    fresh (within ``MinJobAge``). Jobs found in none of the three
-    sources are omitted.
-
-    Keys are exactly the requested ids. A task id (``123_4``) is answered
-    only by its own row: a range row (``123_[1-5]``) never stands in for it.
-    An array's parent id is answered by aggregating its task / range rows
-    (see :mod:`srunx.slurm.array_state`). ``squeue`` and ``sacct`` run with
-    ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
-    array that still cannot be read makes the parent ``UNKNOWN``.
-
-    ``squeue`` lists every unfinished job, so when it answered, a job it
-    did not list has ended. If ``sacct`` still calls such a job
-    unfinished, accounting has not recorded the end yet, and the job is
-    answered ``UNKNOWN`` (#297). Both commands' output is read after a
-    marker line printed right before them, so login output cannot hide a
-    row; a missing marker counts as no answer (``squeue`` failed, or
-    accounting unavailable).
+    Implements :class:`Client`: the ``states`` of :func:`query_states`.
 
     With ``strict=True``, a ``squeue`` that failed (other than "Invalid job
     id") together with an unavailable ``sacct`` raises
@@ -275,28 +262,101 @@ def queue_by_ids(
     answering "no rows".
     """
     from srunx.common.exceptions import SchedulerUnavailableError
-    from srunx.slurm.array_state import resolve_queue_by_ids
     from srunx.slurm.parsing import is_invalid_job_id_error
-    from srunx.ssh.core.utils import parse_scontrol_job_state
+
+    answer = query_states(client, job_ids)
+    error = answer.squeue_error
+    # Neither source could be asked (and scontrol found nothing either).
+    if (
+        strict
+        and error is not None
+        and not is_invalid_job_id_error(str(error))
+        and answer.accounting_error is not None
+        and not answer.states
+    ):
+        raise SchedulerUnavailableError(
+            "the scheduler could not be queried",
+            detail=f"{error}; {answer.accounting_error}",
+        )
+    return answer.states
+
+
+def query_states(
+    client: SlurmSSHClient, job_ids: list[str], *, own_cluster: bool = False
+) -> QueueAnswer:
+    """The states of *job_ids*, and which command answered (#299).
+
+    Active jobs are queried via ``squeue --jobs=...``; jobs no longer in the
+    queue fall back to ``sacct``, and finally to ``scontrol show job`` for
+    pyxis clusters where slurmdbd is unreachable but the in-memory job
+    record is still fresh (within ``MinJobAge``). Jobs found in none of the
+    three sources are omitted.
+
+    Keys are exactly the requested ids. A task id (``123_4``) is answered
+    only by its own row: a range row (``123_[1-5]``) never stands in for it.
+    An array's parent id is answered by aggregating its task / range rows
+    (see :mod:`srunx.slurm.array_state`). ``squeue`` and ``sacct`` run with
+    ``SLURM_BITSTR_LEN=0`` so range rows are printed in full; a row of the
+    array that still cannot be read makes the parent ``UNKNOWN``. So does an
+    ``scontrol`` answer that is not one job's own record (several records,
+    or an array's): its first ``JobState=`` is one task's.
+
+    ``squeue`` lists every unfinished job, so when it answered, a job it
+    did not list has ended. If ``sacct`` still calls such a job
+    unfinished, accounting has not recorded the end yet, and the job is
+    answered ``UNKNOWN`` (#297). Both commands' output is read after a
+    marker line printed right before them, so login output cannot hide a
+    row; a missing marker counts as no answer (``squeue`` failed, or
+    accounting unavailable). ``squeue``'s stderr is sent to its stdout
+    (``2>&1``), so its ``Invalid job id`` and refusals are read where a
+    login file discarded, merged or closed stderr; its rows parser skips
+    those lines.
+
+    ``own_cluster=True`` is the workflow monitors' query: ``squeue
+    --local`` (asked once more without the option, and from then on, where
+    squeue rejects it: Slurm before 17.11), whose exit status and the
+    shell's ``SLURM_CLUSTERS`` are printed on a line after it. Without that
+    line squeue did not answer; ``SLURM_CLUSTERS`` naming several clusters
+    is an :class:`~srunx.common.exceptions.AmbiguousQueryClustersError` in
+    ``squeue_error``. The monitors read nothing else without squeue's
+    answer, so then nothing else is asked: a ``sacct`` that timed out used
+    to hide squeue's refusal. Otherwise (the poller) ``sacct`` and
+    ``scontrol`` are still asked after a refusal, and a transport error of
+    theirs then becomes ``accounting_error`` instead of hiding the refusal.
+    """
+    from srunx.slurm.array_state import resolve_queue_by_ids
+    from srunx.slurm.parsing import (
+        is_invalid_job_id_error,
+        scontrol_array_ended,
+        scontrol_job_snapshot,
+    )
 
     if not job_ids:
-        return {}
+        return QueueAnswer(
+            states={},
+            squeue_answered=True,
+            squeue_error=None,
+            from_accounting=frozenset(),
+        )
 
     ids = [normalize_job_id(j) for j in job_ids]
     unreadable: set[str] = set()
 
     # --- squeue: active jobs ---
-    squeue_failure: str | None = None
+    squeue_error: Exception | None = None
     squeue_answered = True
     try:
-        squeue_out = _run_slurm_cmd(
-            client,
-            f"squeue --jobs {shlex.quote(','.join(ids))} "
-            f'--format "{SQUEUE_STATUS_FORMAT}" --noheader',
-            env=FULL_ARRAY_ENV,
-            unset_env_prefixes=QUERY_ENV_PREFIXES,
-            after_marker=True,
-        )
+        if own_cluster:
+            squeue_out = _own_cluster_squeue(client, ids)
+        else:
+            squeue_out = _run_slurm_cmd(
+                client,
+                f"squeue --jobs {shlex.quote(','.join(ids))} "
+                f'--format "{SQUEUE_STATUS_FORMAT}" --noheader 2>&1',
+                env=FULL_ARRAY_ENV,
+                unset_env_prefixes=QUERY_ENV_PREFIXES,
+                after_marker=True,
+            )
     except TransportConnectionError:
         # Not an answer: the session could not be opened. "Not found" here
         # would tell the caller the job is gone (#282).
@@ -304,20 +364,36 @@ def queue_by_ids(
     except RuntimeError as exc:
         # squeue may fail if NO job IDs are currently in the queue;
         # this is normal when all queried jobs have already completed.
+        # Its output was read after its marker line, so a login file's
+        # ``Invalid job id`` does not count.
         squeue_out = ""
-        invalid_id = is_invalid_job_id_error(str(exc))
-        if not invalid_id:
-            squeue_failure = str(exc)
+        not_queued = (
+            isinstance(exc, _NotInQueueError)
+            if own_cluster
+            else is_invalid_job_id_error(str(exc))
+        )
         # Asked for several ids, squeue omits unknown ones and exits 0, so
         # ``Invalid job id`` then does not say which jobs left the queue.
-        squeue_answered = invalid_id and len(ids) == 1
+        squeue_answered = not_queued and len(ids) == 1
+        if not squeue_answered:
+            squeue_error = exc
+            if own_cluster:
+                return QueueAnswer(
+                    states={},
+                    squeue_answered=False,
+                    squeue_error=exc,
+                    from_accounting=frozenset(),
+                )
 
     squeue_rows = parse_squeue_status_rows(squeue_out, unreadable=unreadable)
 
     accounting_down: list[str] = []
+    asked_accounting: set[str] = set()
+    accounting_rows: list[tuple[str, JobSnapshot]] = []
 
     def fetch_accounting(missing: list[str]) -> list[tuple[str, JobSnapshot]] | None:
         # sacct: terminal jobs. ``None`` means accounting is unavailable.
+        asked_accounting.update(missing)
         try:
             sacct_out = _run_slurm_cmd(
                 client,
@@ -328,12 +404,21 @@ def queue_by_ids(
                 unset_env_prefixes=QUERY_ENV_PREFIXES,
                 after_marker=True,
             )
-        except TransportConnectionError:
-            raise
+        except TransportError as exc:
+            # The monitor's query got here only with squeue's answer, and
+            # its judgement must run: a sacct timing out on every poll then
+            # counts as no accounting (bounded by the monitor), not as a
+            # missed poll forever. The poller misses the cycle.
+            if not own_cluster:
+                raise
+            accounting_down.append(f"sacct: {exc}")
+            return None
         except RuntimeError as exc:
             accounting_down.append(str(exc))
             return None
-        return parse_sacct_status_rows(sacct_out, unreadable=unreadable)
+        rows = parse_sacct_status_rows(sacct_out, unreadable=unreadable)
+        accounting_rows.extend(rows)
+        return rows
 
     # --- scontrol fallback: pyxis clusters where sacct is unreachable ---
     # slurmdbd outages leave sacct returning empty for just-finished
@@ -342,19 +427,27 @@ def queue_by_ids(
     # per-missing-id. Per-id cost is acceptable because the poller
     # runs every 15s and the missing set is only the final-transition
     # tail, not the full active set.
+    probed: set[str] = set()
+    # Arrays whose records have all ended: answered UNKNOWN, still unseen.
+    ended_arrays: set[str] = set()
+
     def probe(jid: str) -> JobSnapshot | None:
         try:
             scontrol_out = _run_slurm_cmd(
                 client, f"scontrol show job {shlex.quote(jid)} 2>/dev/null"
             )
-        except TransportConnectionError:
-            raise
+        except TransportError:
+            if not own_cluster:
+                raise
+            return None  # as sacct's above: no record this poll
         except RuntimeError:
             return None
-        parsed = parse_scontrol_job_state(scontrol_out)
-        if parsed is None:
-            return None
-        return JobSnapshot(status=parsed, is_array_range=is_array_range(jid))
+        snapshot = scontrol_job_snapshot(jid, scontrol_out)
+        if snapshot is not None:
+            probed.add(jid)
+            if scontrol_array_ended(jid, scontrol_out):
+                ended_arrays.add(jid)
+        return snapshot
 
     try:
         scheduler_key = client.scheduler_key
@@ -368,22 +461,119 @@ def queue_by_ids(
             [j for j in ids if array_task(j) is None], scheduler_key=scheduler_key
         )
 
-    result = resolve_queue_by_ids(
-        ids,
-        squeue_rows,
-        fetch_accounting=fetch_accounting,
-        probe=probe,
-        recorded_arrays=recorded,
-        unreadable=unreadable,
-        behind=set() if squeue_answered else None,
-    )
-    # Neither source could be asked (and scontrol found nothing either).
-    if strict and squeue_failure is not None and accounting_down and not result:
-        raise SchedulerUnavailableError(
-            "the scheduler could not be queried",
-            detail=f"{squeue_failure}; {accounting_down[0]}",
+    behind: set[str] | None = set() if squeue_answered else None
+    try:
+        result = resolve_queue_by_ids(
+            ids,
+            squeue_rows,
+            fetch_accounting=fetch_accounting,
+            probe=probe,
+            recorded_arrays=recorded,
+            unreadable=unreadable,
+            behind=behind,
         )
-    return result
+    except TransportError as exc:
+        if not isinstance(squeue_error, SchedulerCommandDeniedError):
+            raise
+        # The refusal is the answer the poller acts on (once per cluster);
+        # a sacct / scontrol that timed out must not hide it.
+        return QueueAnswer(
+            states={},
+            squeue_answered=False,
+            squeue_error=squeue_error,
+            from_accounting=frozenset(),
+            accounting_error=str(exc),
+        )
+    return QueueAnswer(
+        states=result,
+        squeue_answered=squeue_answered,
+        squeue_error=squeue_error,
+        from_accounting=frozenset(
+            j for j in asked_accounting if j in result and j not in probed
+        ),
+        behind=frozenset(behind or ()),
+        accounting_error=accounting_down[0] if accounting_down else None,
+        unseen=ids_without_rows(
+            ids,
+            [rid for rid, _ in (*squeue_rows, *accounting_rows)],
+            records=probed - ended_arrays,
+            unreadable=unreadable,
+        ),
+    )
+
+
+class _NotInQueueError(RuntimeError):
+    """The monitors' squeue exited non-zero with ``Invalid job id`` in its
+    own output: for one id, "not in the queue"."""
+
+
+def _own_cluster_squeue(client: SlurmSSHClient, ids: list[str]) -> str:
+    """Rows of the monitors' ``squeue --local`` (see :func:`query_states`).
+
+    Only squeue's own output is read: both streams after their marker line,
+    and squeue's stderr is sent to its stdout (``2>&1``) so a login file
+    that discarded, merged or closed stderr cannot hide ``Invalid job id``.
+
+    Raises:
+        AmbiguousQueryClustersError: ``SLURM_CLUSTERS`` names several
+            clusters in the shell squeue ran in.
+        SchedulerCommandDeniedError: the cluster refuses squeue to this user
+            (not executable: the shell's exit 126, or a ``squeue:
+            Permission denied`` line).
+        _NotInQueueError: squeue's exit status is not 0 and its output says
+            ``Invalid job id``.
+        RuntimeError: squeue did not answer: it failed otherwise or the line
+            after it is missing.
+    """
+    from srunx.common.exceptions import AmbiguousQueryClustersError, denied_reason
+    from srunx.slurm.parsing import (
+        SQUEUE_TRAILER,
+        is_invalid_job_id_error,
+        names_several_clusters,
+        split_squeue_trailer,
+        squeue_rejected_local,
+    )
+
+    local = not client._squeue_without_local  # noqa: SLF001
+    while True:
+        stdout, stderr, _exit = _execute_slurm_cmd(
+            client,
+            f"squeue {'--local ' if local else ''}"
+            f"--jobs {shlex.quote(','.join(ids))} "
+            f'--format "{SQUEUE_STATUS_FORMAT}" --noheader 2>&1{SQUEUE_TRAILER}',
+            env=FULL_ARRAY_ENV,
+            unset_env_prefixes=QUERY_ENV_PREFIXES,
+            after_marker=True,
+        )
+        answer = split_squeue_trailer(stdout)
+        if answer is None:
+            raise RuntimeError("Remote squeue did not finish (no exit status line)")
+        rows, exit_code, clusters = answer
+        if names_several_clusters(clusters):
+            raise AmbiguousQueryClustersError(clusters)
+        if exit_code == 0:
+            return rows
+        output = "\n".join(part for part in (rows.strip(), stderr.strip()) if part)
+        if local and squeue_rejected_local(output):
+            logger.warning(
+                "squeue on {} does not accept --local (Slurm before 17.11); "
+                "asking it without the option",
+                client._profile_name,  # noqa: SLF001
+            )
+            client._squeue_without_local = True  # noqa: SLF001
+            local = False
+            continue
+        reason = denied_reason("squeue", output, exit_code)
+        if reason is not None:
+            raise SchedulerCommandDeniedError(
+                "squeue",
+                cluster=client._profile_name,  # noqa: SLF001
+                detail=reason,
+            )
+        message = f"Remote command failed ({exit_code}): {output}"
+        if is_invalid_job_id_error(output):
+            raise _NotInQueueError(message)
+        raise RuntimeError(message)
 
 
 _STATE_RE = re.compile(r"^[A-Z_]+$")

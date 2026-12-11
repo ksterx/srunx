@@ -1,9 +1,9 @@
 """Shared helpers for the SSH SLURM client + its extracted modules.
 
 Constants (``_SAFE_IDENTIFIER`` / ``_UNAVAILABLE_STATES``), the input
-validator (``_validate_identifier``), the I/O wrapper
-(``_run_slurm_cmd``), and the duck-typed mount shim (``_MountsOnly``)
-all live here so :mod:`._ssh_resources`, :mod:`._ssh_queries`, and the
+validator (``_validate_identifier``), the I/O wrappers
+(``_execute_slurm_cmd`` / ``_run_slurm_cmd``), and the duck-typed mount
+shim (``_MountsOnly``) all live here so :mod:`._ssh_resources`, :mod:`._ssh_queries`, and the
 main :class:`SlurmSSHClient` import a single shared module rather than
 duplicating private helpers.
 """
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from srunx.common.exceptions import (
+    QueryEnvironmentError,
     SchedulerCommandDeniedError,
     TransportAuthError,
     TransportConnectionError,
@@ -25,6 +26,7 @@ from srunx.common.exceptions import (
     TransportTimeoutError,
     denied_reason,
 )
+from srunx.ssh.core.slurm import failed_unset_variable
 
 if TYPE_CHECKING:
     from srunx.slurm.clients.ssh import SlurmSSHClient
@@ -66,7 +68,7 @@ def ssh_transport_errors() -> Iterator[None]:
         raise TransportConnectionError(f"SSH connection failed: {exc}") from exc
 
 
-def _run_slurm_cmd(
+def _execute_slurm_cmd(
     client: SlurmSSHClient,
     cmd: str,
     *,
@@ -74,8 +76,8 @@ def _run_slurm_cmd(
     unset_env_prefixes: Sequence[str] = (),
     timeout: float | None = None,
     after_marker: bool = False,
-) -> str:
-    """Execute a SLURM command on the remote host.
+) -> tuple[str, str, int]:
+    """Run a SLURM command on the remote host; return stdout, stderr, exit code.
 
     Ensures the SSH connection is alive, then drives the command through
     ``client._client.slurm.execute_slurm_command`` (which handles SLURM
@@ -85,18 +87,20 @@ def _run_slurm_cmd(
     ``env`` is exported in that environment setup rather than prefixed to
     *cmd*: the SLURM path rewrite only applies to a command that starts
     with the bare binary name. Variables named with one of
-    ``unset_env_prefixes`` are removed there too, after the login files.
+    ``unset_env_prefixes`` are removed there too, after the login files;
+    one that is read-only stops the shell before *cmd* and raises
+    :class:`~srunx.common.exceptions.QueryEnvironmentError` naming it.
 
     ``after_marker=True`` returns only what *cmd* printed: the remote shell
-    prints a random marker line right before *cmd* (after the login files
-    and the unset loop), and the output up to that line is dropped, so login
-    output without a final newline cannot glue onto the first row. Without
-    the marker line :class:`RuntimeError` is raised, whatever the exit code:
+    prints a random marker line on stderr and on stdout right before *cmd*
+    (after the login files and the unset loop), and each stream up to its
+    last marker line is dropped, so login output without a final newline
+    cannot glue onto the first row, and a login file's error message on
+    stderr (``Invalid job id``) is not read as *cmd*'s. Without the stdout
+    marker line :class:`RuntimeError` is raised, whatever the exit code:
     *cmd* did not run, so neither its exit code nor stderr is an answer.
-
-    Raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
-    when the cluster refuses the command to this user (e.g. ``sinfo`` is
-    not executable), else :class:`RuntimeError` if the command fails.
+    Without the stderr one (a login file sent stderr elsewhere) the returned
+    stderr is empty: nothing on it can be told from login output.
 
     Runs under the client's ``_io_lock`` so concurrent workflow / sweep
     threads cannot interleave SSH I/O on the shared paramiko session.
@@ -115,16 +119,66 @@ def _run_slurm_cmd(
         stdout, stderr, exit_code = slurm.execute_slurm_command(
             cmd, **options, timeout=timeout
         )
-    command = cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
+    if (
+        unset_env_prefixes
+        and exit_code != 0
+        and (variable := failed_unset_variable(stderr)) is not None
+    ):
+        raise QueryEnvironmentError(variable)
     if marker is not None:
         # The marker first, whatever the exit code: without it the shell
         # stopped before *cmd* (a failing login file), and the stderr then is
         # not *cmd*'s, so it must not reach the caller as *cmd*'s answer.
-        lines = stdout.split("\n")
-        if marker not in lines:
-            raise RuntimeError(f"Remote {command} printed no answer marker line")
-        stdout = "\n".join(lines[lines.index(marker) + 1 :])
+        after = _after_last_marker(stdout, marker)
+        if after is None:
+            raise RuntimeError(
+                f"Remote {_command_name(cmd)} printed no answer marker line"
+            )
+        stdout = after
+        stderr = _after_last_marker(stderr, marker) or ""
+    return stdout, stderr, exit_code
+
+
+def _after_last_marker(stream: str, marker: str) -> str | None:
+    """*stream* after its last *marker* line; ``None`` without one. The last:
+    a login file merging stderr into stdout puts both marker lines there."""
+    lines = stream.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i] == marker:
+            return "\n".join(lines[i + 1 :])
+    return None
+
+
+def _command_name(cmd: str) -> str:
+    return cmd.split(maxsplit=1)[0] if cmd.strip() else cmd
+
+
+def _run_slurm_cmd(
+    client: SlurmSSHClient,
+    cmd: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    unset_env_prefixes: Sequence[str] = (),
+    timeout: float | None = None,
+    after_marker: bool = False,
+) -> str:
+    """Execute a SLURM command on the remote host and return its stdout.
+
+    :func:`_execute_slurm_cmd` (same arguments), plus the exit code check:
+    raises :class:`~srunx.common.exceptions.SchedulerCommandDeniedError`
+    when the cluster refuses the command to this user (e.g. ``sinfo`` is
+    not executable), else :class:`RuntimeError` if the command fails.
+    """
+    stdout, stderr, exit_code = _execute_slurm_cmd(
+        client,
+        cmd,
+        env=env,
+        unset_env_prefixes=unset_env_prefixes,
+        timeout=timeout,
+        after_marker=after_marker,
+    )
     if exit_code != 0:
+        command = _command_name(cmd)
         # A site wrapper may print its refusal on stdout.
         reason = denied_reason(command, f"{stdout}\n{stderr}", exit_code)
         if reason is not None:
@@ -133,7 +187,14 @@ def _run_slurm_cmd(
                 cluster=client._profile_name,  # noqa: SLF001
                 detail=reason,
             )
-        raise RuntimeError(f"Remote command failed ({exit_code}): {stderr.strip()}")
+        output = stderr.strip()
+        if after_marker:
+            # Both streams were cut at their marker line, so each holds only
+            # the command's output; a ``2>&1`` in the command (squeue's
+            # stderr, kept where a login file moved stderr) puts its
+            # messages on stdout.
+            output = "\n".join(part for part in (output, stdout.strip()) if part)
+        raise RuntimeError(f"Remote command failed ({exit_code}): {output}")
     return stdout
 
 

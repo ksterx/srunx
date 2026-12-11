@@ -353,9 +353,12 @@ brew install rsync
 
 ## Workflow: Sync and Submit
 
-A typical workflow combines sync with job submission:
+A typical workflow combines sync with job submission, then waits for the job
+to end before it pulls the results:
 
 ``` python
+import subprocess
+
 from srunx.ssh.core.client import SSHSlurmClient
 
 with SSHSlurmClient(
@@ -377,9 +380,15 @@ python train.py
         job_name="training",
     )
 
-    # 3. Monitor job
-    if job:
-        client.slurm.monitor_job(job)
+    if job is None:
+        raise SystemExit("The job was not submitted")
+    print(f"Submitted job {job.job_id}")
+
+    # 3. Wait until the job ends ("dgx" is the cluster's name in your srunx
+    #    config); without this the pull below runs before any output exists
+    subprocess.run(
+        ["srunx", "watch", "jobs", "--cluster", "dgx", job.job_id], check=True
+    )
 
     # 4. Pull results back
     client._rsync_client.pull(
@@ -387,6 +396,10 @@ python train.py
         "./outputs/",
     )
 ```
+
+`srunx watch jobs` exits with status 0 once the job has ended, whatever its
+end state, and with 1 when it cannot watch the job (`check=True` then stops the
+script before the pull).
 
 ## Mount Points
 

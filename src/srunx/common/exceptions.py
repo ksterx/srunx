@@ -211,6 +211,29 @@ class QueryEnvironmentError(RuntimeError):
         self.variable = variable
 
 
+class AmbiguousQueryClustersError(QueryEnvironmentError):
+    """``SLURM_CLUSTERS`` names several clusters (a ``,`` or ``all``) where a
+    job monitor asks ``squeue``.
+
+    ``squeue --noheader`` then prints rows of every listed cluster with
+    nothing saying which cluster a row is from, so a row with the job's id
+    may be another cluster's job, and no row is no answer either (#299).
+    The variable does not change while the job runs, so polling again cannot
+    help. ``value`` is the variable's value as the shell running squeue saw it.
+    """
+
+    def __init__(self, value: str) -> None:
+        RuntimeError.__init__(
+            self,
+            f"cannot query SLURM job states: SLURM_CLUSTERS={value!r} names "
+            "several clusters, so squeue's rows cannot be told apart by "
+            "cluster; set it to the one cluster the job runs on, or unset it, "
+            "where srunx runs squeue (on an SSH cluster: the login profile)",
+        )
+        self.variable = "SLURM_CLUSTERS"
+        self.value = value
+
+
 class JobAlreadyTerminalError(Exception):
     """A cancel found the job already completing or completed (scancel's
     ``Job/step already completing or completed``)."""

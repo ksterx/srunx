@@ -29,7 +29,7 @@ from __future__ import annotations
 import contextlib
 import shlex
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,7 +43,6 @@ from srunx.common.exceptions import (
 from srunx.common.logging import get_logger
 from srunx.common.slurm_env import QUERY_ENV_PREFIXES
 from srunx.domain.job_ids import normalize_job_id
-from srunx.slurm.array_state import SEVERITY
 
 # Imported at runtime (not under TYPE_CHECKING) because the literal types
 # are referenced in default-value position on ``_record_job_submission``,
@@ -57,6 +56,9 @@ from srunx.slurm.clients._ssh_queries import (
 )
 from srunx.slurm.clients._ssh_queries import (
     list_jobs as _list_jobs_impl,
+)
+from srunx.slurm.clients._ssh_queries import (
+    query_states as _query_states_impl,
 )
 from srunx.slurm.clients._ssh_queries import (
     queue_by_ids as _queue_by_ids_impl,
@@ -76,7 +78,6 @@ from srunx.slurm.clients._ssh_resources import (
 from srunx.slurm.clients._ssh_types import (
     SlurmSSHClientSpec,
     SSHMonitorTimeoutError,
-    _resolve_monitor_timeout_default,
 )
 from srunx.slurm.logs import (
     JobLogChunk,
@@ -86,6 +87,7 @@ from srunx.slurm.logs import (
     job_log_details,
     read_job_logs,
 )
+from srunx.slurm.monitor import EndWatch, end_status, poll_until_terminal
 from srunx.slurm.scancel import (
     SCANCEL_ENV_PREFIXES,
     UID_COMMAND,
@@ -100,7 +102,6 @@ from srunx.slurm.scancel import (
     scancel_argv,
     validate_scancel_job_id,
 )
-from srunx.slurm.states import SLURM_TERMINAL_JOB_STATES
 from srunx.ssh.core.client import SSHSlurmClient
 from srunx.ssh.core.config import (
     ConfigManager,
@@ -115,7 +116,7 @@ if TYPE_CHECKING:
     from srunx.domain import BaseJob, JobStatus, RunnableJobType
     from srunx.runtime.rendering import SubmissionRenderContext
     from srunx.runtime.workflow.control import RunControl
-    from srunx.slurm.protocols import JobSnapshot, LogChunk
+    from srunx.slurm.protocols import JobSnapshot, LogChunk, QueueAnswer
 
 # Re-exports so ``from srunx.slurm.clients.ssh import X`` keeps working
 # for the spec / exception types — both used by importers that don't
@@ -123,9 +124,6 @@ if TYPE_CHECKING:
 __all__ = ["SlurmSSHClient", "SlurmSSHClientSpec", "SSHMonitorTimeoutError"]
 
 logger = get_logger(__name__)
-
-#: Seconds between two status polls of a job being monitored to completion.
-MONITOR_POLL_INTERVAL: float = 10
 
 
 @dataclass(frozen=True)
@@ -144,6 +142,10 @@ class _SubmittedRun:
 
 class SlurmSSHClient:
     """SSH-transport SLURM client. Sibling of :class:`LocalClient`."""
+
+    # Set once this cluster's squeue rejected ``--local`` (Slurm before
+    # 17.11): the monitors' query then asks it without the option.
+    _squeue_without_local: bool = False
 
     def __init__(
         self,
@@ -475,6 +477,20 @@ class SlurmSSHClient:
     ) -> dict[str, JobSnapshot]:
         return _queue_by_ids_impl(self, job_ids, strict=strict)
 
+    def query_states(
+        self, job_ids: list[str], *, own_cluster: bool = False
+    ) -> QueueAnswer:
+        """:meth:`queue_by_ids` plus which command answered (see
+        :func:`srunx.slurm.clients._ssh_queries.query_states`).
+
+        ``own_cluster=True`` asks ``squeue --local`` (the workflow
+        monitors). paramiko and socket failures are raised as
+        :class:`~srunx.common.exceptions.TransportError`: no answer this
+        round, never an unknown outcome.
+        """
+        with ssh_transport_errors():
+            return _query_states_impl(self, job_ids, own_cluster=own_cluster)
+
     def get_job(self, job_id: str) -> dict[str, Any]:
         return _get_job(self, job_id)
 
@@ -728,20 +744,6 @@ class SlurmSSHClient:
             cache=self._log_locations,
         )
 
-    def get_job_status(self, job_id: str) -> str:
-        """Get job status string.
-
-        Legacy alias retained for callers that want just the raw SLURM
-        state string (``mcp`` and the client's own
-        :meth:`_monitor_until_terminal` loop). New code should call
-        :meth:`status` which returns a full :class:`BaseJob` snapshot
-        conforming to
-        :class:`~srunx.slurm.protocols.JobOperations`.
-        """
-        with self._io_lock:
-            self._ensure_connected()
-            return self._client.slurm.get_job_status(str(job_id))
-
     def run_slurm_command(
         self,
         cmd: str,
@@ -816,10 +818,11 @@ class SlurmSSHClient:
     # :class:`srunx.slurm.protocols.JobOperations` so the Web UI,
     # MCP, and (future) top-level CLI can all drive a remote SLURM via
     # the same 5 entry points they use for the local ``Slurm`` client.
-    # The existing ``submit_job`` / ``cancel_job`` / ``get_job_status`` /
-    # ``list_jobs`` / ``get_job_output`` methods are intentionally kept as
+    # The existing ``submit_job`` / ``cancel_job`` / ``list_jobs`` /
+    # ``get_job_output`` methods are intentionally kept as
     # backwards-compatible aliases so callers that haven't migrated yet
-    # stay working.
+    # stay working. (``get_job_status`` is gone: its sacct-first answer could
+    # call a requeued job ended, #299; use ``status`` / ``query_states``.)
 
     def submit(
         self,
@@ -1491,30 +1494,11 @@ class SlurmSSHClient:
             submitted.job,
             submitted.job_id,
         )
-        # NOT_FOUND means all three of sacct/squeue/scontrol lost track of
-        # the job (typically because MinJobAge expired before we polled on
-        # a pyxis cluster where sacct is unreachable). The job almost
-        # certainly ran; we just can't prove COMPLETED vs FAILED. Surfacing
-        # UNKNOWN is strictly more informative than silent FAILED and lets
-        # the sweep runner distinguish "provably failed" from "unknowable".
-        if terminal_status == "NOT_FOUND":
-            logger.warning(
-                f"Job {job_id} ({job.name!r}) disappeared from sacct/squeue/"
-                "scontrol before a terminal status could be confirmed; "
-                "recording UNKNOWN"
-            )
-            job.status = JobStatus.UNKNOWN
-        elif terminal_status in _FAILED_END_STATES:
-            job.status = JobStatus.FAILED
-        else:
-            try:
-                job.status = JobStatus(terminal_status)
-            except ValueError:
-                logger.warning(
-                    f"Job {job_id} ({job.name!r}) returned unrecognised "
-                    f"SLURM state {terminal_status!r}; recording UNKNOWN"
-                )
-                job.status = JobStatus.UNKNOWN
+        # NOT_FOUND: squeue answered and no command knew the job for 5
+        # minutes (MinJobAge expired before a poll on a cluster where sacct
+        # is unreachable). It most likely ran, but COMPLETED vs FAILED is
+        # unknowable: UNKNOWN (with a warning) rather than a silent FAILED.
+        job.status = end_status(terminal_status, job_id=job_id, job_name=job.name)
 
         # --- 6. Dispatch terminal callback + handle failure ---
         self._record_completion_safe(job_id, job.status)
@@ -1550,17 +1534,20 @@ class SlurmSSHClient:
         timeout: float | None = -1.0,
         control: RunControl | None = None,
     ) -> str:
-        """Poll remote job status until it reaches a terminal SLURM state.
+        """Poll the job until it reaches an end state (#299).
 
-        :func:`poll_until_terminal` over :meth:`get_job_status`, so the
-        lock + reconnection discipline is uniform with the rest of the
-        client. See :func:`poll_until_terminal` for the arguments; the
-        client's cluster name is the ``cluster`` an outcome-unknown error
+        :func:`~srunx.slurm.monitor.poll_until_terminal` over
+        :meth:`query_states` for this cluster only, judged by an
+        :class:`~srunx.slurm.monitor.EndWatch`: an accounting end state
+        counts only once ``squeue`` answered. See
+        :func:`~srunx.slurm.monitor.poll_until_terminal` for the arguments;
+        the client's cluster name is the ``cluster`` an outcome-unknown error
         names.
         """
+        watch = EndWatch(job_id)
         return poll_until_terminal(
             job_id,
-            self.get_job_status,
+            lambda jid: watch.judge(self.query_states([jid], own_cluster=True)),
             poll_interval=poll_interval,
             timeout=timeout,
             control=control,
@@ -1614,136 +1601,3 @@ class SlurmSSHClient:
         from srunx.slurm.clients._ssh_resources import partition_resources
 
         return partition_resources(self, partition)
-
-
-#: States in which a monitored job has ended: every SLURM end state the
-#: project knows (the same set ``srunx history`` uses) plus the
-#: ``NOT_FOUND`` sentinel. Not ``SPECIAL_EXIT`` (a held job can be released),
-#: ``REVOKED`` (a federation sibling runs on another cluster) or the
-#: ``REQUEUE*`` states: the job may run again.
-_TERMINAL_STATES = (
-    frozenset(SEVERITY) | SLURM_TERMINAL_JOB_STATES | frozenset({"NOT_FOUND"})
-)
-
-#: End states srunx has no :class:`~srunx.domain.JobStatus` for. Each means
-#: the job failed, so :meth:`SlurmSSHClient._finish_run` records ``FAILED``
-#: and the runner retries it like any failed job (#291).
-_FAILED_END_STATES = frozenset(
-    {"NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "BOOT_FAIL", "DEADLINE"}
-)
-
-#: Seconds between repeated warnings while a monitored cluster does not answer.
-_OUTAGE_WARN_INTERVAL = 300.0
-
-
-def poll_until_terminal(
-    job_id: str,
-    get_status: Callable[[str], str | None],
-    *,
-    poll_interval: float | None = None,
-    timeout: float | None = -1.0,
-    control: RunControl | None = None,
-    cluster: str | None = None,
-) -> str:
-    """Poll *get_status* until *job_id* reaches a terminal SLURM state.
-
-    Returns the raw SLURM state string (e.g. ``"COMPLETED"``).
-    *get_status* returning ``None`` means "no answer this round" (the
-    pooled executor could not get a client in time); the loop then waits
-    for the next poll instead of failing the still-running job. A
-    :class:`~srunx.common.exceptions.TransportError` from *get_status* (the
-    cluster stopped answering, or the reconnect failed) counts the same way:
-    the job is already on the cluster, and ending the monitor would let the
-    workflow runner resubmit it (#282). It is logged as a warning at most
-    once per :data:`_OUTAGE_WARN_INTERVAL` while it lasts.
-
-    Any other exception from *get_status* ends the monitor as a
-    :class:`~srunx.common.exceptions.JobOutcomeUnknownError` naming
-    *job_id* and *cluster* (the cluster holding the job, when known;
-    chained to the original): the job may still run, so the runner fails
-    it without resubmitting it (#291).
-
-    ``poll_interval`` defaults to :data:`MONITOR_POLL_INTERVAL`.
-    ``timeout`` caps the total wait (wall-clock seconds); on expiry
-    raises :class:`SSHMonitorTimeoutError` (a ``JobOutcomeUnknownError``)
-    so the sweep orchestrator's cell-failure path records the cell as
-    failed without tearing down the pooled client's SSH session and the
-    runner does not resubmit the job. ``None`` waits indefinitely.
-    The ``-1.0`` default is a sentinel meaning "unspecified" — in that
-    case we fall back to ``SRUNX_SSH_MONITOR_TIMEOUT`` (seconds,
-    ``""`` or unset means no timeout) so ops can bound hung jobs
-    cluster-wide without a code change.
-
-    With a ``control``, a cancel wakes the poll sleep at once and raises
-    :class:`~srunx.runtime.workflow.control.WorkflowCancelled`, so the
-    run releases its locks instead of waiting for the job.
-    """
-    import time as _time
-
-    if poll_interval is None:
-        poll_interval = MONITOR_POLL_INTERVAL
-    effective_timeout: float | None
-    if timeout is not None and timeout < 0:
-        # Sentinel — caller did not specify a timeout. Pick up the env
-        # var default (which may itself be None to preserve the
-        # pre-Phase-3 "wait forever" semantics).
-        effective_timeout = _resolve_monitor_timeout_default()
-    else:
-        effective_timeout = timeout
-
-    from srunx.common.exceptions import JobOutcomeUnknownError, TransportError
-
-    start = _time.monotonic()
-    outage_since: float | None = None
-    last_warned = 0.0
-    while True:
-        try:
-            status = get_status(job_id)
-        except TransportError as exc:
-            status = None
-            now = _time.monotonic()
-            if outage_since is None or now - last_warned >= _OUTAGE_WARN_INTERVAL:
-                logger.warning(
-                    "No answer about job {} from the cluster ({}); still "
-                    "monitoring, the job is not resubmitted",
-                    job_id,
-                    exc,
-                )
-                last_warned = now
-            if outage_since is None:
-                outage_since = now
-        except Exception as exc:
-            raise JobOutcomeUnknownError(
-                f"Stopped monitoring job {job_id} before it ended: {exc}",
-                job_id=job_id,
-                cluster=cluster,
-            ) from exc
-        else:
-            if outage_since is not None:
-                logger.info(
-                    "The cluster answers about job {} again after {:.0f} s",
-                    job_id,
-                    _time.monotonic() - outage_since,
-                )
-                outage_since = None
-        if status is not None and status in _TERMINAL_STATES:
-            return status
-        if (
-            effective_timeout is not None
-            and (_time.monotonic() - start) >= effective_timeout
-        ):
-            raise SSHMonitorTimeoutError(
-                f"Timed out after {effective_timeout:.1f}s waiting for "
-                f"job {job_id} to reach a terminal state (last status: "
-                f"{status!r})",
-                job_id=job_id,
-                cluster=cluster,
-            )
-        if control is None:
-            _time.sleep(poll_interval)
-        elif control.wait(poll_interval):
-            from srunx.runtime.workflow.control import WorkflowCancelled
-
-            raise WorkflowCancelled(
-                f"stopped monitoring job {job_id}: the run was cancelled"
-            )
